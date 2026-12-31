@@ -877,7 +877,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
                     ? svg`<path
                     class="grid"
                     id="grid"
-                    d="M-5,${hasBattery ? 50 : hasSolarProduction ? 56 : 53} H105"
+                    d="M-5,${hasSolarProduction && !hasBattery ? 56 : 50} H105"
                     vector-effect="non-scaling-stroke"
               ></path>`
                     : nothing
@@ -980,7 +980,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
       height: 146px;
       display: flex;
       justify-content: center;
-      padding: 0 16px 16px;
+      padding: 0 16px 6px;
       box-sizing: border-box;
     }
     .lines .flow > svg {
@@ -988,8 +988,7 @@ class HuiEnergyDistrubutionCard extends LitElement implements LovelaceCard {
       height: 100%;
     }
     .lines.high {
-      bottom: 100px;
-      height: 156px;
+      bottom: 110px;
     }
     .lines .flow {
       width: calc(100% - 160px);
