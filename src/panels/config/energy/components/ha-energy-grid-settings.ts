@@ -341,7 +341,14 @@ export class EnergyGridSettings extends LitElement {
     ev.stopPropagation();
     if (
       !(await showConfirmationDialog(this, {
-        title: this._localize("ui.panel.config.energy.delete_integration"),
+        title: this._localize(
+          "ui.panel.config.energy.grid.remove_co2_signal_confirm_title"
+        ),
+        text: this._localize(
+          "ui.panel.config.energy.grid.remove_co2_signal_confirm_text"
+        ),
+        confirmText: this._localize("ui.common.remove"),
+        destructive: true,
       }))
     ) {
       return;

@@ -5036,7 +5036,6 @@
           "save_config_failed": "Failed to save config: {error}",
           "unsaved_confirm_title": "[%key:ui::panel::config::automation::editor::unsaved_confirm_title%]",
           "unsaved_confirm_text": "[%key:ui::panel::config::automation::editor::unsaved_confirm_text%]",
-          "delete_integration": "Are you sure you want to remove this integration? It will remove the entities it provides",
           "grid": {
             "title": "Electricity grid",
             "sub": "Configure the amount of energy that you consume from the grid and, if you produce energy, give back to the grid. This allows Home Assistant to track your whole home energy usage.",
@@ -5046,6 +5045,8 @@
             "delete_connection": "Delete grid connection",
             "grid_carbon_footprint": "Grid carbon footprint",
             "remove_co2_signal": "Remove Electricity Maps integration",
+            "remove_co2_signal_confirm_title": "Remove Electricity Maps?",
+            "remove_co2_signal_confirm_text": "[%key:ui::panel::config::integrations::config_entry::delete_confirm_text%]",
             "add_co2_signal": "Add Electricity Maps integration",
             "dialog": {
               "header": "Configure grid connection",
