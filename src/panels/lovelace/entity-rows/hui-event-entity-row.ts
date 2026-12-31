@@ -1,14 +1,20 @@
-import type { PropertyValues } from "lit";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
-import { isUnavailableState } from "../../../data/entity/entity";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import { configContext, formattersContext } from "../../../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../../../data/entity/entity";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantFormatters } from "../../../types";
 import type { EntitiesCardEntityConfig } from "../cards/types";
 import { actionHandler } from "../common/directives/action-handler-directive";
-import { handleAction } from "../common/handle-action";
 import { hasAction } from "../common/has-action";
-import { hasConfigOrEntityChanged } from "../common/has-changed";
 import "../components/hui-generic-entity-row";
 import "../components/hui-timestamp-display";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
@@ -21,9 +27,25 @@ interface EventEntityConfig extends EntitiesCardEntityConfig {
 
 @customElement("hui-event-entity-row")
 class HuiEventEntityRow extends LitElement implements LovelaceRow {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: EventEntityConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
 
   public setConfig(config: EventEntityConfig): void {
     if (!config) {
@@ -32,28 +54,27 @@ class HuiEventEntityRow extends LitElement implements LovelaceRow {
     this._config = config;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return hasConfigOrEntityChanged(this, changedProps);
-  }
-
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
 
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
+    const noValue =
+      stateObj.state === UNAVAILABLE || stateObj.state === UNKNOWN;
+
     return html`
       <hui-generic-entity-row
-        .hass=${this.hass}
+        .stateObj=${stateObj}
         .config=${this._config}
         .catchInteraction=${false}
       >
@@ -65,19 +86,25 @@ class HuiEventEntityRow extends LitElement implements LovelaceRow {
           })}
         >
           <div class="when">
-            ${isUnavailableState(stateObj.state)
-              ? this.hass.formatEntityState(stateObj)
-              : html`<hui-timestamp-display
-                  .hass=${this.hass}
-                  .ts=${new Date(stateObj.state)}
-                  .format=${this._config.format}
-                  capitalize
-                ></hui-timestamp-display>`}
+            ${
+              noValue
+                ? this._formatters.formatEntityState(stateObj)
+                : html`<hui-timestamp-display
+                    .ts=${new Date(stateObj.state)}
+                    .format=${this._config.time_format}
+                    capitalize
+                  ></hui-timestamp-display>`
+            }
           </div>
           <div class="what">
-            ${isUnavailableState(stateObj.state)
-              ? nothing
-              : this.hass.formatEntityAttributeValue(stateObj, "event_type")}
+            ${
+              noValue
+                ? nothing
+                : this._formatters.formatEntityAttributeValue(
+                    stateObj,
+                    "event_type"
+                  )
+            }
           </div>
         </div>
       </hui-generic-entity-row>
@@ -87,7 +114,10 @@ class HuiEventEntityRow extends LitElement implements LovelaceRow {
   private _handleAction(ev: ActionHandlerEvent) {
     ev.preventDefault();
     ev.stopPropagation();
-    handleAction(this, this.hass!, this._config!, ev.detail.action);
+    fireEvent(this, "hass-action", {
+      config: this._config!,
+      action: ev.detail.action,
+    });
   }
 
   static styles = css`

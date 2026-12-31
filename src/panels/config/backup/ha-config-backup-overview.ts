@@ -1,16 +1,19 @@
 import { mdiDotsVertical, mdiPlus, mdiUpload } from "@mdi/js";
-import type { CSSResultGroup, TemplateResult } from "lit";
+import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import type { ContextType } from "@lit/context";
+import { customElement, property, state } from "lit/decorators";
+import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
 import { fireEvent } from "../../../common/dom/fire_event";
+import { debounce } from "../../../common/util/debounce";
 import "../../../components/ha-button";
 import "../../../components/ha-card";
 import "../../../components/ha-dropdown";
+import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
-import "../../../components/ha-fab";
 import "../../../components/ha-icon";
 import "../../../components/ha-icon-next";
-import "../../../components/ha-icon-overflow-menu";
 import "../../../components/ha-spinner";
 import "../../../components/ha-svg-icon";
 import type {
@@ -23,27 +26,48 @@ import {
   computeBackupAgentName,
   generateBackup,
   generateBackupWithAutomaticSettings,
+  localizeBackupAgentError,
+  saveBackupConfig,
 } from "../../../data/backup";
 import type { ManagerStateEvent } from "../../../data/backup_manager";
 import type { CloudStatus } from "../../../data/cloud";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+} from "../../../data/context";
 import "../../../layouts/hass-subpage";
-import "../../../layouts/hass-tabs-subpage-data-table";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../types";
+import type { HomeAssistantApi, Route } from "../../../types";
+import { showAlertDialog } from "../../lovelace/custom-card-helpers";
 import "./components/overview/ha-backup-overview-backups";
+import "./components/overview/ha-backup-overview-app-update-backup";
 import "./components/overview/ha-backup-overview-onboarding";
 import "./components/overview/ha-backup-overview-progress";
 import "./components/overview/ha-backup-overview-settings";
 import "./components/overview/ha-backup-overview-summary";
+import "./components/config/ha-backup-config-encryption-key";
 import { showBackupOnboardingDialog } from "./dialogs/show-dialog-backup_onboarding";
 import { showGenerateBackupDialog } from "./dialogs/show-dialog-generate-backup";
 import { showNewBackupDialog } from "./dialogs/show-dialog-new-backup";
 import { showUploadBackupDialog } from "./dialogs/show-dialog-upload-backup";
-import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 
 @customElement("ha-config-backup-overview")
 class HaConfigBackupOverview extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => isComponentLoaded(config, "hassio"),
+  })
+  private _isHassio!: boolean;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @property({ attribute: false }) public cloudStatus?: CloudStatus;
 
@@ -68,9 +92,63 @@ class HaConfigBackupOverview extends LitElement {
     { uploaded_bytes: number; total_bytes: number }
   > = {};
 
+  @state() private _config?: BackupConfig;
+
+  protected willUpdate(changedProperties: PropertyValues<this>): void {
+    super.willUpdate(changedProperties);
+    if (changedProperties.has("config") && !this._config) {
+      this._config = this.config;
+    }
+    if (changedProperties.has("info") && this.info) {
+      const domains = new Set(
+        Object.values(this.info.agent_error_translations).map(
+          (translation) => translation.translation_domain
+        )
+      );
+      if (domains.size) {
+        this._i18n.loadBackendTranslation("exceptions", [...domains]);
+      }
+    }
+  }
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    // Update config when the page is displayed (e.g. when coming back from a settings page)
+    this._config = this.config;
+  }
+
   private _uploadBackup = async () => {
     await showUploadBackupDialog(this, {});
   };
+
+  private _encryptionKeyChanged(ev) {
+    if (!this._config) {
+      return;
+    }
+
+    const password = ev.detail.value as string;
+    this._config = {
+      ...this._config,
+      create_backup: {
+        ...this._config.create_backup,
+        password,
+      },
+    };
+
+    this._debounceSaveConfig();
+  }
+
+  private _debounceSaveConfig = debounce(() => this._saveConfig(), 500);
+
+  private async _saveConfig() {
+    if (!this._config) {
+      return;
+    }
+
+    await saveBackupConfig(this._api.callWS, this._config);
+
+    fireEvent(this, "ha-refresh-backup-config");
+  }
 
   private _handleOnboardingButtonClick(ev) {
     ev.stopPropagation();
@@ -88,7 +166,17 @@ class HaConfigBackupOverview extends LitElement {
     }
 
     fireEvent(this, "ha-refresh-backup-config");
-    await generateBackupWithAutomaticSettings(this.hass);
+    try {
+      await generateBackupWithAutomaticSettings(this._api.callWS);
+    } catch (err: any) {
+      showAlertDialog(this, {
+        title: this._i18n.localize(
+          "ui.panel.config.backup.overview.create_backup_failed"
+        ),
+        text: err.message,
+      });
+      return;
+    }
     fireEvent(this, "ha-refresh-backup-info");
   }
 
@@ -110,23 +198,30 @@ class HaConfigBackupOverview extends LitElement {
       return;
     }
 
-    if (type === "manual") {
-      const params = await showGenerateBackupDialog(this, {
-        cloudStatus: this.cloudStatus,
-      });
+    try {
+      if (type === "manual") {
+        const params = await showGenerateBackupDialog(this, {
+          cloudStatus: this.cloudStatus,
+        });
 
-      if (!params) {
-        return;
+        if (!params) {
+          return;
+        }
+
+        await generateBackup(this._api.callWS, params);
+      } else if (type === "automatic") {
+        await generateBackupWithAutomaticSettings(this._api.callWS);
       }
-
-      await generateBackup(this.hass, params);
-      fireEvent(this, "ha-refresh-backup-info");
+    } catch (err: any) {
+      showAlertDialog(this, {
+        title: this._i18n.localize(
+          "ui.panel.config.backup.overview.create_backup_failed"
+        ),
+        text: err.message,
+      });
       return;
     }
-    if (type === "automatic") {
-      await generateBackupWithAutomaticSettings(this.hass);
-      fireEvent(this, "ha-refresh-backup-info");
-    }
+    fireEvent(this, "ha-refresh-backup-info");
   }
 
   private get _needsOnboarding() {
@@ -140,9 +235,8 @@ class HaConfigBackupOverview extends LitElement {
     return html`
       <hass-subpage
         back-path="/config/system"
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .header=${this.hass.localize("ui.panel.config.backup.overview.header")}
+        .header=${this._i18n.localize("ui.panel.config.backup.caption")}
       >
         <ha-dropdown
           slot="toolbar-icon"
@@ -151,98 +245,127 @@ class HaConfigBackupOverview extends LitElement {
         >
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this._i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
           <ha-dropdown-item value="upload_backup">
             <ha-svg-icon slot="icon" .path=${mdiUpload}></ha-svg-icon>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.backup.overview.menu.upload_backup"
             )}
           </ha-dropdown-item>
         </ha-dropdown>
         <div class="content">
-          ${this.info && Object.keys(this.info.agent_errors).length
-            ? html`${Object.entries(this.info.agent_errors).map(
-                ([agentId, error]) =>
-                  html`<ha-alert
-                    alert-type="error"
-                    .title=${this.hass.localize(
-                      "ui.panel.config.backup.overview.agent_error",
-                      {
-                        name: computeBackupAgentName(
-                          this.hass.localize,
-                          agentId,
-                          this.agents
-                        ),
-                      }
-                    )}
-                  >
-                    ${error}
-                  </ha-alert>`
-              )}`
-            : nothing}
-          ${backupInProgress
-            ? html`
-                <ha-backup-overview-progress
-                  .hass=${this.hass}
-                  .manager=${this.manager}
-                  .agents=${this.agents}
-                  .uploadProgress=${this.uploadProgress}
-                >
-                </ha-backup-overview-progress>
-              `
-            : this._needsOnboarding
+          ${
+            this.info && Object.keys(this.info.agent_errors).length
               ? html`
-                  <ha-backup-overview-onboarding
-                    .hass=${this.hass}
-                    @button-click=${this._handleOnboardingButtonClick}
-                  >
-                  </ha-backup-overview-onboarding>
+                  ${Object.keys(this.info.agent_errors).map(
+                    (agentId) => html`
+                      <ha-alert
+                        alert-type="error"
+                        .title=${this._i18n.localize(
+                          "ui.panel.config.backup.overview.agent_error",
+                          {
+                            name: computeBackupAgentName(
+                              this._i18n.localize,
+                              agentId,
+                              this.agents
+                            ),
+                          }
+                        )}
+                      >
+                        ${localizeBackupAgentError(
+                          this._i18n.localize,
+                          this.info!,
+                          agentId
+                        )}
+                      </ha-alert>
+                    `
+                  )}
                 `
-              : this.config
+              : nothing
+          }
+          ${
+            backupInProgress
+              ? html`
+                  <ha-backup-overview-progress
+                    .manager=${this.manager}
+                    .agents=${this.agents}
+                    .uploadProgress=${this.uploadProgress}
+                  >
+                  </ha-backup-overview-progress>
+                `
+              : this._needsOnboarding
                 ? html`
-                    <ha-backup-overview-summary
-                      .hass=${this.hass}
-                      .backups=${this.backups}
-                      .config=${this.config}
-                      .fetching=${this.fetching}
+                    <ha-backup-overview-onboarding
+                      @button-click=${this._handleOnboardingButtonClick}
                     >
-                    </ha-backup-overview-summary>
+                    </ha-backup-overview-onboarding>
                   `
-                : nothing}
+                : this.config
+                  ? html`
+                      <ha-backup-overview-summary
+                        .backups=${this.backups}
+                        .config=${this.config}
+                        .fetching=${this.fetching}
+                      >
+                      </ha-backup-overview-summary>
+                    `
+                  : nothing
+          }
 
           <ha-backup-overview-backups
-            .hass=${this.hass}
             .backups=${this.backups}
           ></ha-backup-overview-backups>
 
-          ${!this._needsOnboarding && this.config
-            ? html`
-                <ha-backup-overview-settings
-                  .hass=${this.hass}
-                  .config=${this.config!}
-                  .agents=${this.agents}
-                ></ha-backup-overview-settings>
-              `
-            : nothing}
+          ${
+            !this._needsOnboarding && this._config
+              ? html`
+                  <ha-card>
+                    <div class="card-header">
+                      ${this._i18n.localize(
+                        "ui.panel.config.backup.settings.encryption_key.title"
+                      )}
+                    </div>
+                    <div class="card-content">
+                      <p>
+                        ${this._i18n.localize(
+                          "ui.panel.config.backup.settings.encryption_key.description"
+                        )}
+                      </p>
+                      <ha-backup-config-encryption-key
+                        .value=${this._config.create_backup.password}
+                        @value-changed=${this._encryptionKeyChanged}
+                      ></ha-backup-config-encryption-key>
+                    </div>
+                  </ha-card>
+
+                  <ha-backup-overview-settings
+                    .config=${this._config}
+                    .agents=${this.agents}
+                  ></ha-backup-overview-settings>
+
+                  ${
+                    this._isHassio
+                      ? html`
+                          <ha-backup-overview-app-update-backup></ha-backup-overview-app-update-backup>
+                        `
+                      : nothing
+                  }
+                `
+              : nothing
+          }
         </div>
 
-        <ha-fab
+        <ha-button
           slot="fab"
-          ?disabled=${backupInProgress}
-          .label=${this.hass.localize(
-            "ui.panel.config.backup.overview.new_backup"
-          )}
-          extended
+          size="l"
+          .loading=${backupInProgress}
           @click=${this._newBackup}
         >
-          ${backupInProgress
-            ? html`<div slot="icon" class="loading">
-                <ha-spinner .size=${"small"}></ha-spinner>
-              </div>`
-            : html`<ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>`}
-        </ha-fab>
+          <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+          ${this._i18n.localize("ui.panel.config.backup.overview.new_backup")}
+        </ha-button>
       </hass-subpage>
     `;
   }
@@ -259,9 +382,13 @@ class HaConfigBackupOverview extends LitElement {
     return [
       haStyle,
       css`
+        p {
+          color: var(--secondary-text-color);
+        }
+
         .content {
-          padding: 28px 20px 0;
-          max-width: 690px;
+          padding: 28px var(--ha-content-gutter) 0;
+          max-width: var(--ha-content-width-narrow);
           margin: 0 auto;
           gap: var(--ha-space-6);
           display: flex;
@@ -271,10 +398,6 @@ class HaConfigBackupOverview extends LitElement {
         .card-actions {
           display: flex;
           justify-content: flex-end;
-        }
-        .card-content {
-          padding-left: 0;
-          padding-right: 0;
         }
         .loading {
           display: flex;

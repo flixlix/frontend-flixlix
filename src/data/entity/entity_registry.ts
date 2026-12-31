@@ -1,24 +1,37 @@
-import type { Connection } from "home-assistant-js-websocket";
+import type { EntityRegistryDisplayEntry as EntityRegistryDisplayEntryContract } from "@home-assistant/frontend-sdk";
+import type {
+  Connection,
+  HassEntityStates,
+  UnsubscribeFunc,
+} from "home-assistant-js-websocket";
 import { createCollection } from "home-assistant-js-websocket";
 import type { Store } from "home-assistant-js-websocket/dist/store";
 import memoizeOne from "memoize-one";
 import { computeDomain } from "../../common/entity/compute_domain";
-import { computeStateName } from "../../common/entity/compute_state_name";
 import { caseInsensitiveStringCompare } from "../../common/string/compare";
 import { debounce } from "../../common/util/debounce";
-import type { HomeAssistant } from "../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+} from "../../types";
 import type { LightColor } from "../light";
-import type { RegistryEntry } from "../registry";
+import type { NextNamePart, RegistryEntry } from "../registry";
 import type { Segment } from "../vacuum";
 
-type EntityCategory = "config" | "diagnostic";
+export type EntityCategory = "config" | "diagnostic";
 
-export interface EntityRegistryDisplayEntry {
+/**
+ * Custom elements read these entries through `@home-assistant/frontend-sdk`,
+ * so this must stay compatible with the SDK's type.
+ */
+export interface EntityRegistryDisplayEntry extends EntityRegistryDisplayEntryContract {
   entity_id: string;
   name?: string;
   icon?: string;
   device_id?: string;
   area_id?: string;
+  next_name_part?: NextNamePart;
   labels: string[];
   hidden?: boolean;
   entity_category?: EntityCategory;
@@ -33,11 +46,12 @@ export interface EntityRegistryDisplayEntryResponse {
     ei: string;
     di?: string;
     ai?: string;
+    np?: NextNamePart;
     lb: string[];
     ec?: number;
     en?: string;
     ic?: string;
-    pl?: string;
+    pl: string;
     tk?: string;
     hb?: boolean;
     dp?: number;
@@ -56,9 +70,10 @@ export interface EntityRegistryEntry extends RegistryEntry {
   config_subentry_id: string | null;
   device_id: string | null;
   area_id: string | null;
+  next_name_part?: NextNamePart | null;
   labels: string[];
   disabled_by: "user" | "device" | "integration" | "config_entry" | null;
-  hidden_by: Exclude<EntityRegistryEntry["disabled_by"], "config_entry">;
+  hidden_by: "integration" | "user" | null;
   entity_category: EntityCategory | null;
   has_entity_name: boolean;
   original_name?: string;
@@ -69,7 +84,7 @@ export interface EntityRegistryEntry extends RegistryEntry {
 }
 
 export interface ExtEntityRegistryEntry extends EntityRegistryEntry {
-  capabilities: Record<string, unknown>;
+  capabilities: Record<string, unknown> | null;
   original_icon?: string;
   device_class?: string;
   original_device_class?: string;
@@ -96,12 +111,17 @@ export interface ValveEntityOptions {
   favorite_positions?: number[];
 }
 
+export interface TimerEntityOptions {
+  presets?: number[];
+}
+
 export type FavoriteOption =
   | "favorite_colors"
   | "favorite_positions"
-  | "favorite_tilt_positions";
+  | "favorite_tilt_positions"
+  | "presets";
 
-export type FavoritesDomain = "light" | "cover" | "valve";
+export type FavoritesDomain = "light" | "cover" | "valve" | "timer";
 
 export type FavoriteOptionValue = LightColor[] | number[];
 
@@ -109,6 +129,7 @@ export const DOMAINS_WITH_FAVORITES: FavoritesDomain[] = [
   "light",
   "cover",
   "valve",
+  "timer",
 ];
 
 export const isFavoritesDomain = (domain: string): domain is FavoritesDomain =>
@@ -161,6 +182,10 @@ export interface VacuumEntityOptions {
   last_seen_segments?: Segment[];
 }
 
+export interface DeviceTrackerEntityOptions {
+  associated_zone?: string | null;
+}
+
 export interface EntityRegistryOptions {
   number?: NumberEntityOptions;
   sensor?: SensorEntityOptions;
@@ -171,7 +196,9 @@ export interface EntityRegistryOptions {
   light?: LightEntityOptions;
   cover?: CoverEntityOptions;
   valve?: ValveEntityOptions;
+  timer?: TimerEntityOptions;
   vacuum?: VacuumEntityOptions;
+  device_tracker?: DeviceTrackerEntityOptions;
   switch_as_x?: SwitchAsXEntityOptions;
   conversation?: Record<string, unknown>;
   "cloud.alexa"?: Record<string, unknown>;
@@ -184,7 +211,7 @@ export interface EntityRegistryEntryUpdateParams {
   device_class?: string | null;
   area_id?: string | null;
   disabled_by?: string | null;
-  hidden_by: string | null;
+  hidden_by?: string | null;
   new_entity_id?: string;
   options_domain?: string;
   options?:
@@ -197,7 +224,9 @@ export interface EntityRegistryEntryUpdateParams {
     | LightEntityOptions
     | CoverEntityOptions
     | ValveEntityOptions
-    | VacuumEntityOptions;
+    | TimerEntityOptions
+    | VacuumEntityOptions
+    | DeviceTrackerEntityOptions;
   aliases?: (string | null)[];
   labels?: string[];
   categories?: Record<string, string | null>;
@@ -205,16 +234,18 @@ export interface EntityRegistryEntryUpdateParams {
 
 const batteryPriorities = ["sensor", "binary_sensor"];
 export const findBatteryEntity = <T extends { entity_id: string }>(
-  hass: HomeAssistant,
+  states: HomeAssistant["states"],
   entities: T[]
 ): T | undefined => {
   const batteryEntities = entities
-    .filter(
-      (entity) =>
-        hass.states[entity.entity_id] &&
-        hass.states[entity.entity_id].attributes.device_class === "battery" &&
+    .filter((entity) => {
+      const state = states[entity.entity_id];
+      return (
+        state &&
+        state.attributes.device_class === "battery" &&
         batteryPriorities.includes(computeDomain(entity.entity_id))
-    )
+      );
+    })
     .sort(
       (a, b) =>
         batteryPriorities.indexOf(computeDomain(a.entity_id)) -
@@ -228,64 +259,60 @@ export const findBatteryEntity = <T extends { entity_id: string }>(
 };
 
 export const findBatteryChargingEntity = <T extends { entity_id: string }>(
-  hass: HomeAssistant,
+  states: HomeAssistant["states"],
   entities: T[]
 ): T | undefined =>
-  entities.find(
-    (entity) =>
-      hass.states[entity.entity_id] &&
-      hass.states[entity.entity_id].attributes.device_class ===
-        "battery_charging"
-  );
+  entities.find((entity) => {
+    const state = states[entity.entity_id];
+    return state && state.attributes.device_class === "battery_charging";
+  });
 
 export const computeEntityRegistryName = (
-  hass: HomeAssistant,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistantFormatters["formatEntityName"],
   entry: EntityRegistryEntry
 ): string | null => {
-  if (entry.name) {
-    return entry.name;
-  }
-  const state = hass.states[entry.entity_id];
+  const state = states[entry.entity_id];
   if (state) {
-    return computeStateName(state);
+    return formatEntityName(state);
   }
-  return entry.original_name ? entry.original_name : entry.entity_id;
+  return entry.name || entry.original_name || entry.entity_id;
 };
 
 export const getExtendedEntityRegistryEntry = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entityId: string
 ): Promise<ExtEntityRegistryEntry> =>
-  hass.callWS({
+  callWS({
     type: "config/entity_registry/get",
     entity_id: entityId,
   });
 
 export const getExtendedEntityRegistryEntries = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entityIds: string[]
-): Promise<Record<string, ExtEntityRegistryEntry>> =>
-  hass.callWS({
+): Promise<Record<string, ExtEntityRegistryEntry | null>> =>
+  callWS({
     type: "config/entity_registry/get_entries",
     entity_ids: entityIds,
   });
 
 export const updateEntityRegistryEntry = (
-  hass: HomeAssistant,
+  callWS: HomeAssistantApi["callWS"],
   entityId: string,
   updates: Partial<EntityRegistryEntryUpdateParams>
 ): Promise<UpdateEntityRegistryEntryResult> =>
-  hass.callWS({
+  callWS({
     type: "config/entity_registry/update",
     entity_id: entityId,
     ...updates,
   });
 
 export const removeEntityRegistryEntry = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entityId: string
 ): Promise<void> =>
-  hass.callWS({
+  callWS({
     type: "config/entity_registry/remove",
     entity_id: entityId,
   });
@@ -326,6 +353,64 @@ export const subscribeEntityRegistry = (
     subscribeEntityRegistryUpdates,
     conn,
     onChange
+  );
+
+/**
+ * Follows registry entries without loading the whole registry: the entries of
+ * some entities, or of every entity in some domains. Core sends every matching
+ * entry first, then only the ones that change. An entity without an entry is
+ * `null`.
+ */
+export const subscribeEntityRegistryEntries = (
+  conn: Connection,
+  request: { entity_ids: string[] } | { domains: string[] },
+  onChange: (entries: Record<string, ExtEntityRegistryEntry | null>) => void
+): Promise<UnsubscribeFunc> => {
+  let entries: Record<string, ExtEntityRegistryEntry | null> = {};
+  // After a reconnect Core sends the current entries again, but not which ones
+  // were removed meanwhile, so the ones known until then are dropped
+  const forgetEntries = () => {
+    entries = {};
+  };
+  conn.addEventListener("ready", forgetEntries);
+  const stopListening = () => conn.removeEventListener("ready", forgetEntries);
+  return conn
+    .subscribeMessage<Record<string, ExtEntityRegistryEntry | null>>(
+      (changes) => {
+        entries = { ...entries, ...changes };
+        onChange(entries);
+      },
+      { type: "config/entity_registry/subscribe_entries", ...request }
+    )
+    .then(
+      (unsub) => () => {
+        stopListening();
+        unsub();
+      },
+      () => {
+        // Core answered with an error, such as a Core without the command: there
+        // are no entries, so nothing waits for them.
+        stopListening();
+        onChange(
+          "entity_ids" in request
+            ? Object.fromEntries(request.entity_ids.map((id) => [id, null]))
+            : {}
+        );
+        return () => undefined;
+      }
+    );
+};
+
+// Map colors come from the entries of these domains, disabled ones included
+const MAP_DOMAINS = ["zone", "person", "device_tracker"];
+
+/** The registry entries of zones, persons and device trackers, for map colors */
+export const subscribeMapEntityRegistry = (
+  conn: Connection,
+  onChange: (entities: EntityRegistryEntry[]) => void
+) =>
+  subscribeEntityRegistryEntries(conn, { domains: MAP_DOMAINS }, (entries) =>
+    onChange(Object.values(entries).filter((entry) => entry !== null))
   );
 
 export const sortEntityRegistryByName = (
@@ -369,11 +454,47 @@ export const getEntityPlatformLookup = (
   return entityLookup;
 };
 
+export interface AutomaticEntityIdOverrides {
+  name?: string | null;
+  area_id?: string | null;
+}
+
 export const getAutomaticEntityIds = (
-  hass: HomeAssistant,
-  entity_ids: string[]
+  callWS: HomeAssistantApi["callWS"],
+  entity_ids: string[],
+  overrides?: Record<string, AutomaticEntityIdOverrides>
 ) =>
-  hass.callWS<Record<string, string | null>>({
+  callWS<Record<string, string | null>>({
     type: "config/entity_registry/get_automatic_entity_ids",
     entity_ids,
+    ...(overrides && { overrides }),
   });
+
+/**
+ * Set the area of entities and regenerate their entity IDs, which can include
+ * the area. Returns the entity ID of each entity after the change.
+ */
+export const updateEntitiesArea = async (
+  callWS: HomeAssistantApi["callWS"],
+  entityIds: string[],
+  areaId: string
+): Promise<Record<string, string>> => {
+  await Promise.all(
+    entityIds.map((entityId) =>
+      updateEntityRegistryEntry(callWS, entityId, { area_id: areaId })
+    )
+  );
+  const newEntityIds = await getAutomaticEntityIds(callWS, entityIds);
+  const result: Record<string, string> = {};
+  for (const entityId of entityIds) {
+    const newEntityId = newEntityIds[entityId];
+    if (newEntityId) {
+      // eslint-disable-next-line no-await-in-loop
+      await updateEntityRegistryEntry(callWS, entityId, {
+        new_entity_id: newEntityId,
+      });
+    }
+    result[entityId] = newEntityId || entityId;
+  }
+  return result;
+};

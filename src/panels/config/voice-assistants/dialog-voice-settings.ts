@@ -1,22 +1,41 @@
 import { mdiTuneVertical } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
-import { computeStateName } from "../../../common/entity/compute_state_name";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-dialog";
+import { formattersContext } from "../../../data/context";
 import { showMoreInfoDialog } from "../../../dialogs/more-info/show-ha-more-info-dialog";
 import { haStyle, haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantFormatters } from "../../../types";
 import "./entity-voice-settings";
 import type { VoiceSettingsDialogParams } from "./show-dialog-voice-settings";
 
 @customElement("dialog-voice-settings")
 class DialogVoiceSettings extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @state() private _params?: VoiceSettingsDialogParams;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_params", "entityId"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
 
   @state() private _open = false;
 
@@ -47,25 +66,23 @@ class DialogVoiceSettings extends LitElement {
     }
 
     const title =
-      computeStateName(this.hass.states[this._params.entityId]) ||
-      this.hass.localize("ui.panel.config.entities.picker.unnamed_entity");
+      (this._stateObj && this._formatEntityName(this._stateObj)) ||
+      this._localize("ui.panel.config.entities.picker.unnamed_entity");
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         header-title=${title}
         @closed=${this._dialogClosed}
       >
         <ha-icon-button
           slot="headerActionItems"
-          .label=${this.hass.localize("ui.dialogs.voice-settings.view_entity")}
+          .label=${this._localize("ui.dialogs.voice-settings.view_entity")}
           .path=${mdiTuneVertical}
           @click=${this._viewMoreInfo}
         ></ha-icon-button>
         <div>
           <entity-voice-settings
-            .hass=${this.hass}
             .entityId=${this._params.entityId}
             .entry=${this._params.extEntityReg}
             .exposed=${this._params.exposed}
@@ -79,6 +96,7 @@ class DialogVoiceSettings extends LitElement {
 
   private _entityEntryUpdated(ev: CustomEvent) {
     this._params!.extEntityReg = ev.detail;
+    this._params!.entityEntryUpdated?.(ev.detail);
   }
 
   private _exposedEntitiesChanged() {

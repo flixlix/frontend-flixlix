@@ -2,13 +2,11 @@ import type { PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, query } from "lit/decorators";
 import { fireEvent } from "../../common/dom/fire_event";
-import "../ha-check-list-item";
+import type { HASSDomTargetEvent } from "../../common/dom/fire_event";
 import "../ha-checkbox";
 import type { HaCheckbox } from "../ha-checkbox";
 import "../ha-dropdown";
 import "../ha-dropdown-item";
-import "../ha-formfield";
-import "../ha-icon-button";
 import "../ha-picker-field";
 
 import type { HaDropdown, HaDropdownSelectEvent } from "../ha-dropdown";
@@ -63,14 +61,14 @@ export class HaFormMultiSelect extends LitElement implements HaFormElement {
         ${this.label}${options.map((item: string | [string, string]) => {
           const value = optionValue(item);
           return html`
-            <ha-formfield .label=${optionLabel(item)}>
-              <ha-checkbox
-                .checked=${data.includes(value)}
-                .value=${value}
-                .disabled=${this.disabled}
-                @change=${this._valueChanged}
-              ></ha-checkbox>
-            </ha-formfield>
+            <ha-checkbox
+              .checked=${data.includes(value)}
+              .value=${value}
+              .disabled=${this.disabled}
+              @change=${this._valueChanged}
+            >
+              ${optionLabel(item)}
+            </ha-checkbox>
           `;
         })}
       </div> `;
@@ -131,7 +129,7 @@ export class HaFormMultiSelect extends LitElement implements HaFormElement {
     });
   }
 
-  protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues<this>): void {
     if (changedProps.has("schema")) {
       this.toggleAttribute(
         "own-margin",
@@ -141,7 +139,7 @@ export class HaFormMultiSelect extends LitElement implements HaFormElement {
     }
   }
 
-  private _valueChanged(ev: CustomEvent): void {
+  private _valueChanged(ev: HASSDomTargetEvent<HaCheckbox>): void {
     const { value, checked } = ev.target as HaCheckbox;
     this._handleValueChanged(value, checked);
   }
@@ -192,27 +190,14 @@ export class HaFormMultiSelect extends LitElement implements HaFormElement {
     ha-dropdown {
       display: block;
     }
-    ha-formfield {
-      display: block;
-      padding-right: 16px;
-      padding-inline-end: 16px;
+    ha-checkbox {
+      display: flex;
+      padding-inline-end: var(--ha-space-4);
       padding-inline-start: initial;
+      min-height: 40px;
+      justify-content: center;
       direction: var(--direction);
     }
-    ha-icon-button {
-      color: var(--input-dropdown-icon-color);
-      position: absolute;
-      right: 1em;
-      top: 4px;
-      cursor: pointer;
-      inset-inline-end: 1em;
-      inset-inline-start: initial;
-      direction: var(--direction);
-    }
-    :host([opened]) ha-icon-button {
-      color: var(--primary-color);
-    }
-
     ha-dropdown::part(menu) {
       border-top-left-radius: 0;
       border-top-right-radius: 0;

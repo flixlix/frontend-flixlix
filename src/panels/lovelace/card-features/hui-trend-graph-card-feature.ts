@@ -1,14 +1,29 @@
+import { ResizeController } from "@lit-labs/observers/resize-controller";
+import type {
+  Connection,
+  HassConfig,
+  HassEntityState,
+  UnsubscribeFunc,
+} from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { computeDomain } from "../../../common/entity/compute_domain";
 import { isNumericFromAttributes } from "../../../common/number/format_number";
-import "../../../components/ha-spinner";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import { SkeletonLoadingController } from "../../../components/skeleton/skeleton-loading-controller";
+import { configContext, connectionContext } from "../../../data/context";
 import {
+  type EntityHistoryState,
   limitedHistoryFromStateObj,
   subscribeHistoryStatesTimeWindow,
 } from "../../../data/history";
-import { SubscribeMixin } from "../../../mixins/subscribe-mixin";
 import type { HomeAssistant } from "../../../types";
 import { coordinatesMinimalResponseCompressedState } from "../common/graph/coordinates";
 import "../components/hui-graph-base";
@@ -18,6 +33,11 @@ import type {
   LovelaceCardFeatureContext,
 } from "./types";
 
+const supportsTrendGraphCardFeatureFromState = (stateObj: HassEntityState) => {
+  const domain = computeDomain(stateObj.entity_id);
+  return domain === "sensor" && isNumericFromAttributes(stateObj.attributes);
+};
+
 export const supportsTrendGraphCardFeature = (
   hass: HomeAssistant,
   context: LovelaceCardFeatureContext
@@ -26,29 +46,90 @@ export const supportsTrendGraphCardFeature = (
     ? hass.states[context.entity_id]
     : undefined;
   if (!stateObj) return false;
-  const domain = computeDomain(stateObj.entity_id);
-  return domain === "sensor" && isNumericFromAttributes(stateObj.attributes);
+  return supportsTrendGraphCardFeatureFromState(stateObj);
 };
 
 export const DEFAULT_HOURS_TO_SHOW = 24;
 
+const HOUR = 60 * 60 * 1000;
+
 @customElement("hui-trend-graph-card-feature")
 class HuiHistoryChartCardFeature
-  extends SubscribeMixin(LitElement)
+  extends LitElement
   implements LovelaceCardFeature
 {
-  @property({ attribute: false, hasChanged: () => false })
-  public hass?: HomeAssistant;
-
   @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
 
   @state() private _config?: TrendGraphCardFeatureConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig?: HassConfig;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ connection }) => connection,
+  })
+  private _connection?: Connection;
 
   @state() private _coordinates?: [number, number][];
 
   @state() private _yAxisOrigin?: number;
 
+  @state() private _loading = true;
+
+  @state() private _error?: { code: string; message: string };
+
+  protected readonly _skeletonLoading = new SkeletonLoadingController(
+    this,
+    () => {
+      const stateObj = this._stateObj;
+      const hassConfig = this._hassConfig;
+
+      // Only while there's history to wait for
+      return (
+        this._loading &&
+        !this._error &&
+        !!stateObj &&
+        supportsTrendGraphCardFeatureFromState(stateObj) &&
+        hassConfig !== undefined &&
+        isComponentLoaded(hassConfig, "history")
+      );
+    }
+  );
+
+  private _subscribed?: Promise<UnsubscribeFunc | undefined>;
+
   private _interval?: number;
+
+  private _stateHistory?: EntityHistoryState[];
+
+  // Recompute the graph geometry when the feature is resized or revealed
+  // (e.g. by a section/card visibility condition), since the coordinates are
+  // scaled to the element's pixel size and would otherwise stay collapsed to
+  // the size measured while hidden.
+  // @ts-ignore side-effect-only controller, its value is never read
+  private _resizeController = new ResizeController(this, {
+    callback: (entries) => {
+      if (entries[0]?.contentRect.width) {
+        this._calculateCoordinates();
+      }
+    },
+  });
 
   static getStubConfig(): TrendGraphCardFeatureConfig {
     return {
@@ -70,94 +151,192 @@ class HuiHistoryChartCardFeature
 
   public connectedCallback() {
     super.connectedCallback();
-    // redraw the graph every minute to update the time axis
+    // recompute the graph every minute so the x-axis (and the horizontal fill
+    // to now) keeps advancing even while the sensor value stays constant
     clearInterval(this._interval);
-    this._interval = window.setInterval(() => this.requestUpdate(), 1000 * 60);
+    this._interval = window.setInterval(
+      () => this._calculateCoordinates(),
+      1000 * 60
+    );
+    if (this.hasUpdated) {
+      this._subscribeHistory();
+    }
   }
 
   public disconnectedCallback() {
     super.disconnectedCallback();
     clearInterval(this._interval);
+    this._unsubscribeHistory();
   }
 
-  protected hassSubscribe() {
-    return [this._subscribeHistory()];
+  protected firstUpdated() {
+    this._calculateCoordinates();
+    if (this.isConnected) {
+      this._subscribeHistory();
+    }
+  }
+
+  private _calculateCoordinates() {
+    if (!this.context?.entity_id) {
+      return;
+    }
+    const width = this.clientWidth;
+    const height = this.clientHeight;
+
+    // History not loaded yet: show the loading state based on the current state.
+    if (!this._stateHistory) {
+      const stateObj = this._stateObj;
+      if (!stateObj) {
+        return;
+      }
+      const { points, yAxisOrigin } = coordinatesMinimalResponseCompressedState(
+        limitedHistoryFromStateObj(stateObj),
+        width,
+        height,
+        10
+      );
+      this._coordinates = points;
+      this._yAxisOrigin = yAxisOrigin;
+      return;
+    }
+
+    const hourToShow = this._config?.hours_to_show ?? DEFAULT_HOURS_TO_SHOW;
+    const detail = this._config?.detail !== false; // default to true (high detail)
+    // sample to 1 point per hour for low detail or 1 point per 5 pixels for high detail
+    const maxDetails = detail
+      ? Math.max(10, width / 5, hourToShow)
+      : Math.max(10, hourToShow);
+    const useMean = !detail;
+    // Anchor the x-axis to the full time window so a constant value is drawn as
+    // a horizontal line up to now, instead of ending at the last state change.
+    const now = Date.now();
+    const { points, yAxisOrigin } = coordinatesMinimalResponseCompressedState(
+      this._stateHistory,
+      width,
+      height,
+      maxDetails,
+      {
+        minX: now - hourToShow * HOUR,
+        maxX: now,
+      },
+      useMean
+    );
+    this._coordinates = points;
+    this._yAxisOrigin = yAxisOrigin;
   }
 
   protected render() {
     if (
       !this._config ||
-      !this.hass ||
       !this.context ||
-      !supportsTrendGraphCardFeature(this.hass, this.context)
+      !this._stateObj ||
+      !supportsTrendGraphCardFeatureFromState(this._stateObj)
     ) {
       return nothing;
     }
-    if (!this._coordinates) {
+    if (this._error) {
       return html`
-        <div class="container loading">
-          <ha-spinner size="small"></ha-spinner>
+        <div class="container">
+          <div class="info">${this._error.message || this._error.code}</div>
         </div>
       `;
     }
-    if (!this._coordinates.length) {
+    if (this._coordinates && !this._coordinates.length) {
       return html`
-        <div class="container">
-          <div class="info">No state history found.</div>
+        <div class="container no-history-found">
+          <div class="info">
+            ${this._localize("ui.components.history_charts.no_history_found")}
+          </div>
         </div>
       `;
     }
     return html`
       <hui-graph-base
+        ?loading=${this._loading}
         .coordinates=${this._coordinates}
         .yAxisOrigin=${this._yAxisOrigin}
       ></hui-graph-base>
     `;
   }
 
-  private async _subscribeHistory(): Promise<() => Promise<void>> {
+  private _unsubscribeHistory() {
+    if (this._subscribed) {
+      this._subscribed.then((unsub) => unsub?.()).catch(() => undefined);
+      this._subscribed = undefined;
+    }
+  }
+
+  protected updated(changedProps: PropertyValues) {
     if (
-      !isComponentLoaded(this.hass!, "history") ||
-      !this.context?.entity_id ||
-      !this._config
+      this.isConnected &&
+      !this._subscribed &&
+      !this._error &&
+      this._config &&
+      this.context?.entity_id
     ) {
-      return () => Promise.resolve();
+      if (
+        changedProps.has("_connection") ||
+        changedProps.has("_stateObj") ||
+        changedProps.has("_config") ||
+        changedProps.has("context")
+      ) {
+        // Retry when what the subscription needs arrives after the first update
+        this._subscribeHistory();
+        return;
+      }
+      if (changedProps.has("_hassConfig")) {
+        const oldConfig = changedProps.get("_hassConfig") as
+          HassConfig | undefined;
+        if (
+          !oldConfig ||
+          oldConfig.components !== this._hassConfig?.components
+        ) {
+          // Retry subscription when the config first arrives, or when
+          // components become available after backend restart
+          this._subscribeHistory();
+        }
+      }
+    }
+  }
+
+  private async _subscribeHistory() {
+    if (
+      !this._hassConfig ||
+      !isComponentLoaded(this._hassConfig, "history") ||
+      !this._connection ||
+      !this._stateObj ||
+      !this.context?.entity_id ||
+      !this._config ||
+      this._subscribed
+    ) {
+      return;
     }
 
     const hourToShow = this._config.hours_to_show ?? DEFAULT_HOURS_TO_SHOW;
-    const detail = this._config.detail !== false; // default to true (high detail)
-
-    return subscribeHistoryStatesTimeWindow(
-      this.hass!,
+    this._subscribed = subscribeHistoryStatesTimeWindow(
+      this._connection,
+      () =>
+        this._stateObj ? { [this._stateObj.entity_id]: this._stateObj } : {},
       (historyStates) => {
         const entityId = this.context!.entity_id!;
         let history = historyStates[entityId];
         if (!history?.length) {
-          const stateObj = this.hass!.states[entityId];
+          const stateObj = this._stateObj;
           if (stateObj) {
             history = limitedHistoryFromStateObj(stateObj);
           }
         }
-        // sample to 1 point per hour for low detail or 1 point per 5 pixels for high detail
-        const maxDetails = detail
-          ? Math.max(10, this.clientWidth / 5, hourToShow)
-          : Math.max(10, hourToShow);
-        const useMean = !detail;
-        const { points, yAxisOrigin } =
-          coordinatesMinimalResponseCompressedState(
-            history,
-            this.clientWidth,
-            this.clientHeight,
-            maxDetails,
-            undefined,
-            useMean
-          );
-        this._coordinates = points;
-        this._yAxisOrigin = yAxisOrigin;
+        this._stateHistory = history ?? [];
+        this._loading = false;
+        this._calculateCoordinates();
       },
       hourToShow,
       [this.context!.entity_id!]
-    );
+    ).catch((err) => {
+      this._subscribed = undefined;
+      this._error = err;
+      return undefined;
+    });
   }
 
   static styles = css`
@@ -171,7 +350,8 @@ class HuiHistoryChartCardFeature
       pointer-events: none !important;
     }
 
-    .container.loading {
+    .no-history-found {
+      height: 100%;
       width: 100%;
       display: flex;
       justify-content: center;

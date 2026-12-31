@@ -1,8 +1,7 @@
 import type { HomeAssistant } from "../../types";
 
 export type LovelaceDashboard =
-  | LovelaceYamlDashboard
-  | LovelaceStorageDashboard;
+  LovelaceYamlDashboard | LovelaceStorageDashboard;
 
 interface LovelaceGenericDashboard {
   id: string;
@@ -34,35 +33,41 @@ export interface LovelaceDashboardCreateParams extends LovelaceDashboardMutableP
   mode: "storage";
 }
 
+/** Optional suggested values for dashboard creation (for example from a strategy). */
+export interface LovelaceDashboardSuggestions {
+  title?: string;
+  icon?: string;
+}
+
 export const fetchDashboards = (
-  hass: HomeAssistant
+  callWS: HomeAssistant["callWS"]
 ): Promise<LovelaceDashboard[]> =>
-  hass.callWS({
+  callWS({
     type: "lovelace/dashboards/list",
   });
 
 export const createDashboard = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   values: LovelaceDashboardCreateParams
 ) =>
-  hass.callWS<LovelaceDashboard>({
+  callWS<LovelaceDashboard>({
     type: "lovelace/dashboards/create",
     ...values,
   });
 
 export const updateDashboard = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   id: string,
   updates: Partial<LovelaceDashboardMutableParams>
 ) =>
-  hass.callWS<LovelaceDashboard>({
+  callWS<LovelaceDashboard>({
     type: "lovelace/dashboards/update",
     dashboard_id: id,
     ...updates,
   });
 
-export const deleteDashboard = (hass: HomeAssistant, id: string) =>
-  hass.callWS({
+export const deleteDashboard = (callWS: HomeAssistant["callWS"], id: string) =>
+  callWS({
     type: "lovelace/dashboards/delete",
     dashboard_id: id,
   });

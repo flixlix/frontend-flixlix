@@ -1,23 +1,45 @@
+import type { RenderItemFunction } from "@lit-labs/virtualizer/virtualize";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, eventOptions, property, state } from "lit/decorators";
-import type { RenderItemFunction } from "@lit-labs/virtualizer/virtualize";
-import { mdiRestart } from "@mdi/js";
+import {
+  customElement,
+  eventOptions,
+  property,
+  queryAll,
+  state,
+} from "lit/decorators";
+import { styleMap } from "lit/directives/style-map";
 import { isComponentLoaded } from "../../common/config/is_component_loaded";
+import { consume } from "../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../common/decorators/consume-context-entry";
 import { restoreScroll } from "../../common/decorators/restore-scroll";
+import { fireEvent } from "../../common/dom/fire_event";
+import type {
+  HASSDomEvent,
+  HASSDomTargetEvent,
+} from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
+import { configContext } from "../../data/context";
 import type {
   HistoryResult,
   LineChartUnit,
   TimelineEntity,
 } from "../../data/history";
+import { expectedHistoryCharts } from "../../data/history";
 import { loadVirtualizer } from "../../resources/virtualizer";
-import type { HomeAssistant } from "../../types";
-import type { StateHistoryChartLine } from "./state-history-chart-line";
-import type { StateHistoryChartTimeline } from "./state-history-chart-timeline";
-import "../ha-fab";
-import "../ha-svg-icon";
+import { SkeletonLoadingController } from "../skeleton/skeleton-loading-controller";
+import { chartPlaceholderStyles } from "./chart-placeholder";
 import "./state-history-chart-line";
+import type { StateHistoryChartLine } from "./state-history-chart-line";
 import "./state-history-chart-timeline";
+import {
+  timelineHeight,
+  type StateHistoryChartTimeline,
+} from "./state-history-chart-timeline";
 
 const CANVAS_TIMELINE_ROWS_CHUNK = 10; // Split up the canvases to avoid hitting the render limit
 
@@ -39,18 +61,22 @@ declare global {
       end: number;
       chartIndex: number;
     };
+    "history-charts-zoom": { start: number; end: number };
   }
 }
 
 @customElement("state-history-charts")
 export class StateHistoryCharts extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public historyData?: HistoryResult;
 
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: false }) public names?: Record<string, string>;
+
+  @property({ attribute: false }) public colors?: Record<
+    string,
+    string | undefined
+  >;
 
   @property({ type: Boolean, reflect: true }) public virtualize = false;
 
@@ -64,11 +90,31 @@ export class StateHistoryCharts extends LitElement {
 
   @property({ attribute: "show-names", type: Boolean }) public showNames = true;
 
+  // Render timeline row names inside the plot (under each bar) instead of in a
+  // left-hand column. Opt-in; used by the history panel and history-graph card.
+  @property({ attribute: "inside-labels", type: Boolean })
+  public insideLabels = false;
+
   @property({ attribute: "click-for-more-info", type: Boolean })
   public clickForMoreInfo = true;
 
   @property({ attribute: "is-loading-data", type: Boolean })
   public isLoadingData = false;
+
+  /** The entities being loaded, so their charts' space can be held */
+  @property({ attribute: false }) public loadingEntityIds?: string[];
+
+  /** Whether those entities' charts are split by device class */
+  @property({ attribute: "split-device-classes", type: Boolean })
+  public splitDeviceClasses = false;
+
+  protected readonly _skeletonLoading = new SkeletonLoadingController(
+    this,
+    () =>
+      isComponentLoaded(this._hassConfig, "history") &&
+      this.isLoadingData &&
+      !this.historyData
+  );
 
   @property({ attribute: "logarithmic-scale", type: Boolean })
   public logarithmicScale = false;
@@ -97,7 +143,33 @@ export class StateHistoryCharts extends LitElement {
 
   @state() private _chartCount = 0;
 
-  @state() private _hasZoomedCharts = false;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  /* The states only shape the placeholders shown while loading, so they are
+     only followed then, rather than on every state change once charts are drawn */
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_placeholderEntityIds"] })
+  private _placeholderStates?: Record<string, HassEntityState> | null;
+
+  // Read by @consumeEntityStates
+  protected get _placeholderEntityIds(): string[] | undefined {
+    return this.isLoadingData && !this.historyData
+      ? this.loadingEntityIds
+      : undefined;
+  }
+
+  @queryAll("state-history-chart-line, state-history-chart-timeline")
+  private _chartComponents!: NodeListOf<
+    StateHistoryChartLine | StateHistoryChartTimeline
+  >;
 
   private _isSyncing = false;
 
@@ -105,21 +177,19 @@ export class StateHistoryCharts extends LitElement {
   @restoreScroll(".container") private _savedScrollPos?: number;
 
   protected render() {
-    if (!isComponentLoaded(this.hass, "history")) {
+    if (!isComponentLoaded(this._hassConfig, "history")) {
       return html`<div class="info">
-        ${this.hass.localize("ui.components.history_charts.history_disabled")}
+        ${this._localize("ui.components.history_charts.history_disabled")}
       </div>`;
     }
 
     if (this.isLoadingData && !this.historyData) {
-      return html`<div class="info">
-        ${this.hass.localize("ui.components.history_charts.loading_history")}
-      </div>`;
+      return this._renderLoading();
     }
 
     if (this._isHistoryEmpty()) {
       return html`<div class="info">
-        ${this.hass.localize("ui.components.history_charts.no_history_found")}
+        ${this._localize("ui.components.history_charts.no_history_found")}
       </div>`;
     }
     const combinedItems = this.historyData!.timeline.length
@@ -133,35 +203,99 @@ export class StateHistoryCharts extends LitElement {
     this._chartCount = combinedItems.length;
 
     return html`
-      ${this.virtualize
-        ? html`<div
-            class="container ha-scrollbar"
-            @scroll=${this._saveScrollPos}
-          >
-            <lit-virtualizer
-              scroller
-              class="ha-scrollbar"
-              .items=${combinedItems}
-              .renderItem=${this._renderHistoryItem}
+      ${
+        this.virtualize
+          ? html`<div
+              class="container ha-scrollbar"
+              @scroll=${this._saveScrollPos}
             >
-            </lit-virtualizer>
-          </div>`
-        : html`${combinedItems.map((item, index) =>
-            this._renderHistoryItem(item, index)
-          )}`}
-      ${this.syncCharts && this._hasZoomedCharts
-        ? html`<ha-fab
-            slot="fab"
-            class="reset-button"
-            .label=${this.hass.localize(
-              "ui.components.history_charts.zoom_reset"
-            )}
-            @click=${this._handleGlobalZoomReset}
-          >
-            <ha-svg-icon slot="icon" .path=${mdiRestart}></ha-svg-icon>
-          </ha-fab>`
-        : nothing}
+              <lit-virtualizer
+                scroller
+                class="ha-scrollbar"
+                .items=${combinedItems}
+                .renderItem=${this._renderHistoryItem}
+              >
+              </lit-virtualizer>
+            </div>`
+          : html`${combinedItems.map((item, index) =>
+              this._renderHistoryItem(item, index)
+            )}`
+      }
     `;
+  }
+
+  /* Takes the space the charts will, so nothing moves when they arrive */
+  private _renderLoading() {
+    const label = this._localize(
+      "ui.components.history_charts.loading_history"
+    );
+
+    const expected =
+      this.loadingEntityIds &&
+      this._placeholderStates &&
+      !this.height &&
+      !this.virtualize
+        ? expectedHistoryCharts(
+            this.loadingEntityIds,
+            this._placeholderStates,
+            this._hassConfig.unit_system.temperature,
+            this.splitDeviceClasses
+          )
+        : undefined;
+
+    if (!expected || (!expected.lines && !expected.timelineRows)) {
+      // A chart given a height holds its space already, and its skeleton
+      // fills it
+      return html`<div
+        class="info"
+        data-skeleton="block"
+        style=${styleMap({
+          height: this.virtualize ? undefined : this.height,
+        })}
+      >
+        ${label}
+      </div>`;
+    }
+
+    // Only the first chart says what's happening, for where no skeleton is
+    // drawn
+    const timeline = expected.timelineRows
+      ? html`<div class="entry-container timeline">
+          <div
+            class="info"
+            data-skeleton="block"
+            style=${styleMap({
+              height: `${timelineHeight(
+                expected.timelineRows,
+                this.insideLabels && this.showNames
+              )}px`,
+            })}
+          >
+            ${label}
+          </div>
+        </div>`
+      : nothing;
+
+    const lines = Array.from(
+      { length: expected.lines },
+      (_, index) =>
+        html`<div class="entry-container line placeholder-container">
+          <div class="info placeholder" data-skeleton="block">
+            ${index === 0 && !expected.timelineRows ? label : nothing}
+          </div>
+          ${
+            // The loaded chart only has a legend when it shows names
+            this.showNames
+              ? html`<div
+                  class="legend-placeholder"
+                  data-skeleton="text"
+                ></div>`
+              : nothing
+          }
+        </div>`
+    );
+
+    return html`${timeline}${lines}`;
   }
 
   private _renderHistoryItem: RenderItemFunction<
@@ -174,7 +308,6 @@ export class StateHistoryCharts extends LitElement {
     if (!Array.isArray(item)) {
       return html`<div class="entry-container line">
         <state-history-chart-line
-          .hass=${this.hass}
           .unit=${item.unit}
           .data=${item.data}
           .identifier=${item.identifier}
@@ -183,6 +316,7 @@ export class StateHistoryCharts extends LitElement {
           .endTime=${this._computedEndTime}
           .paddingYAxis=${this._maxYWidth}
           .names=${this.names}
+          .colors=${this.colors}
           .chartIndex=${index}
           .clickForMoreInfo=${this.clickForMoreInfo}
           .logarithmicScale=${this.logarithmicScale}
@@ -193,17 +327,17 @@ export class StateHistoryCharts extends LitElement {
           @chart-zoom-with-index=${this._handleTimelineSync}
           .height=${this.virtualize ? undefined : this.height}
           .expandLegend=${this.expandLegend}
-          ?hide-reset-button=${this.syncCharts}
+          .zoomSlider=${this.syncCharts ? "never" : "auto"}
         ></state-history-chart-line>
       </div> `;
     }
     return html`<div class="entry-container timeline">
       <state-history-chart-timeline
-        .hass=${this.hass}
         .data=${item}
         .startTime=${this._computedStartTime}
         .endTime=${this._computedEndTime}
         .showNames=${this.showNames}
+        .insideLabels=${this.insideLabels}
         .names=${this.names}
         .narrow=${this.narrow}
         .chunked=${this.virtualize}
@@ -212,15 +346,12 @@ export class StateHistoryCharts extends LitElement {
         .clickForMoreInfo=${this.clickForMoreInfo}
         @y-width-changed=${this._yWidthChanged}
         @chart-zoom-with-index=${this._handleTimelineSync}
-        ?hide-reset-button=${this.syncCharts}
+        .zoomSlider=${this.syncCharts ? "never" : "auto"}
       ></state-history-chart-timeline>
     </div> `;
   };
 
   protected shouldUpdate(changedProps: PropertyValues): boolean {
-    if (changedProps.size === 1 && changedProps.has("hass")) {
-      return false;
-    }
     if (
       changedProps.size === 1 &&
       changedProps.has("_maxYWidth") &&
@@ -244,7 +375,12 @@ export class StateHistoryCharts extends LitElement {
       )
     ) {
       // Don't recompute times when we just want to update layout
-      const now = new Date();
+      // A browser clock behind the server's would put the newest states past
+      // the end time, and the charts drop those. Rounded up because Date
+      // truncates their sub-millisecond timestamps.
+      const now = new Date(
+        Math.max(Date.now(), Math.ceil(this._newestStateTime()))
+      );
 
       this._computedEndTime =
         this.upToNow || !this.endTime || this.endTime > now
@@ -255,7 +391,7 @@ export class StateHistoryCharts extends LitElement {
         this._computedStartTime = this.startTime;
       } else if (this.hoursToShow) {
         this._computedStartTime = new Date(
-          new Date().getTime() - 60 * 60 * this.hoursToShow * 1000
+          now.getTime() - 60 * 60 * this.hoursToShow * 1000
         );
       } else {
         let minTimeAll = (this.historyData?.timeline ?? []).reduce(
@@ -297,13 +433,13 @@ export class StateHistoryCharts extends LitElement {
     }
   }
 
-  private _yWidthChanged(e: CustomEvent<HASSDomEvents["y-width-changed"]>) {
+  private _yWidthChanged(e: HASSDomEvent<HASSDomEvents["y-width-changed"]>) {
     this._childYWidths[e.detail.chartIndex] = e.detail.value;
     this._maxYWidth = Math.max(...Object.values(this._childYWidths), 0);
   }
 
   private _handleTimelineSync(
-    e: CustomEvent<HASSDomEvents["chart-zoom-with-index"]>
+    e: HASSDomEvent<HASSDomEvents["chart-zoom-with-index"]>
   ) {
     if (!this.syncCharts || this._isSyncing) {
       return;
@@ -311,7 +447,7 @@ export class StateHistoryCharts extends LitElement {
 
     const { start, end, chartIndex } = e.detail;
 
-    this._hasZoomedCharts = start !== 0 || end !== 100;
+    fireEvent(this, "history-charts-zoom", { start, end });
     this._syncZoomToAllCharts(start, end, chartIndex);
   }
 
@@ -323,11 +459,7 @@ export class StateHistoryCharts extends LitElement {
     this._isSyncing = true;
 
     requestAnimationFrame(() => {
-      const chartComponents = this.renderRoot.querySelectorAll(
-        "state-history-chart-line, state-history-chart-timeline"
-      ) as unknown as (StateHistoryChartLine | StateHistoryChartTimeline)[];
-
-      chartComponents.forEach((chartComponent, index) => {
+      this._chartComponents.forEach((chartComponent, index) => {
         if (index === sourceChartIndex) {
           return;
         }
@@ -341,25 +473,27 @@ export class StateHistoryCharts extends LitElement {
     });
   }
 
-  private _handleGlobalZoomReset() {
-    this._hasZoomedCharts = false;
-    this._isSyncing = true;
+  public zoom(start: number, end: number) {
+    this._syncZoomToAllCharts(start, end);
+  }
 
-    requestAnimationFrame(() => {
-      const chartComponents = this.renderRoot.querySelectorAll(
-        "state-history-chart-line, state-history-chart-timeline"
+  private _newestStateTime(): number {
+    let newest = 0;
+    for (const entity of this.historyData?.timeline ?? []) {
+      newest = Math.max(
+        newest,
+        entity.data[entity.data.length - 1]?.last_changed ?? 0
       );
-
-      chartComponents.forEach((chartComponent: any) => {
-        const chartBase =
-          chartComponent.renderRoot?.querySelector("ha-chart-base");
-
-        if (chartBase && chartBase.chart) {
-          chartBase.zoom(0, 100);
-        }
-      });
-      this._isSyncing = false;
-    });
+    }
+    for (const unit of this.historyData?.line ?? []) {
+      for (const entity of unit.data) {
+        newest = Math.max(
+          newest,
+          entity.states[entity.states.length - 1]?.last_changed ?? 0
+        );
+      }
+    }
+    return newest;
   }
 
   private _isHistoryEmpty(): boolean {
@@ -373,7 +507,7 @@ export class StateHistoryCharts extends LitElement {
   }
 
   @eventOptions({ passive: true })
-  private _saveScrollPos(e: Event) {
+  private _saveScrollPos(e: HASSDomTargetEvent<HTMLDivElement>) {
     this._savedScrollPos = (e.target as HTMLDivElement).scrollTop;
   }
 
@@ -401,12 +535,12 @@ export class StateHistoryCharts extends LitElement {
 
     .entry-container {
       width: 100%;
+      overflow: visible;
     }
 
     .entry-container.line {
       flex: 1;
       padding-top: 8px;
-      overflow: hidden;
     }
 
     .entry-container:hover {
@@ -429,6 +563,10 @@ export class StateHistoryCharts extends LitElement {
       margin-top: 16px;
     }
 
+    .entry-container.timeline:not(:first-child) {
+      margin-top: var(--ha-space-8);
+    }
+
     .container,
     lit-virtualizer {
       height: 100%;
@@ -443,12 +581,8 @@ export class StateHistoryCharts extends LitElement {
     state-history-chart-line {
       width: 100%;
     }
-    .reset-button {
-      position: fixed;
-      bottom: calc(24px + var(--safe-area-inset-bottom));
-      right: calc(24px + var(--safe-area-inset-bottom));
-      z-index: 1;
-    }
+
+    ${chartPlaceholderStyles}
   `;
 }
 

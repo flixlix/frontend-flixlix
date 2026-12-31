@@ -1,30 +1,60 @@
+import type { ContextType } from "@lit/context";
+import { subHours } from "date-fns";
+import type {
+  Connection,
+  HassConfig,
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import memoizeOne from "memoize-one";
+import { theme2hex } from "../../../common/color/convert-color";
 import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
+import { consumeEntityStates } from "../../../common/decorators/consume-context-entry";
 import { createSearchParam } from "../../../common/url/search-params";
+import { computeRTL } from "../../../common/util/compute_rtl";
+import { deepEqual } from "../../../common/util/deep-equal";
+import {
+  DEFAULT_CHART_WIDTH,
+  MIN_TIME_BETWEEN_UPDATES,
+} from "../../../components/chart/ha-chart-base";
 import "../../../components/chart/state-history-charts";
 import "../../../components/ha-alert";
 import "../../../components/ha-card";
 import "../../../components/ha-icon-next";
 import "../../../components/ha-tooltip";
 import {
+  apiContext,
+  configContext,
+  connectionContext,
+  entitiesContext,
+  formattersContext,
+  internationalizationContext,
+} from "../../../data/context";
+import {
   computeHistory,
+  computeHistoryUpdateDelay,
   convertStatisticsToHistory,
+  countHistoryStates,
+  createHistoryUpdateCoalescer,
   mergeHistoryResults,
   subscribeHistoryStatesTimeWindow,
   type HistoryResult,
+  type HistoryStates,
+  type HistoryUpdateCoalescer,
 } from "../../../data/history";
-import { fetchStatistics } from "../../../data/recorder";
-import { getSensorNumericDeviceClasses } from "../../../data/sensor";
-import type { HomeAssistant } from "../../../types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
-import { hasConfigOrEntitiesChanged } from "../common/has-changed";
+import { fetchStatistics, type Statistics } from "../../../data/recorder";
+import type {
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+} from "../../../types";
 import { processConfigEntities } from "../common/process-config-entities";
-import type { EntityConfig } from "../entity-rows/types";
 import type { LovelaceCard, LovelaceGridOptions } from "../types";
-import type { HistoryGraphCardConfig } from "./types";
+import type { GraphEntityConfig, HistoryGraphCardConfig } from "./types";
 
 export const DEFAULT_HOURS_TO_SHOW = 24;
 
@@ -40,21 +70,51 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
     return { type: "history-graph", entities: ["sun.sun"] };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _history?: HistoryResult;
-
-  @state() private _statisticsHistory?: HistoryResult;
 
   @state() private _config?: HistoryGraphCardConfig;
 
   @state() private _error?: { code: string; message: string };
 
-  private _names: Record<string, string> = {};
+  @state() private _entityIds: string[] = [];
 
-  private _entityIds: string[] = [];
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_entityIds"] })
+  private _stateObjs?: HassEntityStates | null;
 
-  private _entities: EntityConfig[] = [];
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entityRegistry?: ContextType<typeof entitiesContext>;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: HomeAssistantFormatters;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _hassConfig?: HassConfig;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: (value) => value?.connection,
+  })
+  private _connection?: Connection;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api?: ContextType<typeof apiContext>;
+
+  private _colors: Record<string, string | undefined> = {};
+
+  private _entities: GraphEntityConfig[] = [];
 
   private _historyLinkId = `history-${Math.random().toString(36).substring(2, 9)}`;
 
@@ -64,10 +124,18 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
 
   private _subscribed?: Promise<(() => Promise<void>) | undefined>;
 
+  private _historyUpdates?: HistoryUpdateCoalescer;
+
+  private _combinedHistory?: HistoryStates;
+
+  private _statistics?: Statistics;
+
   private _stateHistory?: HistoryResult;
 
+  private _statisticsHistory?: HistoryResult;
+
   public getCardSize(): number {
-    return this._config?.title ? 2 : 0 + 2 * (this._entityIds?.length || 1);
+    return (this._config?.title ? 2 : 0) + 2 * (this._entityIds?.length || 1);
   }
 
   getGridOptions(): LovelaceGridOptions {
@@ -95,26 +163,66 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
     this._hoursToShow = config.hours_to_show || DEFAULT_HOURS_TO_SHOW;
 
     this._config = config;
-    this._computeNames();
+    this._computeColors();
   }
 
-  private _computeNames() {
-    if (!this.hass || !this._config) {
+  private _names: Record<string, string> = {};
+
+  private _computeNames = memoizeOne(
+    (
+      entities: GraphEntityConfig[],
+      stateObjs: HassEntityStates | undefined,
+      formatters: HomeAssistantFormatters | undefined
+    ): Record<string, string> => {
+      const names: Record<string, string> = {};
+      if (!formatters) {
+        return names;
+      }
+      entities.forEach((entity) => {
+        // Leave unset so timeline/line charts use computeHistory's Device ▸ Entity
+        // labels. Only YAML `name` overrides that default.
+        if (entity.name === undefined) {
+          return;
+        }
+        const stateObj =
+          stateObjs?.[entity.entity] ??
+          ({
+            entity_id: entity.entity,
+            state: "unavailable",
+            attributes: {},
+          } as HassEntityState);
+        names[entity.entity] = formatters.formatEntityName(
+          stateObj,
+          entity.name
+        );
+      });
+      // A new object makes the charts rebuild their data
+      if (!deepEqual(names, this._names)) {
+        this._names = names;
+      }
+      return this._names;
+    }
+  );
+
+  private _computeColors() {
+    if (!this._config) {
       return;
     }
-    this._names = {};
+    this._colors = {};
     this._entities.forEach((entity) => {
-      const stateObj = this.hass!.states[entity.entity];
-      this._names[entity.entity] = stateObj
-        ? computeLovelaceEntityName(this.hass!, stateObj, entity.name)
-        : entity.entity;
+      // if color = undefined, it is automatically defined inside a chart component
+      this._colors[entity.entity] = entity.color
+        ? theme2hex(entity.color)
+        : undefined;
     });
   }
 
   public willUpdate(changedProps: PropertyValues) {
     super.willUpdate(changedProps);
-    if (changedProps.has("hass")) {
-      this._computeNames();
+    if (changedProps.has("_formatters")) {
+      this._computeStateHistory();
+      this._computeStatisticsHistory();
+      this._mergeHistory();
     }
   }
 
@@ -131,36 +239,37 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
   }
 
   private async _subscribeHistory() {
-    if (!isComponentLoaded(this.hass!, "history") || this._subscribed) {
+    if (
+      !this._connection ||
+      !this._hassConfig ||
+      !isComponentLoaded(this._hassConfig, "history") ||
+      this._subscribed
+    ) {
       return;
     }
 
-    const { numeric_device_classes: sensorNumericDeviceClasses } =
-      await getSensorNumericDeviceClasses(this.hass!);
-
-    if (!this.isConnected) {
-      return; // Skip subscribe if we already disconnected while awaiting
-    }
-
-    this._subscribed = subscribeHistoryStatesTimeWindow(
-      this.hass!,
+    // The first message is applied right away, live updates to a large history are coalesced
+    const historyUpdates = createHistoryUpdateCoalescer(
       (combinedHistory) => {
-        if (!this._subscribed) {
-          // Message came in before we had a chance to unload
-          return;
-        }
-
-        this._stateHistory = computeHistory(
-          this.hass!,
-          combinedHistory,
-          this._entityIds,
-          this.hass!.localize,
-          sensorNumericDeviceClasses,
-          this._config?.split_device_classes
-        );
-
+        this._combinedHistory = combinedHistory;
+        this._computeStateHistory();
         this._mergeHistory();
       },
+      (combinedHistory) =>
+        computeHistoryUpdateDelay(
+          countHistoryStates(combinedHistory),
+          this._hoursToShow * 60 * 60 * 1000,
+          (this.clientWidth || DEFAULT_CHART_WIDTH) * window.devicePixelRatio,
+          MIN_TIME_BETWEEN_UPDATES
+        )
+    );
+    this._historyUpdates = historyUpdates;
+
+    this._subscribed = subscribeHistoryStatesTimeWindow(
+      this._connection,
+      () => this._stateObjs ?? {},
+      // Messages that come in after unloading or resubscribing reach a cancelled coalescer
+      (combinedHistory) => historyUpdates.update(combinedHistory),
       this._hoursToShow,
       this._entityIds
     ).catch((err) => {
@@ -169,9 +278,64 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
       return undefined;
     });
 
-    await this._fetchStatistics(sensorNumericDeviceClasses);
+    await this._fetchStatistics();
 
     this._setRedrawTimer();
+  }
+
+  private get _rtl() {
+    return computeRTL(
+      this._i18n!.language,
+      this._i18n!.translationMetadata.translations
+    );
+  }
+
+  private _computeStateHistory() {
+    if (
+      !this._combinedHistory ||
+      !this._entityRegistry ||
+      !this._hassConfig ||
+      !this._i18n ||
+      !this._formatters
+    ) {
+      return;
+    }
+    this._stateHistory = computeHistory(
+      this._stateObjs ?? {},
+      this._entityRegistry,
+      this._hassConfig,
+      this._i18n.locale,
+      this._i18n.localize,
+      this._formatters.formatEntityName,
+      this._rtl,
+      this._combinedHistory,
+      this._entityIds,
+      this._config?.split_device_classes
+    );
+  }
+
+  private _computeStatisticsHistory() {
+    if (
+      !this._statistics ||
+      !this._entityRegistry ||
+      !this._hassConfig ||
+      !this._i18n ||
+      !this._formatters
+    ) {
+      return;
+    }
+    this._statisticsHistory = convertStatisticsToHistory(
+      this._stateObjs ?? {},
+      this._entityRegistry,
+      this._hassConfig,
+      this._i18n.locale,
+      this._i18n.localize,
+      this._formatters.formatEntityName,
+      this._rtl,
+      this._statistics,
+      this._entityIds,
+      this._config?.split_device_classes
+    );
   }
 
   private _mergeHistory() {
@@ -184,17 +348,16 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
     }
   }
 
-  private async _fetchStatistics(sensorNumericDeviceClasses: string[]) {
-    if (this._hoursToShow < 1) {
+  private async _fetchStatistics() {
+    if (this._hoursToShow < 1 || !this._api) {
       // Statistics are hourly aggregates, not useful for sub-hour windows
       return;
     }
     const now = new Date();
-    const start = new Date();
-    start.setHours(start.getHours() - this._hoursToShow - 1);
+    const start = subHours(now, this._hoursToShow + 1);
 
-    const statistics = await fetchStatistics(
-      this.hass!,
+    this._statistics = await fetchStatistics(
+      this._api.callWS,
       start,
       now,
       this._entityIds,
@@ -203,14 +366,7 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
       ["mean", "state"]
     );
 
-    this._statisticsHistory = convertStatisticsToHistory(
-      this.hass!,
-      statistics,
-      this._entityIds,
-      sensorNumericDeviceClasses,
-      this._config?.split_device_classes
-    );
-
+    this._computeStatisticsHistory();
     this._mergeHistory();
   }
 
@@ -230,84 +386,80 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
 
   private _unsubscribeHistory() {
     clearInterval(this._interval);
+    this._historyUpdates?.cancel();
+    this._historyUpdates = undefined;
     if (this._subscribed) {
-      this._subscribed.then((unsub) => unsub?.());
+      this._subscribed.then((unsub) => unsub?.()).catch(() => undefined);
       this._subscribed = undefined;
     }
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return (
-      hasConfigOrEntitiesChanged(this, changedProps) ||
-      changedProps.size > 1 ||
-      !changedProps.has("hass")
-    );
-  }
-
   protected updated(changedProps: PropertyValues) {
     super.updated(changedProps);
-    if (
-      !this._config ||
-      !this.hass ||
-      !this._hoursToShow ||
-      !this._entityIds.length
-    ) {
-      return;
-    }
-
-    if (!changedProps.has("_config") && !changedProps.has("hass")) {
+    if (!this._config || !this._hoursToShow || !this._entityIds.length) {
       return;
     }
 
     const oldConfig = changedProps.get("_config") as
-      | HistoryGraphCardConfig
-      | undefined;
+      HistoryGraphCardConfig | undefined;
 
     if (
-      changedProps.has("_config") &&
-      (oldConfig?.entities !== this._config.entities ||
-        oldConfig?.hours_to_show !== this._config.hours_to_show)
+      changedProps.has("_connection") ||
+      (changedProps.has("_config") &&
+        (oldConfig?.entities !== this._config.entities ||
+          oldConfig?.hours_to_show !== this._config.hours_to_show))
     ) {
       this._unsubscribeHistory();
+      this._error = undefined;
+      this._subscribeHistory();
+    } else if (
+      this.isConnected &&
+      !this._subscribed &&
+      !this._error &&
+      changedProps.has("_hassConfig")
+    ) {
+      // Retry subscription when components become available after backend restart
       this._subscribeHistory();
     }
   }
 
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config || !this._i18n) {
       return nothing;
     }
-    const now = new Date();
-    now.setHours(now.getHours() - this._hoursToShow);
+    const start = subHours(new Date(), this._hoursToShow);
     const configUrl = `/history?${createSearchParam({
       entity_id: this._entityIds.join(","),
       back: "1",
-      start_date: now.toISOString(),
+      start_date: start.toISOString(),
     })}`;
 
     const columns = this._config.grid_options?.columns ?? 12;
     const narrow = typeof columns === "number" && columns <= 12;
     const hasFixedHeight = typeof this._config.grid_options?.rows === "number";
+    const showNames = this._config.show_names !== false;
 
     return html`
       <ha-card>
-        ${this._config.title
-          ? html`
-              <h1 class="card-header">
-                ${this._config.title}
-                <a
-                  id=${this._historyLinkId}
-                  href=${configUrl}
-                  aria-label=${this.hass.localize("panel.history")}
-                >
-                  <ha-icon-next></ha-icon-next>
-                </a>
-                <ha-tooltip for=${this._historyLinkId} placement="left">
-                  ${this.hass.localize("panel.history")}
-                </ha-tooltip>
-              </h1>
-            `
-          : nothing}
+        ${
+          this._config.title
+            ? html`
+                <h1 class="card-header">
+                  ${this._config.title}
+                  <a
+                    id=${this._historyLinkId}
+                    href=${configUrl}
+                    aria-label=${this._i18n.localize("panel.history")}
+                  >
+                    <ha-icon-next></ha-icon-next>
+                  </a>
+                  <ha-tooltip for=${this._historyLinkId} placement="left">
+                    ${this._i18n.localize("panel.history")}
+                  </ha-tooltip>
+                </h1>
+              `
+            : nothing
+        }
         <div
           class="content ${classMap({
             "has-header": !!this._config.title,
@@ -315,33 +467,40 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
             "has-height": hasFixedHeight,
           })}"
         >
-          ${this._error
-            ? html`
-                <ha-alert alert-type="error">
-                  ${this.hass.localize("ui.components.history_charts.error")}:
-                  ${this._error.message || this._error.code}
-                </ha-alert>
-              `
-            : html`
-                <state-history-charts
-                  .hass=${this.hass}
-                  .isLoadingData=${!this._history}
-                  .historyData=${this._history}
-                  .names=${this._names}
-                  up-to-now
-                  .hoursToShow=${this._hoursToShow}
-                  .showNames=${this._config.show_names !== undefined
-                    ? this._config.show_names
-                    : true}
-                  .logarithmicScale=${this._config.logarithmic_scale || false}
-                  .minYAxis=${this._config.min_y_axis}
-                  .maxYAxis=${this._config.max_y_axis}
-                  .fitYData=${this._config.fit_y_data || false}
-                  .height=${hasFixedHeight ? "100%" : undefined}
-                  .narrow=${narrow}
-                  .expandLegend=${this._config.expand_legend}
-                ></state-history-charts>
-              `}
+          ${
+            this._error
+              ? html`
+                  <ha-alert alert-type="error">
+                    ${this._i18n.localize("ui.components.history_charts.error")}:
+                    ${this._error.message || this._error.code}
+                  </ha-alert>
+                `
+              : html`
+                  <state-history-charts
+                    .isLoadingData=${!this._history}
+                    .historyData=${this._history}
+                    .loadingEntityIds=${this._entityIds}
+                    ?split-device-classes=${this._config.split_device_classes}
+                    .names=${this._computeNames(
+                      this._entities,
+                      this._stateObjs ?? undefined,
+                      this._formatters
+                    )}
+                    up-to-now
+                    .hoursToShow=${this._hoursToShow}
+                    .showNames=${showNames}
+                    ?inside-labels=${this._config.label_position === "below"}
+                    .logarithmicScale=${this._config.logarithmic_scale || false}
+                    .minYAxis=${this._config.min_y_axis}
+                    .maxYAxis=${this._config.max_y_axis}
+                    .fitYData=${this._config.fit_y_data || false}
+                    .colors=${this._colors}
+                    .height=${hasFixedHeight ? "100%" : undefined}
+                    .narrow=${narrow}
+                    .expandLegend=${this._config.expand_legend}
+                  ></state-history-charts>
+                `
+          }
         </div>
       </ha-card>
     `;
@@ -366,6 +525,12 @@ export class HuiHistoryGraphCard extends LitElement implements LovelaceCard {
     .content {
       padding: 0 16px 8px;
       flex: 1;
+      overflow: hidden;
+    }
+    .content:has(state-history-charts) {
+      overflow: visible;
+    }
+    .content.has-height:has(state-history-charts) {
       overflow: hidden;
     }
     .has-header {

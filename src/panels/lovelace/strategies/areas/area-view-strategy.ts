@@ -6,6 +6,7 @@ import type { LovelaceCardConfig } from "../../../../data/lovelace/config/card";
 import type { LovelaceSectionRawConfig } from "../../../../data/lovelace/config/section";
 import type { LovelaceViewConfig } from "../../../../data/lovelace/config/view";
 import type { HomeAssistant } from "../../../../types";
+import type { LovelaceStrategyDependency } from "../types";
 import {
   AREA_STRATEGY_GROUP_ICONS,
   computeAreaTileCardConfig,
@@ -34,6 +35,12 @@ const computeHeadingCard = (
 
 @customElement("area-view-strategy")
 export class AreaViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [
+    "entities",
+    "devices",
+    "areas",
+  ];
+
   static async generate(
     config: AreaViewStrategyConfig,
     hass: HomeAssistant
@@ -70,11 +77,15 @@ export class AreaViewStrategy extends ReactiveElement {
 
     const groupedEntities = getAreaGroupedEntities(
       config.area,
-      hass,
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
       config.groups_options
     );
 
-    const computeTileCard = computeAreaTileCardConfig(hass, area.name, true);
+    const computeTileCard = computeAreaTileCardConfig(hass, true);
 
     const {
       lights,

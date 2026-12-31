@@ -1,11 +1,11 @@
 import type { HomeAssistant } from "../types";
 import { handleFetchPromise } from "../util/hass-call-api";
-import type { CloudStatus } from "./cloud";
 
 export interface InstallationType {
   installation_type:
-    | "Home Assistant Operating System"
+    | "Home Assistant OS"
     | "Home Assistant Container"
+    | "Unsupported Third Party Container"
     | "Home Assistant Supervised"
     | "Home Assistant Core"
     | "Unknown";
@@ -49,6 +49,10 @@ export interface CloudLoginMFA extends CloudLoginBase {
   code: string;
 }
 
+export interface OnboardingCloudStatus {
+  logged_in: boolean;
+}
+
 export const fetchOnboardingOverview = () =>
   fetch(`${__HASS_URL__}/api/onboarding`, { credentials: "same-origin" });
 
@@ -67,20 +71,17 @@ export const onboardUserStep = (params: {
     })
   );
 
-export const onboardCoreConfigStep = (hass: HomeAssistant) =>
-  hass.callApi<OnboardingCoreConfigStepResponse>(
-    "POST",
-    "onboarding/core_config"
-  );
+export const onboardCoreConfigStep = (callApi: HomeAssistant["callApi"]) =>
+  callApi<OnboardingCoreConfigStepResponse>("POST", "onboarding/core_config");
 
-export const onboardAnalyticsStep = (hass: HomeAssistant) =>
-  hass.callApi<OnboardingAnalyticsStepResponse>("POST", "onboarding/analytics");
+export const onboardAnalyticsStep = (callApi: HomeAssistant["callApi"]) =>
+  callApi<OnboardingAnalyticsStepResponse>("POST", "onboarding/analytics");
 
 export const onboardIntegrationStep = (
-  hass: HomeAssistant,
+  callApi: HomeAssistant["callApi"],
   params: { client_id: string; redirect_uri: string }
 ) =>
-  hass.callApi<OnboardingIntegrationStepResponse>(
+  callApi<OnboardingIntegrationStepResponse>(
     "POST",
     "onboarding/integration",
     params
@@ -115,7 +116,7 @@ export const loginHaCloud = async (
     })
   );
 
-export const fetchHaCloudStatus = async (): Promise<CloudStatus> =>
+export const fetchHaCloudStatus = async (): Promise<OnboardingCloudStatus> =>
   handleFetchPromise(fetch("/api/onboarding/cloud/status"));
 
 export const signOutHaCloud = async () =>

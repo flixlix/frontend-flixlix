@@ -1,18 +1,41 @@
+import type { ContextType } from "@lit/context";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { html, LitElement, nothing, type PropertyValues } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import "../../components/ha-button";
 import "../../components/ha-spinner";
 import { testAssistSatelliteConnection } from "../../data/assist_satellite";
-import type { HomeAssistant } from "../../types";
-import { documentationUrl } from "../../util/documentation-url";
+import { apiContext, configContext } from "../../data/context";
+import { documentationUrlForVersion } from "../../util/documentation-url";
 import { AssistantSetupStyles } from "./styles";
 
 @customElement("ha-voice-assistant-setup-step-check")
 export class HaVoiceAssistantSetupStepCheck extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public assistEntityId?: string;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["assistEntityId"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config?.version,
+  })
+  private _haVersion?: string;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _status?: "success" | "timeout";
 
@@ -26,8 +49,9 @@ export class HaVoiceAssistantSetupStepCheck extends LitElement {
     }
     if (
       this._status === "success" &&
-      changedProperties.has("hass") &&
-      this.hass.states[this.assistEntityId!]?.state === "idle"
+      (changedProperties.has("_stateObj") ||
+        changedProperties.has("_status")) &&
+      this._stateObj?.state === "idle"
     ) {
       this._nextStep();
     }
@@ -35,55 +59,57 @@ export class HaVoiceAssistantSetupStepCheck extends LitElement {
 
   protected override render() {
     return html`<div class="content">
-      ${this._status === "timeout"
-        ? html`<img
-              src="/static/images/voice-assistant/error.png"
-              alt="Casita Home Assistant error logo"
-            />
-            <h1>
-              ${this.hass.localize(
-                "ui.panel.config.voice_assistants.satellite_wizard.check.failed_title"
-              )}
-            </h1>
-            <p class="secondary">
-              ${this.hass.localize(
-                "ui.panel.config.voice_assistants.satellite_wizard.check.failed_secondary"
-              )}
-            </p>
-            <div class="footer">
-              <ha-button
-                appearance="plain"
-                href=${documentationUrl(
-                  this.hass,
-                  "/voice_control/troubleshooting/#i-dont-get-a-voice-response"
+      ${
+        this._status === "timeout"
+          ? html`<img
+                src="/static/images/voice-assistant/error.png"
+                alt="Casita Home Assistant error logo"
+              />
+              <h1>
+                ${this._localize(
+                  "ui.panel.config.voice_assistants.satellite_wizard.check.failed_title"
                 )}
-              >
-                ${this.hass.localize(
-                  "ui.panel.config.voice_assistants.satellite_wizard.check.help"
-                )}</ha-button
-              >
-              <ha-button @click=${this._testConnection}
-                >${this.hass.localize(
-                  "ui.panel.config.voice_assistants.satellite_wizard.check.retry"
-                )}</ha-button
-              >
-            </div>`
-        : html`<img
-              src="/static/images/voice-assistant/hi.png"
-              alt="Casita Home Assistant hi logo"
-            />
-            <h1>
-              ${this.hass.localize(
-                "ui.panel.config.voice_assistants.satellite_wizard.check.title"
-              )}
-            </h1>
-            <p class="secondary">
-              ${this.hass.localize(
-                "ui.panel.config.voice_assistants.satellite_wizard.check.secondary"
-              )}
-            </p>
+              </h1>
+              <p class="secondary">
+                ${this._localize(
+                  "ui.panel.config.voice_assistants.satellite_wizard.check.failed_secondary"
+                )}
+              </p>
+              <div class="footer">
+                <ha-button
+                  appearance="plain"
+                  href=${documentationUrlForVersion(
+                    this._haVersion ?? "",
+                    "/voice_control/troubleshooting/#i-dont-get-a-voice-response"
+                  )}
+                >
+                  ${this._localize(
+                    "ui.panel.config.voice_assistants.satellite_wizard.check.help"
+                  )}</ha-button
+                >
+                <ha-button @click=${this._testConnection}
+                  >${this._localize(
+                    "ui.panel.config.voice_assistants.satellite_wizard.check.retry"
+                  )}</ha-button
+                >
+              </div>`
+          : html`<img
+                src="/static/images/voice-assistant/hi.png"
+                alt="Casita Home Assistant hi logo"
+              />
+              <h1>
+                ${this._localize(
+                  "ui.panel.config.voice_assistants.satellite_wizard.check.title"
+                )}
+              </h1>
+              <p class="secondary">
+                ${this._localize(
+                  "ui.panel.config.voice_assistants.satellite_wizard.check.secondary"
+                )}
+              </p>
 
-            ${this._showLoader ? html`<ha-spinner></ha-spinner>` : nothing}`}
+              ${this._showLoader ? html`<ha-spinner></ha-spinner>` : nothing}`
+      }
     </div>`;
   }
 
@@ -94,7 +120,7 @@ export class HaVoiceAssistantSetupStepCheck extends LitElement {
       this._showLoader = true;
     }, 3000);
     const result = await testAssistSatelliteConnection(
-      this.hass,
+      this._api.callWS,
       this.assistEntityId!
     );
     clearTimeout(timeout);

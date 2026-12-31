@@ -1,18 +1,28 @@
-import { mdiClose } from "@mdi/js";
+import { mdiClose, mdiMenuDown, mdiMinus, mdiPlus } from "@mdi/js";
 import type { TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, queryAll } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import { fireEvent } from "../common/dom/fire_event";
 import { stopPropagation } from "../common/dom/stop_propagation";
+import "./ha-dropdown";
+import type { HaDropdownSelectEvent } from "./ha-dropdown";
+import "./ha-dropdown-item";
 import "./ha-icon-button";
+import "./ha-svg-icon";
 import "./ha-input-helper-text";
 import "./ha-select";
 import type { HaSelectSelectEvent } from "./ha-select";
 import "./input/ha-input";
 import type { HaInput } from "./input/ha-input";
 
+const SIGNS = [
+  { negative: false, label: "+" },
+  { negative: true, label: "−" },
+];
+
 export interface TimeChangedEvent {
+  negative?: boolean;
   days?: number;
   hours: number;
   minutes: number;
@@ -27,6 +37,10 @@ export class HaBaseTimeInput extends LitElement {
    * Label for the input
    */
   @property() label?: string;
+
+  /** Accessible name for the input when it has no visible label. */
+  @property({ attribute: "accessible-label" })
+  public accessibleLabel?: string;
 
   /**
    * Helper for the input
@@ -132,12 +146,16 @@ export class HaBaseTimeInput extends LitElement {
    */
   @property({ attribute: false }) amPm: "AM" | "PM" = "AM";
 
+  @property({ attribute: "enable-sign", type: Boolean }) enableSign = false;
+
+  @property({ type: Boolean }) negative = false;
+
   @property({ type: Boolean, reflect: true }) public clearable?: boolean;
 
   @property({ attribute: "placeholder-labels", type: Boolean })
   public placeholderLabels = false;
 
-  @queryAll("ha-input") private _inputs?: HaInput[];
+  @queryAll("ha-input") private _inputs?: NodeListOf<HaInput>;
 
   static shadowRootOptions = {
     ...LitElement.shadowRootOptions,
@@ -145,38 +163,89 @@ export class HaBaseTimeInput extends LitElement {
   };
 
   public reportValidity(): boolean {
-    return this._inputs?.every((input) => input.reportValidity()) ?? true;
+    const inputs = this._inputs;
+    if (!inputs) return true;
+    return [...inputs].every((input) => input.reportValidity());
   }
 
   protected render(): TemplateResult {
     return html`
-      ${this.label
-        ? html`<label>${this.label}${this.required ? " *" : ""}</label>`
-        : nothing}
+      ${
+        this.label
+          ? html`<label id="label"
+              >${this.label}${this.required ? " *" : ""}</label
+            >`
+          : nothing
+      }
       <div class="time-input-wrap-wrap">
-        <div class="time-input-wrap">
-          ${this.enableDay
-            ? html`
-                <ha-input
-                  id="day"
-                  type="number"
-                  inputmode="numeric"
-                  .value=${this.days.toFixed()}
-                  .label=${!this.placeholderLabels ? this.dayLabel : ""}
-                  .placeholder=${this.placeholderLabels ? this.dayLabel : ""}
-                  name="days"
-                  @change=${this._valueChanged}
-                  @focusin=${this._onFocus}
-                  without-spin-buttons
-                  .required=${this.required}
-                  .autoValidate=${this.autoValidate}
-                  min="0"
-                  .disabled=${this.disabled}
-                >
-                </ha-input>
-                <div class="time-separator">:</div>
-              `
-            : nothing}
+        <div
+          class="time-input-wrap"
+          role="group"
+          aria-labelledby=${ifDefined(this.label ? "label" : undefined)}
+          aria-label=${ifDefined(this.label ? undefined : this.accessibleLabel)}
+        >
+          ${
+            this.enableSign
+              ? html`<ha-dropdown
+                    placement="bottom-start"
+                    @wa-select=${this._signSelected}
+                    @wa-after-hide=${stopPropagation}
+                    @wa-hide=${stopPropagation}
+                  >
+                    <button
+                      slot="trigger"
+                      type="button"
+                      class="sign"
+                      aria-label=${this.negative ? "-" : "+"}
+                      .disabled=${this.disabled}
+                    >
+                      <ha-svg-icon
+                        .path=${this.negative ? mdiMinus : mdiPlus}
+                      ></ha-svg-icon>
+                      <ha-svg-icon
+                        class="chevron"
+                        .path=${mdiMenuDown}
+                      ></ha-svg-icon>
+                    </button>
+                    ${SIGNS.map(
+                      ({ negative, label }) => html`
+                        <ha-dropdown-item
+                          .value=${negative ? "-" : "+"}
+                          .selected=${this.negative === negative}
+                        >
+                          ${label}
+                        </ha-dropdown-item>
+                      `
+                    )}
+                  </ha-dropdown>
+                  <div class="sign-divider"></div>`
+              : nothing
+          }
+          ${
+            this.enableDay
+              ? html`
+                  <ha-input
+                    id="day"
+                    type="number"
+                    inputmode="numeric"
+                    .value=${this.days.toFixed()}
+                    .label=${!this.placeholderLabels ? this.dayLabel : ""}
+                    .placeholder=${this.placeholderLabels ? this.dayLabel : ""}
+                    name="days"
+                    @change=${this._valueChanged}
+                    @focusin=${this._onFocus}
+                    @keydown=${this._onKeyDown}
+                    without-spin-buttons
+                    .required=${this.required}
+                    .autoValidate=${this.autoValidate}
+                    min="0"
+                    .disabled=${this.disabled}
+                  >
+                  </ha-input>
+                  <div class="time-separator">:</div>
+                `
+              : nothing
+          }
 
           <ha-input
             id="hour"
@@ -188,6 +257,7 @@ export class HaBaseTimeInput extends LitElement {
             name="hours"
             @change=${this._valueChanged}
             @focusin=${this._onFocus}
+            @keydown=${this._onKeyDown}
             without-spin-buttons
             .required=${this.required}
             .autoValidate=${this.autoValidate}
@@ -207,6 +277,7 @@ export class HaBaseTimeInput extends LitElement {
             .placeholder=${this.placeholderLabels ? this.minLabel : ""}
             @change=${this._valueChanged}
             @focusin=${this._onFocus}
+            @keydown=${this._onKeyDown}
             name="minutes"
             without-spin-buttons
             .required=${this.required}
@@ -217,85 +288,109 @@ export class HaBaseTimeInput extends LitElement {
             .disabled=${this.disabled}
           >
           </ha-input>
-          ${this.enableSecond
-            ? html`<div class="time-separator">:</div>`
-            : nothing}
-          ${this.enableSecond
-            ? html`<ha-input
-                  id="sec"
+          ${
+            this.enableSecond
+              ? html`<div class="time-separator">:</div>`
+              : nothing
+          }
+          ${
+            this.enableSecond
+              ? html`<ha-input
+                    id="sec"
+                    type="number"
+                    inputmode="decimal"
+                    step="any"
+                    .value=${this._formatValue(this.seconds)}
+                    .label=${!this.placeholderLabels ? this.secLabel : ""}
+                    .placeholder=${this.placeholderLabels ? this.secLabel : ""}
+                    @change=${this._valueChanged}
+                    @focusin=${this._onFocus}
+                    @keydown=${this._onKeyDown}
+                    name="seconds"
+                    without-spin-buttons
+                    .required=${this.required}
+                    .autoValidate=${this.autoValidate}
+                    max="59"
+                    min="0"
+                    .disabled=${this.disabled}
+                  >
+                  </ha-input>
+                  ${
+                    this.enableMillisecond
+                      ? html`<div class="time-separator">:</div>`
+                      : nothing
+                  }`
+              : nothing
+          }
+          ${
+            this.enableMillisecond
+              ? html`<ha-input
+                  id="millisec"
                   type="number"
-                  inputmode="decimal"
-                  step="any"
-                  .value=${this._formatValue(this.seconds)}
-                  .label=${!this.placeholderLabels ? this.secLabel : ""}
-                  .placeholder=${this.placeholderLabels ? this.secLabel : ""}
+                  .value=${this._formatValue(this.milliseconds, 3)}
+                  .label=${!this.placeholderLabels ? this.millisecLabel : ""}
+                  .placeholder=${this.placeholderLabels ? this.millisecLabel : ""}
                   @change=${this._valueChanged}
                   @focusin=${this._onFocus}
-                  name="seconds"
+                  @keydown=${this._onKeyDown}
+                  name="milliseconds"
                   without-spin-buttons
                   .required=${this.required}
                   .autoValidate=${this.autoValidate}
-                  max="59"
+                  maxlength="3"
+                  max="999"
                   min="0"
                   .disabled=${this.disabled}
                 >
-                </ha-input>
-                ${this.enableMillisecond
-                  ? html`<div class="time-separator">:</div>`
-                  : nothing}`
-            : nothing}
-          ${this.enableMillisecond
-            ? html`<ha-input
-                id="millisec"
-                type="number"
-                .value=${this._formatValue(this.milliseconds, 3)}
-                .label=${!this.placeholderLabels ? this.millisecLabel : ""}
-                .placeholder=${this.placeholderLabels ? this.millisecLabel : ""}
-                @change=${this._valueChanged}
-                @focusin=${this._onFocus}
-                name="milliseconds"
-                without-spin-buttons
-                .required=${this.required}
-                .autoValidate=${this.autoValidate}
-                maxlength="3"
-                max="999"
-                min="0"
-                .disabled=${this.disabled}
-              >
-              </ha-input>`
-            : nothing}
-          ${this.format === 24
-            ? nothing
-            : html`<ha-select
-                .required=${this.required}
-                .value=${this.amPm}
-                .disabled=${this.disabled}
-                .name=${"amPm"}
-                @selected=${this._valueChanged}
-                @wa-after-hide=${stopPropagation}
-                @wa-hide=${stopPropagation}
-                .options=${["AM", "PM"]}
-              >
-              </ha-select>`}
-          ${this.clearable && !this.required && !this.disabled
-            ? html`<ha-icon-button
-                label="clear"
-                @click=${this._clearValue}
-                .path=${mdiClose}
-              ></ha-icon-button>`
-            : nothing}
+                </ha-input>`
+              : nothing
+          }
+          ${
+            this.format === 24
+              ? nothing
+              : html`<ha-select
+                  .required=${this.required}
+                  .value=${this.amPm}
+                  .disabled=${this.disabled}
+                  .name=${"amPm"}
+                  @selected=${this._valueChanged}
+                  @wa-after-hide=${stopPropagation}
+                  @wa-hide=${stopPropagation}
+                  .options=${["AM", "PM"]}
+                >
+                </ha-select>`
+          }
+          ${
+            this.clearable && !this.required && !this.disabled
+              ? html`<ha-icon-button
+                  label="clear"
+                  @click=${this._clearValue}
+                  .path=${mdiClose}
+                ></ha-icon-button>`
+              : nothing
+          }
         </div>
       </div>
-      ${this.helper
-        ? html`<ha-input-helper-text .disabled=${this.disabled}
-            >${this.helper}</ha-input-helper-text
-          >`
-        : nothing}
+      ${
+        this.helper
+          ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
+          : nothing
+      }
     `;
   }
 
   private _clearValue(): void {
     fireEvent(this, "value-changed");
+  }
+
+  private _signSelected(ev: HaDropdownSelectEvent): void {
+    ev.stopPropagation();
+    const negative = ev.detail.item.value === "-";
+    if (negative === this.negative) {
+      return;
+    }
+    this.negative = negative;
+    this._fireValue();
   }
 
   private _valueChanged(ev: InputEvent | HaSelectSelectEvent): void {
@@ -304,12 +399,19 @@ export class HaBaseTimeInput extends LitElement {
       textField.name === "amPm"
         ? (ev as HaSelectSelectEvent).detail.value
         : Number(textField.value);
+    this._fireValue();
+  }
+
+  private _fireValue(): void {
     const value: TimeChangedEvent = {
       hours: this.hours,
       minutes: this.minutes,
       seconds: this.seconds,
       milliseconds: this.milliseconds,
     };
+    if (this.enableSign) {
+      value.negative = this.negative;
+    }
     if (this.enableDay) {
       value.days = this.days;
     }
@@ -323,6 +425,16 @@ export class HaBaseTimeInput extends LitElement {
 
   private _onFocus(ev: FocusEvent) {
     (ev.currentTarget as HaInput).select();
+  }
+
+  private _onKeyDown(ev: KeyboardEvent) {
+    if (ev.key !== ":") {
+      return;
+    }
+    ev.preventDefault();
+    const inputs = [...(this._inputs ?? [])];
+    const next = inputs[inputs.indexOf(ev.currentTarget as HaInput) + 1];
+    next?.focus();
   }
 
   /**
@@ -385,6 +497,10 @@ export class HaBaseTimeInput extends LitElement {
       padding-inline-start: var(--ha-space-4);
     }
 
+    .sign-divider + ha-input::part(wa-base) {
+      padding-inline-start: var(--ha-space-2);
+    }
+
     ha-input:last-child::part(wa-base) {
       padding-inline-end: var(--ha-space-4);
     }
@@ -397,9 +513,56 @@ export class HaBaseTimeInput extends LitElement {
       text-align: center;
     }
 
+    .sign {
+      display: flex;
+      align-items: center;
+      box-sizing: border-box;
+      height: 56px;
+      padding: 0;
+      padding-inline: var(--ha-space-3) var(--ha-space-1);
+      border: none;
+      border-bottom: 1px solid var(--ha-color-border-neutral-loud);
+      background-color: var(--ha-color-form-background);
+      color: var(--ha-color-text-secondary);
+      cursor: pointer;
+      --mdc-icon-size: 20px;
+    }
+    .sign .chevron {
+      --mdc-icon-size: 18px;
+    }
+    .sign:hover {
+      background-color: var(--ha-color-form-background-hover);
+    }
+    .sign:disabled {
+      cursor: default;
+      color: var(--ha-color-text-disabled);
+    }
+    .sign:focus-visible {
+      outline: 2px solid var(--ha-color-border-primary-normal);
+      outline-offset: -2px;
+    }
+    ha-dropdown-item {
+      font-size: var(--ha-font-size-l);
+      text-align: center;
+    }
+    .sign-divider {
+      display: flex;
+      align-items: center;
+      box-sizing: border-box;
+      height: 56px;
+      padding-inline: 0 var(--ha-space-1);
+      background-color: var(--ha-color-form-background);
+      border-bottom: 1px solid var(--ha-color-border-neutral-loud);
+    }
+    .sign-divider::after {
+      content: "";
+      width: 1px;
+      height: 24px;
+      background-color: var(--ha-color-border-neutral-quiet);
+    }
     .time-separator,
     ha-icon-button {
-      background-color: var(--ha-color-fill-neutral-quiet-resting);
+      background-color: var(--ha-color-form-background);
       color: var(--ha-color-text-secondary);
       border-bottom: 1px solid var(--ha-color-border-neutral-loud);
       box-sizing: border-box;
@@ -435,25 +598,13 @@ export class HaBaseTimeInput extends LitElement {
     label {
       -moz-osx-font-smoothing: var(--ha-moz-osx-font-smoothing);
       -webkit-font-smoothing: var(--ha-font-smoothing);
-      font-family: var(
-        --mdc-typography-body2-font-family,
-        var(--mdc-typography-font-family, var(--ha-font-family-body))
-      );
-      font-size: var(--mdc-typography-body2-font-size, var(--ha-font-size-s));
-      line-height: var(
-        --mdc-typography-body2-line-height,
-        var(--ha-line-height-condensed)
-      );
-      font-weight: var(
-        --mdc-typography-body2-font-weight,
-        var(--ha-font-weight-normal)
-      );
-      letter-spacing: var(
-        --mdc-typography-body2-letter-spacing,
-        0.0178571429em
-      );
-      text-decoration: var(--mdc-typography-body2-text-decoration, inherit);
-      text-transform: var(--mdc-typography-body2-text-transform, inherit);
+      font-family: var(--ha-font-family-body);
+      font-size: var(--ha-font-size-s);
+      line-height: var(--ha-line-height-condensed);
+      font-weight: var(--ha-font-weight-normal);
+      letter-spacing: 0.0178571429em;
+      text-decoration: inherit;
+      text-transform: inherit;
       color: var(--mdc-theme-text-primary-on-background, rgba(0, 0, 0, 0.87));
       padding-left: 4px;
       padding-inline-start: 4px;

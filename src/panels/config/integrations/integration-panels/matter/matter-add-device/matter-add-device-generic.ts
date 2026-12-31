@@ -1,16 +1,15 @@
 import { LitElement, html } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../../../common/translations/localize";
 import "../../../../../../components/ha-icon-next";
-import "../../../../../../components/ha-md-list-item";
-import "../../../../../../components/ha-md-list";
-import "../../../../../../components/ha-textfield";
-import type { HomeAssistant } from "../../../../../../types";
+import "../../../../../../components/input/ha-input";
 import { sharedStyles } from "./matter-add-device-shared-styles";
 
 @customElement("matter-add-device-generic")
 class MatterAddDeviceGeneric extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _code = "";
 
@@ -18,23 +17,23 @@ class MatterAddDeviceGeneric extends LitElement {
     return html`
       <div class="content">
         <p>
-          ${this.hass.localize(
+          ${this._localize(
             "ui.dialogs.matter-add-device.generic.code_instructions"
           )}
         </p>
-        <ha-textfield
-          label=${this.hass.localize(
+        <ha-input
+          label=${this._localize(
             "ui.dialogs.matter-add-device.generic.setup_code"
           )}
           .value=${this._code}
           @input=${this._onCodeChanged}
-        ></ha-textfield>
+        ></ha-input>
       </div>
     `;
   }
 
-  private _onCodeChanged(ev: any) {
-    const value = ev.currentTarget.value;
+  private _onCodeChanged(ev: InputEvent) {
+    const value = (ev.target as HTMLInputElement).value;
     this._code = value;
     fireEvent(this, "pairing-code-changed", { code: value });
   }

@@ -1,21 +1,29 @@
+import type { ContextType } from "@lit/context";
+import type { Connection } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-spinner";
 import "../../../../../components/ha-textarea";
+import {
+  configContext,
+  connectionContext,
+  devicesContext,
+} from "../../../../../data/context";
 import type { ZHADevice } from "../../../../../data/zha";
 import { DEVICE_MESSAGE_TYPES, LOG_OUTPUT } from "../../../../../data/zha";
 import "../../../../../layouts/hass-subpage";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../../../types";
-import { documentationUrl } from "../../../../../util/documentation-url";
+import type { Route } from "../../../../../types";
+import { documentationUrlForVersion } from "../../../../../util/documentation-url";
 import "./zha-device-pairing-status-card";
 
 @customElement("zha-add-devices-page")
 class ZHAAddDevicesPage extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
@@ -34,6 +42,25 @@ class ZHAAddDevicesPage extends LitElement {
 
   @state() private _showLogs = false;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config?.version,
+  })
+  private _haVersion?: string;
+
+  @state()
+  @consume({ context: devicesContext, subscribe: true })
+  private _haDevices!: ContextType<typeof devicesContext>;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: ContextType<typeof connectionContext>;
+
+  private _deviceIdsAtOpen?: Set<string>;
+
   private _ieeeAddress?: string;
 
   private _addDevicesTimeoutHandle: any = undefined;
@@ -41,6 +68,11 @@ class ZHAAddDevicesPage extends LitElement {
   private _subscribed?: Promise<() => Promise<void>>;
 
   private _wakeLock?: Promise<WakeLockSentinel>;
+
+  private _searchConnection?: Connection;
+
+  // Set for the search in flight, so a pending subscription can tell it ended
+  private _search?: object;
 
   public connectedCallback(): void {
     super.connectedCallback();
@@ -57,15 +89,18 @@ class ZHAAddDevicesPage extends LitElement {
     this._unsubscribe();
     this._error = undefined;
     this._discoveredDevices = {};
+    this._deviceIdsAtOpen = undefined;
     this._formattedEvents = "";
   }
 
   protected updated(changedProps: PropertyValues) {
     super.updated(changedProps);
+    // The device registry can load after the page, and the search waits for it.
     if (
-      changedProps.has("hass") &&
+      changedProps.has("_haDevices") &&
       !this._active &&
-      !changedProps.get("hass")
+      this._haDevices &&
+      !changedProps.get("_haDevices")
     ) {
       this._subscribe();
     }
@@ -74,98 +109,104 @@ class ZHAAddDevicesPage extends LitElement {
   protected render(): TemplateResult {
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .header=${this.hass.localize("ui.panel.config.zha.add_device")}
+        back-path="/config/zha/dashboard"
+        .header=${this._localize("ui.panel.config.zha.add_device")}
       >
         <ha-button
           appearance="plain"
-          size="small"
+          size="s"
           slot="toolbar-icon"
           @click=${this._toggleLogs}
           >${this._showLogs ? "Hide logs" : "Show logs"}</ha-button
         >
         <div class="searching">
-          ${this._active
-            ? html`
-                <h1>
-                  ${this.hass!.localize(
-                    "ui.panel.config.zha.add_device_page.spinner"
-                  )}
-                </h1>
-                <ha-spinner aria-label="Searching"></ha-spinner>
-              `
-            : html`
-                <div>
-                  <ha-button
-                    appearance="plain"
-                    @click=${this._subscribe}
-                    class="search-button"
-                  >
-                    ${this.hass!.localize(
-                      "ui.panel.config.zha.add_device_page.search_again"
+          ${
+            this._active
+              ? html`
+                  <h1>
+                    ${this._localize(
+                      "ui.panel.config.zha.add_device_page.spinner"
                     )}
-                  </ha-button>
-                </div>
-              `}
+                  </h1>
+                  <ha-spinner aria-hidden="true"></ha-spinner>
+                `
+              : html`
+                  <div>
+                    <ha-button
+                      appearance="plain"
+                      @click=${this._subscribe}
+                      class="search-button"
+                    >
+                      ${this._localize(
+                        "ui.panel.config.zha.add_device_page.search_again"
+                      )}
+                    </ha-button>
+                  </div>
+                `
+          }
         </div>
         ${this._error ? html` <div class="error">${this._error}</div> ` : ""}
         <div class="content">
-          ${Object.keys(this._discoveredDevices).length < 1
-            ? html`
-                <div class="discovery-text">
-                  <h4>
-                    ${this.hass.localize(
-                      "ui.panel.config.zha.add_device_page.pairing_mode",
-                      {
-                        documentation_link: html`
-                          <a
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            href=${documentationUrl(
-                              this.hass,
-                              "/integrations/zha#adding-devices"
-                            )}
-                            >${this.hass.localize(
-                              "ui.panel.config.zha.add_device_page.pairing_mode_link"
-                            )}</a
-                          >
-                        `,
-                      }
-                    )}
-                  </h4>
-                  <h4>
-                    ${this.hass!.localize(
-                      this._active
-                        ? "ui.panel.config.zha.add_device_page.discovered_text"
-                        : "ui.panel.config.zha.add_device_page.no_devices_found"
-                    )}
-                  </h4>
-                </div>
-              `
-            : html`
-                ${Object.values(this._discoveredDevices).map(
-                  (device) => html`
-                    <zha-device-pairing-status-card
-                      class="card"
-                      .hass=${this.hass}
-                      .device=${device}
-                      .narrow=${this.narrow}
-                      .showHelp=${this._showHelp}
-                    ></zha-device-pairing-status-card>
-                  `
-                )}
-              `}
+          ${
+            Object.keys(this._discoveredDevices).length < 1
+              ? html`
+                  <div class="discovery-text">
+                    <h4>
+                      ${this._localize(
+                        "ui.panel.config.zha.add_device_page.pairing_mode",
+                        {
+                          documentation_link: html`
+                            <a
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              href=${documentationUrlForVersion(
+                                this._haVersion ?? "",
+                                "/integrations/zha#adding-devices"
+                              )}
+                              >${this._localize(
+                                "ui.panel.config.zha.add_device_page.pairing_mode_link"
+                              )}</a
+                            >
+                          `,
+                        }
+                      )}
+                    </h4>
+                    <h4>
+                      ${this._localize(
+                        this._active
+                          ? "ui.panel.config.zha.add_device_page.discovered_text"
+                          : "ui.panel.config.zha.add_device_page.no_devices_found"
+                      )}
+                    </h4>
+                  </div>
+                `
+              : html`
+                  ${Object.values(this._discoveredDevices).map(
+                    (device) => html`
+                      <zha-device-pairing-status-card
+                        class="card"
+                        .device=${device}
+                        .isNewDevice=${this._deviceIdsAtOpen?.has(device.device_reg_id) === false}
+                        .narrow=${this.narrow}
+                        .showHelp=${this._showHelp}
+                      ></zha-device-pairing-status-card>
+                    `
+                  )}
+                `
+          }
         </div>
-        ${this._showLogs
-          ? html`<ha-textarea
-              readonly
-              class="log"
-              autogrow
-              .value=${this._formattedEvents}
-            >
-            </ha-textarea>`
-          : ""}
+        ${
+          this._showLogs
+            ? html`<ha-textarea
+                readonly
+                class="log"
+                resize="auto"
+                .value=${this._formattedEvents}
+              >
+              </ha-textarea>`
+            : ""
+        }
       </hass-subpage>
     `;
   }
@@ -179,45 +220,85 @@ class ZHAAddDevicesPage extends LitElement {
       this._formattedEvents += message.log_entry.message + "\n";
     }
     if (message.type && DEVICE_MESSAGE_TYPES.includes(message.type)) {
-      this._discoveredDevices[message.device_info.ieee] = message.device_info;
+      this._discoveredDevices = {
+        ...this._discoveredDevices,
+        [message.device_info.ieee]: message.device_info,
+      };
     }
   }
 
-  private _unsubscribe(): void {
+  // The backend ends the subscription when the connection drops, and it is not
+  // sent again, so end the search here and show "Search again"
+  private _connectionLost = () => {
+    this._unsubscribe();
+  };
+
+  private _unsubscribe(): Promise<void> {
     this._active = false;
+    this._search = undefined;
+    this._searchConnection?.removeEventListener(
+      "disconnected",
+      this._connectionLost
+    );
+    this._searchConnection = undefined;
     if (this._addDevicesTimeoutHandle) {
       clearTimeout(this._addDevicesTimeoutHandle);
     }
+    let unsubscribed = Promise.resolve();
     if (this._subscribed) {
-      this._subscribed.then((unsub) => unsub());
+      unsubscribed = this._subscribed.then(
+        (unsub) => unsub(),
+        // A subscription that was cancelled or lost with the connection has
+        // nothing to unsubscribe
+        () => undefined
+      );
       this._subscribed = undefined;
     }
     this._wakeLock?.then((wakeLock) => wakeLock.release());
-  }
-
-  private _deactivate(): void {
-    this._active = false;
-    if (this._addDevicesTimeoutHandle) {
-      clearTimeout(this._addDevicesTimeoutHandle);
-    }
-    this._wakeLock?.then((wakeLock) => wakeLock.release());
+    return unsubscribed;
   }
 
   private _subscribe(): void {
-    if (!this.hass) {
+    // Devices registered before the search starts are re-pairs, whose entity
+    // IDs the pairing card leaves alone.
+    if (!this._haDevices) {
       return;
     }
+    this._deviceIdsAtOpen ??= new Set(Object.keys(this._haDevices));
+    // "Try again" lands here with the previous subscription still open.
+    // Only subscribe once it is closed, so the backend ends that debug logging
+    // session before starting the next one
+    const unsubscribed = this._unsubscribe();
     this._active = true;
+    const search = {};
+    this._search = search;
     const data: any = { type: "zha/devices/permit", duration: 254 };
     if (this._ieeeAddress) {
       data.ieee = this._ieeeAddress;
     }
-    this._subscribed = this.hass.connection.subscribeMessage(
-      (message) => this._handleMessage(message),
-      data
-    );
+    const connection = this._connection.connection;
+    this._searchConnection = connection;
+    connection.addEventListener("disconnected", this._connectionLost);
+    this._subscribed = unsubscribed
+      // A failed unsubscribe leaves nothing to wait for
+      .catch(() => undefined)
+      .then(() =>
+        // Each subscription opens the network for joining and turns on ZHA
+        // debug logging, so don't send it again after a reconnect
+        connection.subscribeMessage(
+          (message) => this._handleMessage(message),
+          data,
+          {
+            resubscribe: false,
+            // While offline, subscribeMessage waits for the connection. Don't
+            // open the network if this search ended in the meantime
+            preCheck: () => this._search === search,
+          }
+        )
+      );
     this._addDevicesTimeoutHandle = setTimeout(
-      () => this._deactivate(),
+      // End the subscription with the search, so debug logging ends too
+      () => this._unsubscribe(),
       254000
     );
     if ("wakeLock" in navigator) {

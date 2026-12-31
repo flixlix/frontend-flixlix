@@ -1,16 +1,31 @@
 import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
-import { getEnergyDataCollection } from "../../../data/energy";
-import type { EnergyPreferences } from "../../../data/energy";
-import type { LovelaceStrategyConfig } from "../../../data/lovelace/config/strategy";
-import type { LovelaceConfig } from "../../../data/lovelace/config/types";
-import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
-import type { LocalizeKeys } from "../../../common/translations/localize";
-import type { HomeAssistant } from "../../../types";
 import {
   DEFAULT_ENERGY_COLLECTION_KEY,
   DEFAULT_POWER_COLLECTION_KEY,
-} from "../constants";
+  EMPTY_PREFERENCES,
+  getEnergyDataCollection,
+} from "../../../data/energy";
+import type { EnergyPreferences } from "../../../data/energy";
+import type { LovelaceStrategyConfig } from "../../../data/lovelace/config/strategy";
+import type { LovelaceConfig } from "../../../data/lovelace/config/types";
+import type { LovelaceStrategyViewConfig } from "../../../data/lovelace/config/view";
+import type { LocalizeKeys } from "../../../common/translations/localize";
+import type { HomeAssistant } from "../../../types";
+import type { LovelaceStrategyDependency } from "../../lovelace/strategies/types";
+import type { EnergyViewPath } from "./energy-cards";
+import {
+  hasDeviceConsumption,
+  hasEnergySource,
+  hasNowViewContent,
+  hasPowerSources,
+  hasResourceContent,
+  isEnergyViewEmpty,
+} from "./energy-cards";
+import {
+  ENERGY_RESOURCES,
+  isMeteredResource,
+} from "../../../data/energy-resources";
 
 const OVERVIEW_VIEW = {
   path: "overview",
@@ -18,31 +33,7 @@ const OVERVIEW_VIEW = {
     type: "energy-overview",
     collection_key: DEFAULT_ENERGY_COLLECTION_KEY,
   },
-} as LovelaceViewConfig;
-
-const ENERGY_VIEW = {
-  path: "electricity",
-  strategy: {
-    type: "energy",
-    collection_key: DEFAULT_ENERGY_COLLECTION_KEY,
-  },
-} as LovelaceViewConfig;
-
-const WATER_VIEW = {
-  path: "water",
-  strategy: {
-    type: "water",
-    collection_key: DEFAULT_ENERGY_COLLECTION_KEY,
-  },
-} as LovelaceViewConfig;
-
-const GAS_VIEW = {
-  path: "gas",
-  strategy: {
-    type: "gas",
-    collection_key: DEFAULT_ENERGY_COLLECTION_KEY,
-  },
-} as LovelaceViewConfig;
+} as LovelaceStrategyViewConfig;
 
 const POWER_VIEW = {
   path: "now",
@@ -50,7 +41,7 @@ const POWER_VIEW = {
     type: "power",
     collection_key: DEFAULT_POWER_COLLECTION_KEY,
   },
-} as LovelaceViewConfig;
+} as LovelaceStrategyViewConfig;
 
 const WIZARD_VIEW = {
   type: "panel",
@@ -58,84 +49,72 @@ const WIZARD_VIEW = {
   cards: [{ type: "custom:energy-setup-wizard-card" }],
 };
 
-const EMPTY_PREFERENCES: EnergyPreferences = {
-  energy_sources: [],
-  device_consumption: [],
-  device_consumption_water: [],
-};
-
 export interface EnergyDashboardStrategyConfig extends LovelaceStrategyConfig {
   type: "energy";
+  default_collection?: string;
+  hidden_cards?: string[];
 }
 
 @customElement("energy-dashboard-strategy")
 export class EnergyDashboardStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [];
+
   static async generate(
     _config: EnergyDashboardStrategyConfig,
     hass: HomeAssistant
   ): Promise<LovelaceConfig> {
-    const prefs = await fetchEnergyPrefs(hass);
+    const prefs = await fetchEnergyPrefs(hass, _config.default_collection);
 
-    if (
-      !prefs ||
-      (prefs.device_consumption.length === 0 &&
-        prefs.energy_sources.length === 0)
-    ) {
+    if (!prefs || (prefs.devices.length === 0 && prefs.sources.length === 0)) {
       await import("../cards/energy-setup-wizard-card");
       return {
         views: [WIZARD_VIEW],
       };
     }
 
-    const hasEnergy = prefs.energy_sources.some((source) =>
-      ["grid", "solar", "battery"].includes(source.type)
+    const hidden = _config.hidden_cards;
+
+    const resourceViews = ENERGY_RESOURCES.filter((resource) =>
+      isMeteredResource(resource.key)
+        ? hasResourceContent(prefs, resource.key)
+        : hasEnergySource(prefs) || hasDeviceConsumption(prefs)
+    ).map((resource): LovelaceStrategyViewConfig => ({
+      path: resource.key,
+      strategy: {
+        type: resource.viewStrategy ?? "energy-resource",
+        resource: resource.key,
+        collection_key: DEFAULT_ENERGY_COLLECTION_KEY,
+      },
+    }));
+
+    const overviewResourceCount = ENERGY_RESOURCES.filter((resource) =>
+      isMeteredResource(resource.key)
+        ? hasResourceContent(prefs, resource.key)
+        : hasEnergySource(prefs)
+    ).length;
+
+    const candidateViews: LovelaceStrategyViewConfig[] = [...resourceViews];
+    if (hasNowViewContent(prefs)) {
+      candidateViews.push(POWER_VIEW);
+    }
+    if (hasPowerSources(prefs) || overviewResourceCount > 1) {
+      candidateViews.unshift(OVERVIEW_VIEW);
+    }
+
+    // Drop a view (tab) when every card it would render has been hidden, so we
+    // don't show an empty tab. Keep at least one view so the dashboard never
+    // renders blank and the customize entry stays reachable.
+    let views = candidateViews.filter(
+      (view) => !isEnergyViewEmpty(view.path as EnergyViewPath, prefs, hidden)
     );
-
-    const hasPowerSource = prefs.energy_sources.some((source) => {
-      if (source.type === "solar" && source.stat_rate) return true;
-      if (source.type === "battery" && source.stat_rate) return true;
-      if (source.type === "grid") {
-        return !!source.stat_rate || !!source.power_config;
-      }
-      return false;
-    });
-
-    const hasDevicePower = prefs.device_consumption.some(
-      (device) => device.stat_rate
-    );
-
-    const hasPower = hasPowerSource || hasDevicePower;
-
-    const hasWater =
-      prefs.energy_sources.some((source) => source.type === "water") ||
-      prefs.device_consumption_water?.length > 0;
-
-    const hasGas = prefs.energy_sources.some((source) => source.type === "gas");
-
-    const hasDeviceConsumption = prefs.device_consumption.length > 0;
-
-    const views: LovelaceViewConfig[] = [];
-    if (hasEnergy || hasDeviceConsumption) {
-      views.push(ENERGY_VIEW);
+    if (views.length === 0) {
+      views = candidateViews;
     }
-    if (hasGas) {
-      views.push(GAS_VIEW);
-    }
-    if (hasWater) {
-      views.push(WATER_VIEW);
-    }
-    if (hasPower) {
-      views.push(POWER_VIEW);
-    }
-    if (
-      hasPowerSource ||
-      [hasEnergy, hasGas, hasWater].filter(Boolean).length > 1
-    ) {
-      views.unshift(OVERVIEW_VIEW);
-    }
+
     return {
       views: views.map((view) => ({
         ...view,
+        strategy: { ...view.strategy, hidden_cards: hidden },
         title:
           view.title ||
           hass.localize(`ui.panel.energy.title.${view.path}` as LocalizeKeys),
@@ -147,20 +126,28 @@ export class EnergyDashboardStrategy extends ReactiveElement {
 }
 
 async function fetchEnergyPrefs(
-  hass: HomeAssistant
+  hass: HomeAssistant,
+  defaultCollection?: string
 ): Promise<EnergyPreferences> {
-  const collection = getEnergyDataCollection(hass, {
-    key: DEFAULT_ENERGY_COLLECTION_KEY,
+  const collection = getEnergyDataCollection(hass.connection, {
+    callWS: hass.callWS,
+    entities: hass.entities,
+    states: hass.states,
+    locale: hass.locale,
+    config: hass.config,
+    panelUrl: hass.panelUrl,
+    key: defaultCollection || DEFAULT_ENERGY_COLLECTION_KEY,
+    // When landing directly on the "Now" view this warms its real-time
+    // collection, so it must be created with midnight rollover too.
+    midnightRollover: defaultCollection === DEFAULT_POWER_COLLECTION_KEY,
   });
-  try {
-    await collection.refresh();
-  } catch (err: any) {
-    if (err.code === "not_found") {
-      return EMPTY_PREFERENCES;
-    }
-    throw err;
-  }
-  return collection.prefs || EMPTY_PREFERENCES;
+
+  return await new Promise<EnergyPreferences>((resolve) => {
+    const unsub = collection.subscribe((data) => {
+      unsub();
+      resolve(data.prefs || EMPTY_PREFERENCES);
+    });
+  });
 }
 
 declare global {

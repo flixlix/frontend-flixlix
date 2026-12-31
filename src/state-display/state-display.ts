@@ -1,20 +1,34 @@
-import type { HassEntity } from "home-assistant-js-websocket";
-import type { TemplateResult } from "lit";
-import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import memoizeOne from "memoize-one";
+import type { ContextType } from "@lit/context";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import { html, LitElement, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators";
 import { join } from "lit/directives/join";
 import { ensureArray } from "../common/array/ensure-array";
+import { consume } from "../common/decorators/consume";
+import type { EntityNameType } from "../common/entity/compute_entity_name_display";
 import { computeStateDomain } from "../common/entity/compute_state_domain";
-import { STRINGS_SEPARATOR_DOT } from "../common/const";
-import "../components/ha-relative-time";
-import { isUnavailableState } from "../data/entity/entity";
-import { SENSOR_DEVICE_CLASS_TIMESTAMP } from "../data/sensor";
-import type { UpdateEntity } from "../data/update";
-import { computeUpdateStateDisplay } from "../data/update";
-import "../panels/lovelace/components/hui-timestamp-display";
-import type { HomeAssistant } from "../types";
-
-const TIMESTAMP_STATE_DOMAINS = ["button", "infrared", "input_button", "scene"];
+import { hasDateState } from "../common/entity/parse_date_state";
+import {
+  STRINGS_SEPARATOR_DOT,
+  TIMESTAMP_STATE_DOMAINS,
+} from "../common/const";
+import {
+  formattersContext,
+  internationalizationContext,
+} from "../data/context";
+import { SENSOR_TIMESTAMP_DEVICE_CLASSES } from "../data/sensor";
+import { computeDomain } from "../common/entity/compute_domain";
+import { getDefaultStateContentParts } from "../common/entity/entity_content";
+import { entityContentToStateContent } from "../common/entity/legacy_state_content";
+import {
+  findTimestampDomainContent,
+  renderEntityAttribute,
+  renderEntityState,
+  TIMESTAMP_ATTRIBUTES,
+  type EntityValue,
+  type EntityValueOptions,
+} from "../components/entity/render-entity-value";
 
 export const STATE_DISPLAY_SPECIAL_CONTENT = [
   "remaining_time",
@@ -30,169 +44,178 @@ export const STATE_DISPLAY_SPECIAL_CONTENT_DOMAINS: Record<
   update: ["install_status"],
 };
 
-// Attributes that should not be shown if their value is 0 */
-export const HIDDEN_ZERO_ATTRIBUTES_DOMAINS: Record<string, string[]> = {
-  valve: ["current_position"],
-  cover: ["current_position"],
-  fan: ["percentage"],
-  light: ["brightness"],
-};
-
 type StateContent = string | string[];
 
-export const DEFAULT_STATE_CONTENT_DOMAINS: Record<string, StateContent> = {
-  climate: ["state", "current_temperature"],
-  cover: ["state", "current_position"],
-  fan: "percentage",
-  humidifier: ["state", "current_humidity"],
-  light: "brightness",
-  timer: "remaining_time",
-  update: "install_status",
-  valve: ["state", "current_position"],
+const NAME_CONTENT_TYPES = new Map<string, EntityNameType>([
+  ["device_name", "device"],
+  ["parent_device_name", "parent_device"],
+  ["area_name", "area"],
+  ["floor_name", "floor"],
+]);
+
+const TIMESTAMP_STATE_PROPS = ["last_updated", "last_changed"] as const;
+
+type TimestampStateProp = (typeof TIMESTAMP_STATE_PROPS)[number];
+
+const TIMESTAMP_CONTENTS: string[] = [
+  ...TIMESTAMP_STATE_PROPS,
+  ...TIMESTAMP_ATTRIBUTES,
+];
+
+const isTimestampStateProp = (content: string): content is TimestampStateProp =>
+  (TIMESTAMP_STATE_PROPS as readonly string[]).includes(content);
+
+export const stateContentHasDate = (
+  entityId?: string,
+  stateObj?: HassEntityState,
+  content?: StateContent
+): boolean =>
+  !!entityId &&
+  !!stateObj &&
+  hasDateState(stateObj) &&
+  (!content || ensureArray(content).includes("state"));
+
+export const stateContentHasTimestamp = (
+  entityId?: string,
+  stateObj?: HassEntityState,
+  content?: StateContent
+): boolean => {
+  const contentArray = ensureArray(content);
+  if (content && contentArray.some((c) => TIMESTAMP_CONTENTS.includes(c))) {
+    return true;
+  }
+  if (!entityId) {
+    return false;
+  }
+  const domain = computeDomain(entityId);
+  if (!content || contentArray.includes("state")) {
+    if (TIMESTAMP_STATE_DOMAINS.has(domain)) {
+      return true;
+    }
+    if (stateObj) {
+      const sensorDeviceClass =
+        domain === "sensor" ? stateObj.attributes.device_class : "";
+      if (SENSOR_TIMESTAMP_DEVICE_CLASSES.includes(sensorDeviceClass)) {
+        return true;
+      }
+    }
+  }
+  return (
+    !!content &&
+    contentArray.some(
+      (c) => findTimestampDomainContent(domain, c) !== undefined
+    )
+  );
 };
 
 @customElement("state-display")
 class StateDisplay extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @property({ attribute: false }) public stateObj!: HassEntity;
+  @property({ attribute: false }) public stateObj!: HassEntityState;
 
   @property({ attribute: false }) public content?: StateContent;
 
   @property({ attribute: false }) public name?: string;
 
+  @property({ attribute: false }) public timeFormat?: string;
+
+  @property({ type: Boolean, attribute: "timestamp-tooltip" })
+  public timestampTooltip = false;
+
   @property({ type: Boolean, attribute: "dash-unavailable" })
   public dashUnavailable?: boolean;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: ContextType<typeof formattersContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: ContextType<typeof internationalizationContext>;
 
   protected createRenderRoot() {
     return this;
   }
 
+  private _normalizeContent = memoizeOne(
+    (content?: StateContent): StateContent | undefined =>
+      content == null
+        ? undefined
+        : ensureArray(content).map((s) => {
+            if (s === "last-updated") return "last_updated";
+            if (s === "last-changed") return "last_changed";
+            return s;
+          })
+  );
+
   private get _content(): StateContent {
+    const content = this._normalizeContent(this.content);
+    if (content !== undefined) {
+      return content;
+    }
     const domain = computeStateDomain(this.stateObj);
-    return this.content ?? DEFAULT_STATE_CONTENT_DOMAINS[domain] ?? "state";
+    const defaultParts = getDefaultStateContentParts(domain);
+    return entityContentToStateContent(defaultParts);
   }
 
   private _computeContent(
-    content: string
-  ): TemplateResult<1> | string | undefined {
+    content: string,
+    options: EntityValueOptions
+  ): EntityValue | undefined {
     const stateObj = this.stateObj;
-    const domain = computeStateDomain(stateObj);
 
     if (content === "state") {
-      if (this.dashUnavailable && isUnavailableState(stateObj.state)) {
-        return "—";
-      }
-      if (
-        (stateObj.attributes.device_class === SENSOR_DEVICE_CLASS_TIMESTAMP ||
-          TIMESTAMP_STATE_DOMAINS.includes(domain)) &&
-        !isUnavailableState(stateObj.state)
-      ) {
-        return html`
-          <hui-timestamp-display
-            .hass=${this.hass}
-            .ts=${new Date(stateObj.state)}
-            format="relative"
-            capitalize
-          ></hui-timestamp-display>
-        `;
-      }
-
-      return this.hass!.formatEntityState(stateObj);
+      return renderEntityState(stateObj, "state", options);
     }
     if (content === "name" && this.name) {
       return html`${this.name}`;
     }
-
-    if (
-      content === "device_name" ||
-      content === "area_name" ||
-      content === "floor_name"
-    ) {
-      const type = content.replace("_name", "") as "device" | "area" | "floor";
-      return this.hass.formatEntityName(stateObj, { type }) || undefined;
+    if (content === "entity-id") {
+      return stateObj.entity_id;
     }
-
-    let relativeDateTime: string | Date | undefined;
-
-    // Check last-changed for backwards compatibility
-    if (content === "last_changed" || content === "last-changed") {
-      relativeDateTime = stateObj.last_changed;
+    const nameType = NAME_CONTENT_TYPES.get(content);
+    if (nameType) {
+      return (
+        options.formatters.formatEntityName(stateObj, { type: nameType }) ||
+        undefined
+      );
     }
-    // Check last_updated for backwards compatibility
-    if (content === "last_updated" || content === "last-updated") {
-      relativeDateTime = stateObj.last_updated;
+    if (isTimestampStateProp(content) && stateObj[content]) {
+      return renderEntityState(stateObj, content, options);
     }
-    if (domain === "input_datetime" && content === "timestamp") {
-      relativeDateTime = new Date(stateObj.attributes.timestamp * 1000);
+    const domain = computeStateDomain(stateObj);
+    const specialContent = STATE_DISPLAY_SPECIAL_CONTENT_DOMAINS[domain]?.find(
+      (special) => special === content
+    );
+    if (specialContent) {
+      return renderEntityState(stateObj, specialContent, options);
     }
-
-    if (
-      content === "last_triggered" ||
-      (domain === "calendar" &&
-        (content === "start_time" || content === "end_time")) ||
-      (domain === "sun" &&
-        (content === "next_dawn" ||
-          content === "next_dusk" ||
-          content === "next_midnight" ||
-          content === "next_noon" ||
-          content === "next_rising" ||
-          content === "next_setting"))
-    ) {
-      relativeDateTime = stateObj.attributes[content];
-    }
-
-    if (relativeDateTime) {
-      return html`
-        <ha-relative-time
-          .hass=${this.hass}
-          .datetime=${relativeDateTime}
-          capitalize
-        ></ha-relative-time>
-      `;
-    }
-
-    const specialContent = (STATE_DISPLAY_SPECIAL_CONTENT_DOMAINS[domain] ??
-      []) as string[];
-
-    if (specialContent.includes(content)) {
-      if (content === "install_status") {
-        return html`
-          ${computeUpdateStateDisplay(stateObj as UpdateEntity, this.hass!)}
-        `;
-      }
-      if (content === "remaining_time") {
-        import("./ha-timer-remaining-time");
-        return html`
-          <ha-timer-remaining-time
-            .hass=${this.hass}
-            .stateObj=${stateObj}
-          ></ha-timer-remaining-time>
-        `;
-      }
-    }
-
-    const attribute = stateObj.attributes[content];
-
-    if (
-      attribute == null ||
-      (HIDDEN_ZERO_ATTRIBUTES_DOMAINS[domain]?.includes(content) && !attribute)
-    ) {
-      return undefined;
-    }
-    return this.hass!.formatEntityAttributeValue(stateObj, content);
+    return renderEntityAttribute(stateObj, content, options);
   }
 
   protected render() {
+    const formatters = this._formatters;
+    const i18n = this._i18n;
+
+    if (!formatters || !i18n) {
+      return nothing;
+    }
+
     const stateObj = this.stateObj;
     const contents = ensureArray(this._content);
+    const options: EntityValueOptions = {
+      formatters,
+      i18n,
+      timeFormat: this.timeFormat,
+      timestampTooltip: this.timestampTooltip,
+      dashUnavailable: this.dashUnavailable,
+    };
 
     const values = contents
-      .map((content) => this._computeContent(content))
+      .map((content) => this._computeContent(content, options))
       .filter(Boolean);
 
     if (!values.length) {
-      return html`${this.hass!.formatEntityState(stateObj)}`;
+      return html`${formatters.formatEntityState(stateObj)}`;
     }
 
     return join(values, STRINGS_SEPARATOR_DOT);

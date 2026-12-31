@@ -1,0 +1,153 @@
+import type { HassEntityState } from "home-assistant-js-websocket";
+import { html, LitElement, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
+import "../../../../components/ha-form/ha-form";
+import type { HaFormSchema } from "../../../../components/ha-form/types";
+import { getSupportedForecastTypes } from "../../../../data/weather";
+import {
+  DEFAULT_DAYS_TO_SHOW,
+  DEFAULT_HOURS_TO_SHOW,
+  resolveForecastResolution,
+} from "../../card-features/common/forecast";
+import type {
+  ForecastResolution,
+  LovelaceCardFeatureContext,
+  TemperatureForecastCardFeatureConfig,
+} from "../../card-features/types";
+import type { LovelaceCardFeatureEditor } from "../../types";
+import { editorTranslations } from "../editor-translations";
+
+@customElement("hui-temperature-forecast-card-feature-editor")
+export class HuiTemperatureForecastCardFeatureEditor
+  extends LitElement
+  implements LovelaceCardFeatureEditor
+{
+  @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state() private _config?: TemperatureForecastCardFeatureConfig;
+
+  public setConfig(config: TemperatureForecastCardFeatureConfig): void {
+    this._config = config;
+  }
+
+  private _schema = memoizeOne((stateObj: HassEntityState | undefined) => {
+    const supportedTypes = stateObj ? getSupportedForecastTypes(stateObj) : [];
+    return [
+      {
+        name: "forecast_type",
+        required: true,
+        disabled: supportedTypes.length <= 1,
+        selector: {
+          select: {
+            mode: "dropdown",
+            translation_key: "forecast_type",
+            options: (
+              ["daily", "twice_daily", "hourly"] as ForecastResolution[]
+            ).map((value) => ({
+              value,
+              disabled: !supportedTypes.includes(value),
+            })),
+          },
+        },
+      },
+      {
+        name: "hours_to_show",
+        default: DEFAULT_HOURS_TO_SHOW,
+        visible: { field: "forecast_type", value: "hourly" },
+        selector: { number: { min: 1, mode: "box" } },
+      },
+      {
+        name: "days_to_show",
+        default: DEFAULT_DAYS_TO_SHOW,
+        visible: {
+          field: "forecast_type",
+          operator: "not_eq",
+          value: "hourly",
+        },
+        selector: { number: { min: 1, mode: "box" } },
+      },
+      {
+        name: "color",
+        selector: {
+          ui_color: {
+            default_color: "state",
+            include_state: true,
+          },
+        },
+      },
+      {
+        name: "show_labels",
+        default: true,
+        selector: { boolean: {} },
+      },
+    ] as const satisfies readonly HaFormSchema[];
+  });
+
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(
+      localize,
+      "ui.panel.lovelace.editor.features.types.temperature-forecast"
+    )
+  );
+
+  protected render() {
+    if (!this._config) {
+      return nothing;
+    }
+
+    const resolvedType =
+      resolveForecastResolution(
+        this._stateObj ?? undefined,
+        this._config.forecast_type
+      ) || "daily";
+    const isHourly = resolvedType === "hourly";
+
+    const data: TemperatureForecastCardFeatureConfig = {
+      ...this._config,
+      forecast_type: resolvedType,
+      ...(isHourly
+        ? { hours_to_show: this._config.hours_to_show ?? DEFAULT_HOURS_TO_SHOW }
+        : { days_to_show: this._config.days_to_show ?? DEFAULT_DAYS_TO_SHOW }),
+    };
+
+    const schema = this._schema(this._stateObj ?? undefined);
+
+    const translations = this._translations(this._localize);
+
+    return html`
+      <ha-form
+        .data=${data}
+        .schema=${schema}
+        .computeLabel=${translations.computeLabel}
+        .computeHelper=${translations.computeHelper}
+        .localizeValue=${translations.localizeValue}
+        @value-changed=${this._valueChanged}
+      ></ha-form>
+    `;
+  }
+
+  private _valueChanged(ev: CustomEvent): void {
+    fireEvent(this, "config-changed", { config: ev.detail.value });
+  }
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "hui-temperature-forecast-card-feature-editor": HuiTemperatureForecastCardFeatureEditor;
+  }
+}

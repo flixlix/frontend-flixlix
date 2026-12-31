@@ -13,10 +13,11 @@ import "./ha-svg-icon";
  * @summary
  * A button-group with one active selection.
  *
- * @attr {ToggleButton[]} buttons - the button config
+ * @prop {ToggleButton[]} buttons - The button config. Set as a property only.
  * @attr {string} active - The value of the currently active button.
- * @attr {("small"|"medium")} size - The size of the buttons in the group.
+ * @attr {("s"|"m")} size - The size of the buttons in the group.
  * @attr {("brand"|"neutral"|"success"|"warning"|"danger")} variant - The variant of the buttons in the group.
+ * @attr {boolean} show-labels - Buttons with an icon show their label next to it.
  *
  * @fires value-changed - Dispatched when the active button changes.
  */
@@ -26,7 +27,7 @@ export class HaButtonToggleGroup extends LitElement {
 
   @property() public active?: string;
 
-  @property({ reflect: true }) size: "small" | "medium" = "medium";
+  @property({ reflect: true }) size: "s" | "m" = "m";
 
   @property({ type: Boolean, reflect: true, attribute: "no-wrap" })
   public nowrap = false;
@@ -34,19 +35,16 @@ export class HaButtonToggleGroup extends LitElement {
   @property({ type: Boolean, reflect: true, attribute: "full-width" })
   public fullWidth = false;
 
+  @property({ type: Boolean }) public disabled = false;
+
+  @property({ type: Boolean, attribute: "show-labels" }) public showLabels =
+    false;
+
   @property() public variant:
-    | "brand"
-    | "neutral"
-    | "success"
-    | "warning"
-    | "danger" = "brand";
+    "brand" | "neutral" | "success" | "warning" | "danger" = "brand";
 
   @property({ attribute: "active-variant" }) public activeVariant?:
-    | "brand"
-    | "neutral"
-    | "success"
-    | "warning"
-    | "danger";
+    "brand" | "neutral" | "success" | "warning" | "danger";
 
   protected render(): TemplateResult {
     return html`
@@ -56,21 +54,33 @@ export class HaButtonToggleGroup extends LitElement {
             html`<ha-button
               iconTag="ha-svg-icon"
               class="icon"
-              .variant=${this.active !== button.value || !this.activeVariant
-                ? this.variant
-                : this.activeVariant}
+              .variant=${
+                this.active !== button.value || !this.activeVariant
+                  ? this.variant
+                  : this.activeVariant
+              }
               .size=${this.size}
               .value=${button.value}
               @click=${this._handleClick}
               .title=${button.label}
+              .disabled=${this.disabled}
+              .ariaPressed=${this.active === button.value ? "true" : "false"}
               .appearance=${this.active === button.value ? "accent" : "filled"}
             >
-              ${button.iconPath
-                ? html`<ha-svg-icon
-                    aria-label=${button.label}
-                    .path=${button.iconPath}
-                  ></ha-svg-icon>`
-                : button.label}
+              ${
+                button.iconPath && this.showLabels
+                  ? html`<ha-svg-icon
+                        slot="start"
+                        .path=${button.iconPath}
+                      ></ha-svg-icon
+                      >${button.label}`
+                  : button.iconPath
+                    ? html`<ha-svg-icon
+                        aria-label=${button.label}
+                        .path=${button.iconPath}
+                      ></ha-svg-icon>`
+                    : button.label
+              }
             </ha-button>`
         )}
       </wa-button-group>
@@ -87,7 +97,7 @@ export class HaButtonToggleGroup extends LitElement {
       --mdc-icon-size: var(--button-toggle-icon-size, 20px);
     }
 
-    :host([no-wrap]) wa-button-group::part(base) {
+    :host([no-wrap]) wa-button-group::part(button-group) {
       flex-wrap: nowrap;
     }
 
@@ -96,7 +106,7 @@ export class HaButtonToggleGroup extends LitElement {
     }
 
     :host([full-width]) wa-button-group,
-    :host([full-width]) wa-button-group::part(base) {
+    :host([full-width]) wa-button-group::part(button-group) {
       width: 100%;
     }
 

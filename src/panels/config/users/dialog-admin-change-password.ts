@@ -1,16 +1,20 @@
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
-
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-dialog-footer";
 import "../../../components/ha-form/ha-form";
 import type { SchemaUnion } from "../../../components/ha-form/types";
 import "../../../components/ha-button";
 import "../../../components/ha-dialog";
 import { adminChangePassword } from "../../../data/auth";
+import { apiContext } from "../../../data/context";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantApi } from "../../../types";
 import { showToast } from "../../../util/toast";
 import type { AdminChangePasswordDialogParams } from "./show-dialog-admin-change-password";
 
@@ -43,8 +47,13 @@ interface FormData {
 }
 
 @customElement("dialog-admin-change-password")
-class DialogAdminChangePassword extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogAdminChangePassword extends DirtyStateProviderMixin<FormData>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _params?: AdminChangePasswordDialogParams;
 
@@ -65,7 +74,10 @@ class DialogAdminChangePassword extends LitElement {
     this._userId = params.userId;
     this._data = undefined;
     this._error = undefined;
+    this._submitting = false;
+    this._success = false;
     this._open = true;
+    this._initDirtyTracking({ type: "shallow" }, {});
   }
 
   public closeDialog(): void {
@@ -83,12 +95,11 @@ class DialogAdminChangePassword extends LitElement {
   }
 
   private _computeLabel = (schema: SchemaUnion<typeof SCHEMA>) =>
-    this.hass.localize(`ui.panel.config.users.change_password.${schema.name}`);
+    this._localize(`ui.panel.config.users.change_password.${schema.name}`);
 
   private _computeError = (error: string) =>
-    this.hass.localize(
-      `ui.panel.config.users.change_password.${error}` as any
-    ) || error;
+    this._localize(`ui.panel.config.users.change_password.${error}` as any) ||
+    error;
 
   private _validate() {
     if (
@@ -116,64 +127,65 @@ class DialogAdminChangePassword extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        prevent-scrim-close
-        header-title=${this.hass.localize(
+        .preventScrimClose=${this.isDirtyState}
+        header-title=${this._localize(
           "ui.panel.config.users.change_password.caption"
         )}
         @closed=${this._dialogClosed}
       >
-        ${this._success
-          ? html`
-              <p>
-                ${this.hass.localize(
-                  "ui.panel.config.users.change_password.password_changed"
-                )}
-              </p>
-              <ha-dialog-footer slot="footer">
-                <ha-button slot="primaryAction" @click=${this.closeDialog}>
-                  ${this.hass.localize("ui.common.ok")}
-                </ha-button>
-              </ha-dialog-footer>
-            `
-          : html`
-              <ha-form
-                autofocus
-                .hass=${this.hass}
-                .data=${this._data}
-                .error=${this._error}
-                .schema=${SCHEMA}
-                .computeLabel=${this._computeLabel}
-                .computeError=${this._computeError}
-                @value-changed=${this._valueChanged}
-                .disabled=${this._submitting}
-              ></ha-form>
-              <ha-dialog-footer slot="footer">
-                <ha-button
-                  slot="secondaryAction"
-                  appearance="plain"
-                  @click=${this.closeDialog}
-                >
-                  ${this.hass.localize("ui.common.cancel")}
-                </ha-button>
-                <ha-button
-                  slot="primaryAction"
-                  @click=${this._changePassword}
-                  .disabled=${this._submitting || !canSubmit}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.users.change_password.change"
+        ${
+          this._success
+            ? html`
+                <p>
+                  ${this._localize(
+                    "ui.panel.config.users.change_password.password_changed"
                   )}
-                </ha-button>
-              </ha-dialog-footer>
-            `}
+                </p>
+                <ha-dialog-footer slot="footer">
+                  <ha-button slot="primaryAction" @click=${this.closeDialog}>
+                    ${this._localize("ui.common.ok")}
+                  </ha-button>
+                </ha-dialog-footer>
+              `
+            : html`
+                <ha-form
+                  autofocus
+                  .data=${this._data}
+                  .error=${this._error}
+                  .schema=${SCHEMA}
+                  .computeLabel=${this._computeLabel}
+                  .computeError=${this._computeError}
+                  @value-changed=${this._valueChanged}
+                  .disabled=${this._submitting}
+                ></ha-form>
+                <ha-dialog-footer slot="footer">
+                  <ha-button
+                    slot="secondaryAction"
+                    appearance="plain"
+                    @click=${this.closeDialog}
+                  >
+                    ${this._localize("ui.common.cancel")}
+                  </ha-button>
+                  <ha-button
+                    slot="primaryAction"
+                    @click=${this._changePassword}
+                    .disabled=${this._submitting || !canSubmit}
+                  >
+                    ${this._localize(
+                      "ui.panel.config.users.change_password.change"
+                    )}
+                  </ha-button>
+                </ha-dialog-footer>
+              `
+        }
       </ha-dialog>
     `;
   }
 
   private _valueChanged(ev) {
     this._data = ev.detail.value;
+    this._updateDirtyState(this._data ?? {});
     this._validate();
   }
 
@@ -182,10 +194,11 @@ class DialogAdminChangePassword extends LitElement {
     try {
       this._submitting = true;
       await adminChangePassword(
-        this.hass,
+        this._api.callWS,
         this._userId!,
         this._data.new_password
       );
+      this._markDirtyStateClean();
       this._success = true;
     } catch (err: any) {
       showToast(this, {

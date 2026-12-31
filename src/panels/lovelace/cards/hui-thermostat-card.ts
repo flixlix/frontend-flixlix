@@ -1,21 +1,34 @@
 import { ResizeController } from "@lit-labs/observers/resize-controller";
 import { mdiDotsVertical } from "@mdi/js";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
 import { stateColorCss } from "../../../common/entity/state_color";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-card";
 import "../../../components/ha-icon-button";
 import "../../../state-control/climate/ha-state-control-climate-temperature";
 import "../../../state-control/water_heater/ha-state-control-water_heater-temperature";
-import type { HomeAssistant } from "../../../types";
+import {
+  configContext,
+  formattersContext,
+  uiContext,
+} from "../../../data/context";
+import type { Themes } from "../../../data/ws-themes";
+import type { HomeAssistant, HomeAssistantFormatters } from "../../../types";
 import "../card-features/hui-card-features";
+import type { HuiCardFeatures } from "../card-features/hui-card-features";
 import type { LovelaceCardFeatureContext } from "../card-features/types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
 import { findEntities } from "../common/find-entities";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import type {
@@ -27,13 +40,15 @@ import type { ThermostatCardConfig } from "./types";
 
 @customElement("hui-thermostat-card")
 export class HuiThermostatCard extends LitElement implements LovelaceCard {
+  @query(".container") private _container?: HTMLElement;
+
+  @query("hui-card-features") private _cardFeatures?: HuiCardFeatures;
+
+  // Observe .container, not the host: in a sections view the host keeps its
+  // size when the entity appears and the warning is replaced by the control.
   private _resizeController = new ResizeController(this, {
-    callback: (entries) => {
-      const container = entries[0]?.target.shadowRoot?.querySelector(
-        ".container"
-      ) as HTMLElement | undefined;
-      return container?.clientHeight;
-    },
+    target: null,
+    callback: () => this._container?.clientHeight,
   });
 
   public static async getConfigElement(): Promise<LovelaceCardEditor> {
@@ -59,9 +74,47 @@ export class HuiThermostatCard extends LitElement implements LovelaceCard {
     return { type: "thermostat", entity: foundEntities[0] || "" };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    if (hass && this._cardFeatures) {
+      this._cardFeatures.hass = hass;
+    }
+  }
 
   @state() private _config?: ThermostatCardConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state() @consumeLocalize() private _localize?: LocalizeFunc;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig?: HassConfig;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes?: Themes;
 
   @state() private _featureContext: LovelaceCardFeatureContext = {};
 
@@ -96,47 +149,47 @@ export class HuiThermostatCard extends LitElement implements LovelaceCard {
 
     if (
       !this._config ||
-      !this.hass ||
-      (!changedProps.has("hass") && !changedProps.has("_config"))
+      !this._themes ||
+      (!changedProps.has("_themes") && !changedProps.has("_config"))
     ) {
       return;
     }
 
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
+    const oldThemes = changedProps.get("_themes") as Themes | undefined;
     const oldConfig = changedProps.get("_config") as
-      | ThermostatCardConfig
-      | undefined;
+      ThermostatCardConfig | undefined;
 
     if (
-      !oldHass ||
+      !oldThemes ||
       !oldConfig ||
-      oldHass.themes !== this.hass.themes ||
+      oldThemes !== this._themes ||
       oldConfig.theme !== this._config.theme
     ) {
-      applyThemesOnElement(this, this.hass.themes, this._config.theme);
+      applyThemesOnElement(this, this._themes, this._config.theme);
     }
   }
 
   protected render() {
-    if (!this.hass || !this._config) {
+    if (
+      !this._config ||
+      !this._localize ||
+      !this._hassConfig ||
+      !this._formatters
+    ) {
       return nothing;
     }
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
     const domain = computeDomain(stateObj.entity_id);
 
-    const name = computeLovelaceEntityName(
-      this.hass,
-      stateObj,
-      this._config.name
-    );
+    const name = this._formatters.formatEntityName(stateObj, this._config.name);
 
     const color = stateColorCss(stateObj);
 
@@ -145,49 +198,49 @@ export class HuiThermostatCard extends LitElement implements LovelaceCard {
       : undefined;
 
     return html`
-      <ha-card>
-        <p class="title">${name}</p>
-        <div class="container">
-          ${domain === "water_heater"
-            ? html` <ha-state-control-water_heater-temperature
-                style=${styleMap({
-                  maxWidth: controlMaxWidth,
-                })}
-                prevent-interaction-on-scroll
-                show-current
-                .hass=${this.hass}
-                .stateObj=${stateObj}
-              ></ha-state-control-water_heater-temperature>`
-            : html` <ha-state-control-climate-temperature
-                style=${styleMap({
-                  maxWidth: controlMaxWidth,
-                })}
-                prevent-interaction-on-scroll
-                .showCurrentAsPrimary=${this._config.show_current_as_primary}
-                show-secondary
-                .hass=${this.hass}
-                .stateObj=${stateObj}
-              ></ha-state-control-climate-temperature>`}
+      <ha-card role="group" aria-labelledby="title">
+        <p class="title" id="title">${name}</p>
+        <div class="container" ${this._resizeController.target()}>
+          ${
+            domain === "water_heater"
+              ? html` <ha-state-control-water_heater-temperature
+                  style=${styleMap({
+                    maxWidth: controlMaxWidth,
+                  })}
+                  prevent-interaction-on-scroll
+                  show-current
+                  .stateObj=${stateObj}
+                ></ha-state-control-water_heater-temperature>`
+              : html` <ha-state-control-climate-temperature
+                  style=${styleMap({
+                    maxWidth: controlMaxWidth,
+                  })}
+                  prevent-interaction-on-scroll
+                  .showCurrentAsPrimary=${this._config.show_current_as_primary}
+                  show-secondary
+                  .stateObj=${stateObj}
+                ></ha-state-control-climate-temperature>`
+          }
         </div>
         <ha-icon-button
           class="more-info"
-          .label=${this.hass!.localize(
-            "ui.panel.lovelace.cards.show_more_info"
-          )}
+          .label=${this._localize("ui.panel.lovelace.cards.show_more_info")}
           .path=${mdiDotsVertical}
           @click=${this._handleMoreInfo}
           tabindex="0"
         ></ha-icon-button>
-        ${this._config.features?.length
-          ? html`<hui-card-features
-              style=${styleMap({
-                "--feature-color": color,
-              })}
-              .hass=${this.hass}
-              .context=${this._featureContext}
-              .features=${this._config.features}
-            ></hui-card-features>`
-          : nothing}
+        ${
+          this._config.features?.length
+            ? html`<hui-card-features
+                style=${styleMap({
+                  "--feature-color": color,
+                })}
+                .hass=${this.hass}
+                .context=${this._featureContext}
+                .features=${this._config.features}
+              ></hui-card-features>`
+            : nothing
+        }
       </ha-card>
     `;
   }

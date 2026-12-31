@@ -1,4 +1,4 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { LocalizeFunc } from "../../common/translations/localize";
 import type { HaFormSchema } from "../../components/ha-form/types";
 import type { LovelaceBadgeConfig } from "../../data/lovelace/config/badge";
@@ -15,6 +15,7 @@ import type {
   LovelaceCardFeatureContext,
   LovelaceCardFeaturePosition,
 } from "./card-features/types";
+import type { UiAction } from "./components/hui-action-editor";
 import type { LovelaceElement, LovelaceElementConfig } from "./elements/types";
 import type { LovelaceRow, LovelaceRowConfig } from "./entity-rows/types";
 import type { LovelaceHeaderFooterConfig } from "./header-footer/types";
@@ -26,6 +27,10 @@ declare global {
     "ll-upgrade": Record<string, unknown>;
   }
 }
+
+// Shared ID for dashboard edit toasts (copy, cut, delete, move...), so a new
+// toast replaces the previous one instead of stacking up.
+export const LOVELACE_EDIT_TOAST_ID = "lovelace-edit";
 
 export interface Lovelace {
   config: LovelaceConfig;
@@ -39,10 +44,29 @@ export interface Lovelace {
   saveConfig: (newConfig: LovelaceRawConfig) => Promise<void>;
   deleteConfig: () => Promise<void>;
   showToast: (params: ShowToastParams) => void;
+  /**
+   * Shown inside another page, such as the demo embed, which owns the
+   * window's history and scroll position.
+   */
+  embedded?: boolean;
+  /**
+   * Ids of the generated items that are hidden. In edit mode they are still
+   * shown, with their visibility toggle off.
+   */
+  hiddenIds?: string[];
+  /**
+   * The host applies the controls that generated items declare in their
+   * `metadata`, so strategies add it in edit mode.
+   */
+  strategyEditSupport?: boolean;
 }
+
+export const strategyEditMode = (lovelace?: Lovelace): boolean =>
+  Boolean(lovelace?.editMode && lovelace.strategyEditSupport);
 
 export interface LovelaceBadge extends HTMLElement {
   hass?: HomeAssistant;
+  preview?: boolean;
   connectedWhileHidden?: boolean;
   setConfig(config: LovelaceBadgeConfig): void;
 }
@@ -90,14 +114,56 @@ export interface LovelaceConfigForm {
   ) => string | undefined;
 }
 
+export interface LovelaceConfigEditorTab {
+  name: string;
+  schema: readonly HaFormSchema[];
+}
+
+export interface LovelaceConfigEditorAction {
+  default?: UiAction;
+  optional?: boolean;
+  /** Actions the user can pick. All actions when not set. */
+  actions?: UiAction[];
+}
+
+export type LovelaceConfigEditorActions = Record<
+  string,
+  LovelaceConfigEditorAction
+>;
+
+export type LovelaceConfigEditorElementType = "card" | "badge";
+
+export type LovelaceConfigEditorSchema =
+  | { schema: readonly HaFormSchema[] }
+  | { tabs: readonly LovelaceConfigEditorTab[] };
+
+export interface LovelaceConfigEditor<
+  T extends LovelaceCardConfig = LovelaceCardConfig,
+  D = T,
+> {
+  configKeyOrder?: readonly string[];
+  schemaDependencies?: readonly string[];
+  assertConfig?(config: T): void;
+  normalizeConfig?(config: T, hass: HomeAssistant): T;
+  configToData?(config: T): D;
+  dataToConfig?(data: D): T;
+  getSchema(
+    data: D,
+    hass: HomeAssistant
+  ): LovelaceConfigEditorSchema | Promise<LovelaceConfigEditorSchema>;
+  getActions?(data: D, hass: HomeAssistant): LovelaceConfigEditorActions;
+}
+
 export interface LovelaceCardConstructor extends Constructor<LovelaceCard> {
   getStubConfig?: (
     hass: HomeAssistant,
     entities: string[],
     entitiesFallback: string[]
   ) => LovelaceCardConfig;
+  getDefaultConfig?: () => Partial<LovelaceCardConfig>;
   getConfigElement?: () => LovelaceCardEditor;
   getConfigForm?: () => LovelaceConfigForm;
+  getConfigEditor?: () => LovelaceConfigEditor | Promise<LovelaceConfigEditor>;
 }
 
 export interface LovelaceBadgeConstructor extends Constructor<LovelaceBadge> {
@@ -106,8 +172,10 @@ export interface LovelaceBadgeConstructor extends Constructor<LovelaceBadge> {
     entities: string[],
     entitiesFallback: string[]
   ) => LovelaceBadgeConfig;
+  getDefaultConfig?: () => Partial<LovelaceBadgeConfig>;
   getConfigElement?: () => LovelaceBadgeEditor;
   getConfigForm?: () => LovelaceConfigForm;
+  getConfigEditor?: () => LovelaceConfigEditor | Promise<LovelaceConfigEditor>;
 }
 
 export interface LovelaceHeaderFooterConstructor extends Constructor<LovelaceHeaderFooter> {
@@ -171,7 +239,7 @@ export interface LovelaceGenericElementEditor<C = any> extends HTMLElement {
 export interface LovelaceCardFeature extends HTMLElement {
   hass?: HomeAssistant;
   /** @deprecated Use `context` instead */
-  stateObj?: HassEntity;
+  stateObj?: HassEntityState;
   context?: LovelaceCardFeatureContext;
   setConfig(config: LovelaceCardFeatureConfig);
   color?: string;
@@ -188,7 +256,7 @@ export interface LovelaceCardFeatureConstructor extends Constructor<LovelaceCard
     schema: HaFormSchema[];
     assertConfig?: (config: LovelaceCardConfig) => void;
   };
-  isSupported?: (stateObj?: HassEntity) => boolean;
+  isSupported?: (stateObj?: HassEntityState) => boolean;
 }
 
 export interface LovelaceCardFeatureEditor extends LovelaceGenericElementEditor {
@@ -204,7 +272,7 @@ export interface LovelaceHeadingBadge extends HTMLElement {
 export interface LovelaceHeadingBadgeConstructor extends Constructor<LovelaceHeadingBadge> {
   getStubConfig?: (
     hass: HomeAssistant,
-    stateObj?: HassEntity
+    stateObj?: HassEntityState
   ) => LovelaceHeadingBadgeConfig;
   getConfigElement?: () => LovelaceHeadingBadgeEditor;
   getConfigForm?: () => {

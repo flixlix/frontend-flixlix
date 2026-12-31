@@ -1,23 +1,27 @@
-import type { CSSResultGroup } from "lit";
+import type { ContextType } from "@lit/context";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import type { CSSResultGroup, PropertyValues } from "lit";
 import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeEntityState } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
-import { computeAreaName } from "../../../../common/entity/compute_area_name";
-import { computeDeviceName } from "../../../../common/entity/compute_device_name";
 import {
-  computeEntityEntryName,
-  computeEntityName,
-} from "../../../../common/entity/compute_entity_name";
-import {
-  getEntityContext,
-  getEntityEntryContext,
-} from "../../../../common/entity/context/get_entity_context";
+  computeEntityEntryNameParts,
+  computeEntityNameParts,
+  type EntityNameType,
+} from "../../../../common/entity/compute_entity_name_display";
 import { computeRTL } from "../../../../common/util/compute_rtl";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-vacuum-segment-area-mapper";
 import type { HaVacuumSegmentAreaMapper } from "../../../../components/ha-vacuum-segment-area-mapper";
 import "../../../../components/ha-dialog";
+import {
+  apiContext,
+  internationalizationContext,
+  registriesContext,
+} from "../../../../data/context";
 import type {
   ExtEntityRegistryEntry,
   VacuumEntityOptions,
@@ -27,18 +31,42 @@ import {
   updateEntityRegistryEntry,
 } from "../../../../data/entity/entity_registry";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
 import type { VacuumSegmentMappingDialogParams } from "./show-dialog-vacuum-segment-mapping";
+
+const BREADCRUMB_NAME: EntityNameType[] = [
+  "area",
+  "parent_device",
+  "device",
+  "entity",
+];
+
+interface VacuumSegmentMappingState {
+  areaMapping: Record<string, string[]>;
+}
 
 @customElement("dialog-vacuum-segment-mapping")
 export class DialogVacuumSegmentMapping
-  extends LitElement
+  extends DirtyStateProviderMixin<VacuumSegmentMappingState>()(LitElement)
   implements HassDialog<VacuumSegmentMappingDialogParams>
 {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _params?: VacuumSegmentMappingDialogParams;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_params", "entityId"] })
+  private _stateObj?: HassEntityState | null;
 
   @state() private _open = false;
 
@@ -46,14 +74,21 @@ export class DialogVacuumSegmentMapping
 
   @state() private _submitting = false;
 
+  @query("ha-vacuum-segment-area-mapper")
+  private _mapper?: HaVacuumSegmentAreaMapper;
+
   private _entry?: ExtEntityRegistryEntry;
 
-  public async showDialog(
-    params: VacuumSegmentMappingDialogParams
-  ): Promise<void> {
+  public showDialog(params: VacuumSegmentMappingDialogParams): void {
     this._params = params;
     this._open = true;
-    await this._loadCurrentMapping();
+  }
+
+  protected willUpdate(changedProps: PropertyValues): void {
+    super.willUpdate(changedProps);
+    if (changedProps.has("_params") && this._params) {
+      this._loadCurrentMapping();
+    }
   }
 
   public closeDialog(): boolean {
@@ -67,13 +102,20 @@ export class DialogVacuumSegmentMapping
     if (!this._params) return;
 
     const entityId = this._params.entityId;
-    this._entry = await getExtendedEntityRegistryEntry(this.hass, entityId);
+    this._entry = await getExtendedEntityRegistryEntry(
+      this._api.callWS,
+      entityId
+    );
 
     if (this._entry?.options?.vacuum) {
       this._areaMapping = this._entry.options.vacuum.area_mapping || {};
     } else {
       this._areaMapping = {};
     }
+    this._initDirtyTracking(
+      { type: "deep" },
+      { areaMapping: this._areaMapping }
+    );
   }
 
   private _dialogClosed(): void {
@@ -83,6 +125,7 @@ export class DialogVacuumSegmentMapping
 
   private _valueChanged(ev: CustomEvent) {
     this._areaMapping = ev.detail.value;
+    this._updateDirtyState({ areaMapping: ev.detail.value });
   }
 
   private async _save() {
@@ -91,9 +134,7 @@ export class DialogVacuumSegmentMapping
     this._submitting = true;
 
     try {
-      const mapper = this.renderRoot.querySelector(
-        "ha-vacuum-segment-area-mapper"
-      ) as HaVacuumSegmentAreaMapper;
+      const mapper = this._mapper!;
 
       const options: VacuumEntityOptions = {
         ...(this._entry?.options?.vacuum ?? {}),
@@ -101,11 +142,12 @@ export class DialogVacuumSegmentMapping
         last_seen_segments: mapper.lastSeenSegments,
       };
 
-      await updateEntityRegistryEntry(this.hass, this._params.entityId, {
+      await updateEntityRegistryEntry(this._api.callWS, this._params.entityId, {
         options_domain: "vacuum",
         options: options,
       });
 
+      this._markDirtyStateClean();
       this.closeDialog();
     } catch (_err: any) {
       // Error will be shown by the system
@@ -119,55 +161,35 @@ export class DialogVacuumSegmentMapping
       return nothing;
     }
 
-    const stateObj = this.hass.states[this._params.entityId];
-
-    const context = stateObj
-      ? getEntityContext(
-          stateObj,
-          this.hass.entities,
-          this.hass.devices,
-          this.hass.areas,
-          this.hass.floors
-        )
+    const nameParts = this._stateObj
+      ? computeEntityNameParts(this._stateObj, this._registries)
       : this._entry
-        ? getEntityEntryContext(
-            this._entry,
-            this.hass.entities,
-            this.hass.devices,
-            this.hass.areas,
-            this.hass.floors
-          )
+        ? computeEntityEntryNameParts(this._entry, this._registries)
         : undefined;
-
-    const entityName = stateObj
-      ? computeEntityName(stateObj, this.hass.entities)
-      : this._entry
-        ? computeEntityEntryName(this._entry)
-        : this._params.entityId;
-
-    const deviceName = context?.device
-      ? computeDeviceName(context.device)
-      : undefined;
-    const areaName = context?.area ? computeAreaName(context.area) : undefined;
-
-    const breadcrumb = [areaName, deviceName, entityName].filter(
-      (v): v is string => Boolean(v)
-    );
+    const breadcrumb = (
+      nameParts
+        ? BREADCRUMB_NAME.map((type) => nameParts[type])
+        : [this._params.entityId]
+    ).filter((v): v is string => Boolean(v));
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         @closed=${this._dialogClosed}
-        .headerTitle=${this.hass.localize(
+        .preventScrimClose=${this.isDirtyState}
+        .headerTitle=${this._i18n.localize(
           "ui.dialogs.vacuum_segment_mapping.title"
         )}
         .headerSubtitle=${breadcrumb.join(
-          computeRTL(this.hass) ? " ◂ " : " ▸ "
+          computeRTL(
+            this._i18n.language,
+            this._i18n.translationMetadata.translations
+          )
+            ? " ◂ "
+            : " ▸ "
         )}
       >
         <ha-vacuum-segment-area-mapper
-          .hass=${this.hass}
           entity-id=${this._params.entityId}
           .value=${this._areaMapping}
           @value-changed=${this._valueChanged}
@@ -179,14 +201,14 @@ export class DialogVacuumSegmentMapping
             appearance="plain"
             @click=${this.closeDialog}
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._i18n.localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._save}
             .disabled=${this._submitting}
           >
-            ${this.hass.localize("ui.common.save")}
+            ${this._i18n.localize("ui.common.save")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>

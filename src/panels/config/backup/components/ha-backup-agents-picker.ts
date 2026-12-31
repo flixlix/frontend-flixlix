@@ -1,11 +1,13 @@
 import { mdiHarddisk, mdiNas } from "@mdi/js";
 import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { computeDomain } from "../../../../common/entity/compute_domain";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-checkbox";
-import "../../../../components/ha-formfield";
 import "../../../../components/ha-svg-icon";
 import type { BackupAgent } from "../../../../data/backup";
 import {
@@ -13,13 +15,37 @@ import {
   isLocalAgent,
   isNetworkMountAgent,
 } from "../../../../data/backup";
-import type { HomeAssistant } from "../../../../types";
+import {
+  brandsAccessTokenContext,
+  configContext,
+  uiContext,
+} from "../../../../data/context";
 import { brandsUrl } from "../../../../util/brands-url";
 
 @customElement("ha-backup-agents-picker")
 class HaBackupAgentsPicker extends LitElement {
-  @property({ attribute: false })
-  public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ auth }) => auth.data.hassUrl,
+  })
+  private _hassUrl!: string;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
 
   @property({ type: Boolean })
   public disabled = false;
@@ -44,7 +70,7 @@ class HaBackupAgentsPicker extends LitElement {
   private _renderAgent(agent: BackupAgent) {
     const domain = computeDomain(agent.agent_id);
     const name = computeBackupAgentName(
-      this.hass.localize,
+      this._localize,
       agent.agent_id,
       this.agents
     );
@@ -53,39 +79,37 @@ class HaBackupAgentsPicker extends LitElement {
       this.disabled || this.disabledAgentIds?.includes(agent.agent_id) || false;
 
     return html`
-      <ha-formfield>
-        <span class="label ${classMap({ disabled })}" slot="label">
-          ${isLocalAgent(agent.agent_id)
-            ? html`
-                <ha-svg-icon .path=${mdiHarddisk} slot="start"> </ha-svg-icon>
-              `
-            : isNetworkMountAgent(agent.agent_id)
-              ? html` <ha-svg-icon .path=${mdiNas} slot="start"></ha-svg-icon> `
-              : html`
-                  <img
-                    .src=${brandsUrl(
-                      {
-                        domain,
-                        type: "icon",
-                        darkOptimized: this.hass.themes?.darkMode,
-                      },
-                      this.hass.auth.data.hassUrl
-                    )}
-                    crossorigin="anonymous"
-                    referrerpolicy="no-referrer"
-                    alt=""
-                    slot="start"
-                  />
-                `}
+      <ha-checkbox
+        .checked=${this.value.includes(agent.agent_id)}
+        .value=${agent.agent_id}
+        .disabled=${disabled}
+        @change=${this._checkboxChanged}
+      >
+        <span class="label ${classMap({ disabled })}">
+          ${
+            isLocalAgent(agent.agent_id)
+              ? html` <ha-svg-icon .path=${mdiHarddisk}> </ha-svg-icon> `
+              : isNetworkMountAgent(agent.agent_id)
+                ? html` <ha-svg-icon .path=${mdiNas}></ha-svg-icon> `
+                : html`
+                    <img
+                      .src=${brandsUrl(
+                        {
+                          domain,
+                          type: "icon",
+                          darkOptimized: this._darkMode,
+                        },
+                        this._hassUrl
+                      )}
+                      crossorigin="anonymous"
+                      referrerpolicy="no-referrer"
+                      alt=""
+                    />
+                  `
+          }
           ${name}
         </span>
-        <ha-checkbox
-          .checked=${this.value.includes(agent.agent_id)}
-          .value=${agent.agent_id}
-          .disabled=${disabled}
-          @change=${this._checkboxChanged}
-        ></ha-checkbox>
-      </ha-formfield>
+      </ha-checkbox>
     `;
   }
 
@@ -116,6 +140,9 @@ class HaBackupAgentsPicker extends LitElement {
     .agents {
       display: flex;
       flex-direction: column;
+      gap: var(--ha-space-2);
+      padding-inline-start: var(--ha-space-2);
+      padding-bottom: var(--ha-space-3);
     }
     .label {
       display: flex;

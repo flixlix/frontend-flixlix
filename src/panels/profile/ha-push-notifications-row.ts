@@ -1,58 +1,81 @@
+import type { HassConfig } from "home-assistant-js-websocket";
 import type { TemplateResult } from "lit";
 import { LitElement, css, html } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { isComponentLoaded } from "../../common/config/is_component_loaded";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import { pushSupported } from "../../components/ha-push-notifications-toggle";
-import "../../components/ha-md-list-item";
-import { documentationUrl } from "../../util/documentation-url";
-import type { HomeAssistant } from "../../types";
+import "../../components/item/ha-row-item";
+import { configContext } from "../../data/context";
+import {
+  documentationUrlForVersion,
+  SECURE_CONNECTION_DOCUMENTATION_PATH,
+} from "../../util/documentation-url";
 
 @customElement("ha-push-notifications-row")
 class HaPushNotificationsRow extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _config!: HassConfig;
 
   protected render(): TemplateResult {
-    const platformLoaded = isComponentLoaded(this.hass, "html5.notify");
-    let descriptionKey:
-      | "error_use_https"
-      | "error_load_platform"
-      | "description";
-    if (!pushSupported) {
-      descriptionKey = "error_use_https";
+    const platformLoaded = isComponentLoaded(this._config, "html5.notify");
+    let description: string;
+    let documentationPath = "/integrations/html5";
+
+    if (!window.isSecureContext) {
+      description = this._localize(
+        "ui.components.secure_connection_required.push_notifications"
+      );
+      documentationPath = SECURE_CONNECTION_DOCUMENTATION_PATH;
+    } else if (!pushSupported) {
+      description = this._localize(
+        "ui.panel.profile.push_notifications.error_not_supported"
+      );
     } else if (!platformLoaded) {
-      descriptionKey = "error_load_platform";
+      description = this._localize(
+        "ui.panel.profile.push_notifications.error_load_platform"
+      );
     } else {
-      descriptionKey = "description";
+      description = this._localize(
+        "ui.panel.profile.push_notifications.description"
+      );
     }
 
     const isDisabled = !platformLoaded || !pushSupported;
+    const label = this._localize("ui.panel.profile.push_notifications.header");
 
     return html`
-      <ha-md-list-item>
-        <span slot="headline"
-          >${this.hass.localize(
-            "ui.panel.profile.push_notifications.header"
-          )}</span
-        >
+      <ha-row-item>
+        <span slot="headline">${label}</span>
         <span slot="supporting-text"
-          >${this.hass.localize(
-            `ui.panel.profile.push_notifications.${descriptionKey}`
-          )}
+          >${description}
           <a
-            href=${documentationUrl(this.hass, "/integrations/html5")}
+            href=${documentationUrlForVersion(
+              this._config.version,
+              documentationPath
+            )}
             target="_blank"
             rel="noreferrer"
-            >${this.hass.localize(
+            >${this._localize(
               "ui.panel.profile.push_notifications.link_promo"
             )}</a
           ></span
         >
         <ha-push-notifications-toggle
           slot="end"
-          .hass=${this.hass}
+          .accessibleLabel=${label}
           .disabled=${isDisabled}
         ></ha-push-notifications-toggle>
-      </ha-md-list-item>
+      </ha-row-item>
     `;
   }
 

@@ -1,82 +1,92 @@
+import type {
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import {
   array,
   assert,
   assign,
   boolean,
+  enums,
   number,
   object,
   optional,
   string,
 } from "superstruct";
-import { fireEvent } from "../../../../common/dom/fire_event";
-import "../../../../components/ha-form/ha-form";
-import type { SchemaUnion } from "../../../../components/ha-form/types";
-import type { HomeAssistant } from "../../../../types";
-import type { HistoryGraphCardConfig } from "../../cards/types";
-import "../../components/hui-entity-editor";
-import "../hui-sub-element-editor";
-import type { EditDetailElementEvent, SubElementEditorConfig } from "../types";
+import { consume } from "../../../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../../../common/decorators/consume-context-entry";
 import type { HASSDomEvent } from "../../../../common/dom/fire_event";
-import type { EntityConfig } from "../../entity-rows/types";
+import { fireEvent } from "../../../../common/dom/fire_event";
+import { computeDomain } from "../../../../common/entity/compute_domain";
+import { isNumericFromAttributes } from "../../../../common/number/format_number";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
+import "../../../../components/ha-form/ha-form";
+import type { HaFormSchema } from "../../../../components/ha-form/types";
+import { statesContext } from "../../../../data/context";
+import { isTimelineEntity } from "../../../../data/history";
+import { DEFAULT_HOURS_TO_SHOW } from "../../cards/hui-history-graph-card";
+import type {
+  GraphEntityConfig,
+  HistoryGraphCardConfig,
+} from "../../cards/types";
+import "../../components/hui-entity-editor";
 import type { LovelaceCardEditor } from "../../types";
+import { editorTranslations } from "../editor-translations";
+import "../hui-sub-element-editor";
 import { processEditorEntities } from "../process-editor-entities";
 import { baseLovelaceCardConfig } from "../structs/base-card-struct";
-import { entitiesConfigStruct } from "../structs/entities-struct";
-import { DEFAULT_HOURS_TO_SHOW } from "../../cards/hui-history-graph-card";
+import { graphEntitiesConfigStruct } from "../structs/entities-struct";
+import type { EditDetailElementEvent, SubElementEditorConfig } from "../types";
+import { orderPropertiesGraphCard } from "./order-properties/order-properties-graph";
 
 const cardConfigStruct = assign(
   baseLovelaceCardConfig,
   object({
-    entities: array(entitiesConfigStruct),
+    entities: array(graphEntitiesConfigStruct),
     title: optional(string()),
     hours_to_show: optional(number()),
     refresh_interval: optional(number()), // deprecated
     show_names: optional(boolean()),
+    label_position: optional(enums(["side", "below"])),
     logarithmic_scale: optional(boolean()),
+    expand_legend: optional(boolean()),
     min_y_axis: optional(number()),
     max_y_axis: optional(number()),
     fit_y_data: optional(boolean()),
   })
 );
 
-const SUB_FORM = {
-  schema: [
-    { name: "entity", selector: { entity: {} }, required: true },
-    {
-      name: "name",
-      selector: { entity_name: {} },
-      context: {
-        entity: "entity",
-      },
-    },
-  ] as const,
-};
-
 @customElement("hui-history-graph-card-editor")
 export class HuiHistoryGraphCardEditor
   extends LitElement
   implements LovelaceCardEditor
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: HassEntityStates;
 
   @state() private _config?: HistoryGraphCardConfig;
 
+  @state() protected _entityIds: string[] = [];
+
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_entityIds"] })
+  private _stateObjs?: Record<string, HassEntityState> | null;
+
   @state() private _subElementEditorConfig?: SubElementEditorConfig;
 
-  @state() private _configEntities?: EntityConfig[];
-
-  public setConfig(config: HistoryGraphCardConfig): void {
-    assert(config, cardConfigStruct);
-    this._config = config;
-    this._configEntities = processEditorEntities(config.entities);
-  }
-
   private _schema = memoizeOne(
-    (showFitOption: boolean) =>
+    (hasTimeline: boolean) =>
       [
         { name: "title", selector: { text: {} } },
         {
@@ -88,13 +98,42 @@ export class HuiHistoryGraphCardEditor
               default: DEFAULT_HOURS_TO_SHOW,
               selector: { number: { min: 0, step: "any", mode: "box" } },
             },
+            {
+              name: "show_names",
+              default: true,
+              required: false,
+              selector: { boolean: {} },
+            },
+            {
+              name: "logarithmic_scale",
+              required: false,
+              selector: { boolean: {} },
+            },
+            {
+              name: "expand_legend",
+              required: false,
+              selector: { boolean: {} },
+            },
           ],
         },
-        {
-          name: "logarithmic_scale",
-          required: false,
-          selector: { boolean: {} },
-        },
+        ...(hasTimeline
+          ? ([
+              {
+                name: "label_position",
+                required: false,
+                visible: [
+                  { field: "show_names", operator: "not_eq", value: false },
+                ],
+                selector: {
+                  select: {
+                    mode: "dropdown",
+                    translation_key: "label_position",
+                    options: ["side", "below"],
+                  },
+                },
+              },
+            ] as const satisfies readonly HaFormSchema[])
+          : []),
         {
           name: "",
           type: "grid",
@@ -111,29 +150,83 @@ export class HuiHistoryGraphCardEditor
             },
           ],
         },
-        ...(showFitOption
-          ? [
-              {
-                name: "fit_y_data",
-                required: false,
-                selector: { boolean: {} },
-              },
-            ]
-          : []),
-      ] as const
+        {
+          name: "fit_y_data",
+          required: false,
+          visible: {
+            condition: "or",
+            conditions: [
+              { field: "min_y_axis", operator: "exists" },
+              { field: "max_y_axis", operator: "exists" },
+            ],
+          },
+          selector: { boolean: {} },
+        },
+      ] as const satisfies readonly HaFormSchema[]
   );
 
+  private _configEntities = memoizeOne(
+    (entities?: HistoryGraphCardConfig["entities"]) =>
+      (entities ? processEditorEntities(entities) : []) as GraphEntityConfig[]
+  );
+
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(localize, "ui.panel.lovelace.editor.card.history-graph")
+  );
+
+  public setConfig(config: HistoryGraphCardConfig): void {
+    assert(config, cardConfigStruct);
+    this._config = config;
+    this._entityIds = this._configEntities(config.entities).map(
+      (entityConf) => entityConf.entity
+    );
+  }
+
+  private _subForm = memoizeOne((localize: LocalizeFunc, noColor: boolean) => ({
+    schema: [
+      { name: "entity", selector: { entity: {} }, required: true },
+      {
+        name: "name",
+        selector: { entity_name: {} },
+        context: {
+          entity: "entity",
+        },
+      },
+      {
+        name: "color",
+        disabled: noColor,
+        selector: { ui_color: {} },
+      },
+    ] as const,
+    computeLabel: (item: HaFormSchema) => {
+      switch (item.name) {
+        case "color":
+          return localize(`ui.panel.lovelace.editor.card.generic.${item.name}`);
+        default:
+          return undefined;
+      }
+    },
+  }));
+
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config) {
       return nothing;
     }
 
     if (this._subElementEditorConfig) {
+      const entityId = (
+        this._subElementEditorConfig.elementConfig! as { entity: string }
+      ).entity;
       return html`
         <hui-sub-element-editor
-          .hass=${this.hass}
           .config=${this._subElementEditorConfig}
-          .form=${SUB_FORM}
+          .form=${this._subForm(
+            this._localize,
+            this._shouldDisableColorOption(
+              entityId,
+              this._stateObjs?.[entityId]
+            )
+          )}
           @go-back=${this._goBack}
           @config-changed=${this._handleSubEntityChanged}
         >
@@ -141,22 +234,26 @@ export class HuiHistoryGraphCardEditor
       `;
     }
 
-    const schema = this._schema(
-      this._config!.min_y_axis !== undefined ||
-        this._config!.max_y_axis !== undefined
+    const configEntities = this._configEntities(this._config.entities);
+    const hasTimeline = configEntities.some((entityConf) =>
+      isTimelineEntity(
+        computeDomain(entityConf.entity),
+        this._stateObjs?.[entityConf.entity]
+      )
     );
+    const translations = this._translations(this._localize);
 
     return html`
       <ha-form
-        .hass=${this.hass}
         .data=${this._config}
-        .schema=${schema}
-        .computeLabel=${this._computeLabelCallback}
+        .schema=${this._schema(hasTimeline)}
+        .computeLabel=${translations.computeLabel}
+        .computeHelper=${translations.computeHelper}
+        .localizeValue=${translations.localizeValue}
         @value-changed=${this._valueChanged}
       ></ha-form>
       <hui-entity-editor
-        .hass=${this.hass}
-        .entities=${this._configEntities}
+        .entities=${configEntities}
         can-edit
         @entities-changed=${this._entitiesChanged}
         @edit-detail-element=${this._editDetailElement}
@@ -175,53 +272,77 @@ export class HuiHistoryGraphCardEditor
   private _handleSubEntityChanged(ev: CustomEvent): void {
     ev.stopPropagation();
 
-    const index = this._subElementEditorConfig!.index!;
+    // get updated entity config
+    let newEntityConfig = ev.detail.config as GraphEntityConfig;
+    const entityId = newEntityConfig.entity;
+    if (this._shouldDisableColorOption(entityId, this._states?.[entityId])) {
+      // remove unused "color" option
+      newEntityConfig = this._deleteColorOption(newEntityConfig);
+    }
 
-    const newEntities = this._configEntities!.concat();
-    const newConfig = ev.detail.config as EntityConfig;
-    this._subElementEditorConfig = {
-      ...this._subElementEditorConfig!,
-      elementConfig: newConfig,
-    };
-    newEntities[index] = newConfig;
+    // update card config with updated entity config
+    const index = this._subElementEditorConfig!.index!;
+    const newEntities = [...this._config!.entities];
+    newEntities[index] = newEntityConfig;
     let config = this._config!;
     config = { ...config, entities: newEntities };
+    config = this._orderProperties(config);
     this._config = config;
-    this._configEntities = processEditorEntities(config.entities);
+
+    // update sub-element editor config
+    this._subElementEditorConfig = {
+      ...this._subElementEditorConfig!,
+      elementConfig: {
+        ...(this._config!.entities[index] as GraphEntityConfig),
+      },
+    };
 
     fireEvent(this, "config-changed", { config });
   }
 
   private _valueChanged(ev: CustomEvent): void {
-    fireEvent(this, "config-changed", { config: ev.detail.value });
+    const config = this._orderProperties(ev.detail.value);
+    fireEvent(this, "config-changed", { config });
   }
 
   private _entitiesChanged(ev: CustomEvent): void {
     let config = this._config!;
-
     config = { ...config, entities: ev.detail.entities };
-    this._configEntities = processEditorEntities(config.entities);
 
+    config = this._orderProperties(config);
     fireEvent(this, "config-changed", { config });
   }
 
-  private _computeLabelCallback = (
-    schema: SchemaUnion<ReturnType<typeof this._schema>>
+  // a rough assumption about a numerical entity
+  // which may use state-history-chart-line
+  // where "color" option may be used
+  private _shouldDisableColorOption = (
+    entityId: string,
+    stateObj: HassEntityState | undefined
   ) => {
-    switch (schema.name) {
-      case "logarithmic_scale":
-      case "min_y_axis":
-      case "max_y_axis":
-      case "fit_y_data":
-        return this.hass!.localize(
-          `ui.panel.lovelace.editor.card.history-graph.${schema.name}`
-        );
-      default:
-        return this.hass!.localize(
-          `ui.panel.lovelace.editor.card.generic.${schema.name}`
-        );
-    }
+    const domain = computeDomain(entityId);
+    const isNumberDomain =
+      domain === "counter" || domain === "number" || domain === "input_number";
+    const attributes = stateObj?.attributes;
+    const isNumeric = attributes ? isNumericFromAttributes(attributes) : false;
+    return !isNumeric && !isNumberDomain;
   };
+
+  // remove "color" option when needed
+  private _deleteColorOption(config: GraphEntityConfig): GraphEntityConfig {
+    const { color, ...rest } = config;
+    return rest as GraphEntityConfig;
+  }
+
+  // normalize a generated yaml code by placing lines in a consistent order
+  private _orderProperties(
+    config: HistoryGraphCardConfig
+  ): HistoryGraphCardConfig {
+    return orderPropertiesGraphCard(
+      config,
+      cardConfigStruct
+    ) as HistoryGraphCardConfig;
+  }
 
   static styles: CSSResultGroup = css`
     ha-form {

@@ -1,10 +1,11 @@
-import type { HassEntities, HassEntity } from "home-assistant-js-websocket";
+import type {
+  HassEntityStates,
+  HassEntityState,
+} from "home-assistant-js-websocket";
 import { ASSIST_ENTITIES, SENSOR_ENTITIES } from "../../../common/const";
 import { computeDomain } from "../../../common/entity/compute_domain";
 import { computeStateDomain } from "../../../common/entity/compute_state_domain";
-import { computeStateName } from "../../../common/entity/compute_state_name";
 import { splitByGroups } from "../../../common/entity/split_by_groups";
-import { stripPrefixFromEntityName } from "../../../common/entity/strip_prefix_from_entity_name";
 import { orderCompare, stringCompare } from "../../../common/string/compare";
 import type { LocalizeFunc } from "../../../common/translations/localize";
 import type { AreasDisplayValue } from "../../../components/ha-areas-display-editor";
@@ -12,15 +13,14 @@ import type {
   EnergyPreferences,
   GridSourceTypeEnergyPreference,
 } from "../../../data/energy";
+import { isGridSource } from "../../../data/energy";
 import { domainToName } from "../../../data/integration";
-import type { LovelaceBadgeConfig } from "../../../data/lovelace/config/badge";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
 import type { LovelaceSectionConfig } from "../../../data/lovelace/config/section";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
 import { computeUserInitials } from "../../../data/user";
 import type { HomeAssistant } from "../../../types";
 import { HELPER_DOMAINS } from "../../config/helpers/const";
-import type { EntityBadgeConfig } from "../badges/types";
 import type {
   AlarmPanelCardConfig,
   EntitiesCardConfig,
@@ -32,7 +32,6 @@ import type {
 } from "../cards/types";
 import type { EntityConfig } from "../entity-rows/types";
 import type { ButtonsHeaderFooterConfig } from "../header-footer/types";
-import { computeLovelaceEntityName } from "./entity/compute-lovelace-entity-name";
 
 const HIDE_DOMAIN = new Set([
   "ai_task",
@@ -54,16 +53,16 @@ const HIDE_DOMAIN = new Set([
 const HIDE_PLATFORM = new Set(["backup", "mobile_app"]);
 
 interface SplittedByAreaDevice {
-  areasWithEntities: Record<string, HassEntity[]>;
-  devicesWithEntities: Record<string, HassEntity[]>;
-  otherEntities: HassEntities;
+  areasWithEntities: Record<string, HassEntityState[]>;
+  devicesWithEntities: Record<string, HassEntityState[]>;
+  otherEntities: HassEntityStates;
 }
 
 const splitByAreaDevice = (
   areaEntries: HomeAssistant["areas"],
   deviceEntries: HomeAssistant["devices"],
   entityEntries: HomeAssistant["entities"],
-  entities: HassEntities
+  entities: HassEntityStates
 ): SplittedByAreaDevice => {
   const allEntities = { ...entities };
   const areasWithEntities: SplittedByAreaDevice["areasWithEntities"] = {};
@@ -124,25 +123,26 @@ export const computeSection = (
   ...sectionOptions,
 });
 
+interface ComputeCardsOptions {
+  renderFooterEntities?: boolean;
+  entityName?: EntityConfig["name"];
+}
+
 export const computeCards = (
-  hass: HomeAssistant,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistant["formatEntityName"],
   entityIds: string[],
   entityCardOptions: Partial<EntitiesCardConfig>,
-  renderFooterEntities = true
+  options: ComputeCardsOptions = {}
 ): LovelaceCardConfig[] => {
+  const { renderFooterEntities = true, entityName } = options;
   const cards: LovelaceCardConfig[] = [];
-  const states = hass.states;
   // For entity card
   const entitiesConf: (string | EntityConfig)[] = [];
-
-  const titlePrefix = entityCardOptions.title
-    ? entityCardOptions.title.toLowerCase()
-    : undefined;
 
   const footerEntities: ButtonsHeaderFooterConfig["entities"] = [];
 
   for (const entityId of entityIds) {
-    const stateObj = states[entityId];
     const domain = computeDomain(entityId);
 
     if (domain === "alarm_control_panel") {
@@ -212,41 +212,17 @@ export const computeCards = (
       renderFooterEntities &&
       (domain === "scene" || domain === "script")
     ) {
-      const conf: (typeof footerEntities)[0] = {
+      footerEntities.push({
         entity: entityId,
         show_icon: true,
         show_name: true,
-      };
-      let name: string | undefined;
-      if (
-        titlePrefix &&
-        stateObj &&
-        // eslint-disable-next-line no-cond-assign
-        (name = stripPrefixFromEntityName(
-          computeStateName(stateObj),
-          titlePrefix
-        ))
-      ) {
-        conf.name = name;
-      }
-      footerEntities.push(conf);
+      });
     } else {
-      let name: string | undefined;
-      const entityConf =
-        titlePrefix &&
-        stateObj &&
-        // eslint-disable-next-line no-cond-assign
-        (name = stripPrefixFromEntityName(
-          computeStateName(stateObj),
-          titlePrefix
-        ))
-          ? {
-              entity: entityId,
-              name,
-            }
-          : entityId;
-
-      entitiesConf.push(entityConf);
+      entitiesConf.push(
+        entityName !== undefined
+          ? { entity: entityId, name: entityName }
+          : entityId
+      );
     }
   }
 
@@ -268,17 +244,17 @@ export const computeCards = (
     return stringCompare(
       typeof a === "string"
         ? states[a]
-          ? computeStateName(states[a])
+          ? formatEntityName(states[a])
           : ""
         : states[a.entity]
-          ? computeLovelaceEntityName(hass, states[a.entity], a.name)
+          ? formatEntityName(states[a.entity], a.name)
           : "",
       typeof b === "string"
         ? states[b]
-          ? computeStateName(states[b])
+          ? formatEntityName(states[b])
           : ""
         : states[b.entity]
-          ? computeLovelaceEntityName(hass, states[b.entity], b.name)
+          ? formatEntityName(states[b.entity], b.name)
           : ""
     );
   });
@@ -286,7 +262,16 @@ export const computeCards = (
   // If we ended up with footer entities but no normal entities,
   // render the footer entities as normal entities.
   if (entitiesConf.length === 0 && footerEntities.length > 0) {
-    return computeCards(hass, entityIds, entityCardOptions, false);
+    return computeCards(
+      states,
+      formatEntityName,
+      entityIds,
+      entityCardOptions,
+      {
+        ...options,
+        renderFooterEntities: false,
+      }
+    );
   }
 
   if (entitiesConf.length > 0 || footerEntities.length > 0) {
@@ -318,27 +303,10 @@ export const computeCards = (
   ];
 };
 
-export const computeBadges = (
-  _states: HassEntities,
-  entityIds: string[]
-): LovelaceBadgeConfig[] => {
-  const badges: LovelaceBadgeConfig[] = [];
-
-  for (const entityId of entityIds) {
-    const config: EntityBadgeConfig = {
-      type: "entity",
-      entity: entityId,
-    };
-
-    badges.push(config);
-  }
-  return badges;
-};
-
 const computeDefaultViewStates = (
-  entities: HassEntities,
+  entities: HassEntityStates,
   entityEntries: HomeAssistant["entities"]
-): HassEntities => {
+): HassEntityStates => {
   const states = {};
   const hiddenEntities = new Set(
     Object.values(entityEntries)
@@ -369,7 +337,7 @@ export const generateViewConfig = (
   title: string | undefined,
   icon: string | undefined,
   show_icon_and_title: boolean | undefined,
-  entities: HassEntities
+  entities: HassEntityStates
 ): LovelaceViewConfig => {
   const ungroupedEntitites: Record<string, string[]> = {};
   const { localize } = hass;
@@ -417,9 +385,7 @@ export const generateViewConfig = (
               ).trim()
             );
           }
-          const initials = computeUserInitials(
-            stateObj.attributes.friendly_name || ""
-          );
+          const initials = computeUserInitials(hass.formatEntityName(stateObj));
           image = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 50 50' width='50' height='50' style='background-color:${backgroundColor}'%3E%3Cg%3E%3Ctext font-family='roboto' x='50%25' y='50%25' text-anchor='middle' stroke='${foregroundColor}' font-size='1.3em' dy='.3em'%3E${initials}%3C/text%3E%3C/g%3E%3C/svg%3E`;
         }
 
@@ -475,11 +441,12 @@ export const generateViewConfig = (
     .forEach((domain) => {
       cards.push(
         ...computeCards(
-          hass,
+          hass.states,
+          hass.formatEntityName,
           ungroupedEntitites[domain].sort((a, b) =>
             stringCompare(
-              computeStateName(entities[a]),
-              computeStateName(entities[b])
+              hass.formatEntityName(entities[a]),
+              hass.formatEntityName(entities[b])
             )
           ),
           {
@@ -559,10 +526,15 @@ export const generateDefaultViewConfig = (
 
   for (const groupEntity of splittedByGroups.groups) {
     groupCards.push(
-      ...computeCards(hass, groupEntity.attributes.entity_id, {
-        title: computeStateName(groupEntity),
-        show_header_toggle: groupEntity.attributes.control !== "hidden",
-      })
+      ...computeCards(
+        hass.states,
+        hass.formatEntityName,
+        groupEntity.attributes.entity_id,
+        {
+          title: hass.formatEntityName(groupEntity),
+          show_header_toggle: groupEntity.attributes.control !== "hidden",
+        }
+      )
     );
   }
 
@@ -594,7 +566,8 @@ export const generateDefaultViewConfig = (
 
     areaCards.push(
       ...computeCards(
-        hass,
+        hass.states,
+        hass.formatEntityName,
         areaEntities.map((entity) => entity.entity_id),
         {
           title: area.name,
@@ -620,7 +593,8 @@ export const generateDefaultViewConfig = (
     const device = deviceEntries[deviceId];
     deviceCards.push(
       ...computeCards(
-        hass,
+        hass.states,
+        hass.formatEntityName,
         deviceEntities.map((entity) => entity.entity_id),
         {
           title:
@@ -631,7 +605,8 @@ export const generateDefaultViewConfig = (
                 `ui.panel.config.devices.type.${device.entry_type || "device"}`
               ),
             }),
-        }
+        },
+        { entityName: { type: "entity" } }
       )
     );
   }
@@ -640,9 +615,8 @@ export const generateDefaultViewConfig = (
 
   if (energyPrefs && !hideEnergy) {
     // Distribution card requires the grid to be configured
-    const grid = energyPrefs.energy_sources.find(
-      (source) => source.type === "grid"
-    ) as GridSourceTypeEnergyPreference | undefined;
+    const grid = energyPrefs.sources.find(isGridSource) as
+      GridSourceTypeEnergyPreference | undefined;
 
     if (grid && grid.stat_energy_from) {
       energyCard = {

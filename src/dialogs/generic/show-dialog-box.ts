@@ -2,7 +2,11 @@ import type { TemplateResult } from "lit";
 import { fireEvent } from "../../common/dom/fire_event";
 
 interface BaseDialogBoxParams {
+  /** Whether back closes the dialog. Off while a navigation is in flight. */
+  addHistory?: boolean;
   confirmText?: string;
+  /** Show the close button for confirmations and prompts, which hide it by default. */
+  showCloseButton?: boolean;
   text?: string | TemplateResult;
   title?: string;
   subtitle?: string;
@@ -24,15 +28,19 @@ export interface ConfirmationDialogParams extends BaseDialogBoxParams {
 export interface PromptDialogParams extends BaseDialogBoxParams {
   inputLabel?: string;
   inputSuffix?: string;
+  textBelowInput?: string | TemplateResult;
   dismissText?: string;
   inputType?: string;
   defaultValue?: string;
   placeholder?: string;
+  /** Show a clear button in the input when it has a value. */
+  inputWithClear?: boolean;
   confirm?: (out?: string) => void;
   cancel?: () => void;
   inputMin?: number | string;
   inputMax?: number | string;
   action?: (value?: string) => Promise<void>;
+  multiline?: boolean;
 }
 
 export interface DialogBoxParams
@@ -60,6 +68,7 @@ const showDialogHelper = (
     fireEvent(element, "show-dialog", {
       dialogTag: "dialog-box",
       dialogImport: loadGenericDialog,
+      addHistory: dialogParams.addHistory,
       dialogParams: {
         ...dialogParams,
         ...extra,

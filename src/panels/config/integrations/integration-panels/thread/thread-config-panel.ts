@@ -5,11 +5,13 @@ import {
   mdiDotsVertical,
   mdiInformationOutline,
 } from "@mdi/js";
+import type { ContextType } from "@lit/context";
 import type { PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { isComponentLoaded } from "../../../../../common/config/is_component_loaded";
+import { consume } from "../../../../../common/decorators/consume";
 import { stringCompare } from "../../../../../common/string/compare";
 import { extractSearchParam } from "../../../../../common/url/search-params";
 import "../../../../../components/ha-button";
@@ -17,13 +19,29 @@ import "../../../../../components/ha-card";
 import "../../../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../../../components/ha-dropdown";
 import "../../../../../components/ha-dropdown-item";
+import "../../../../../components/ha-icon-button";
+import "../../../../../components/ha-icon-next";
+import "../../../../../components/ha-svg-icon";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/item/ha-list-item-button";
+import "../../../../../components/list/ha-list-base";
+import "../../../../../components/list/ha-list-nav";
 import { getSignedPath } from "../../../../../data/auth";
+import { ConnectionSubscriptionController } from "../../../../../data/connection-subscription-controller";
+import {
+  apiContext,
+  brandsAccessTokenContext,
+  configContext,
+  internationalizationContext,
+  uiContext,
+} from "../../../../../data/context";
 import { getConfigEntryDiagnosticsDownloadUrl } from "../../../../../data/diagnostics";
 import type { OTBRInfo, OTBRInfoDict } from "../../../../../data/otbr";
 import {
   OTBRCreateNetwork,
   OTBRSetChannel,
   OTBRSetNetwork,
+  findOTBRInfoForDataset,
   getOTBRInfo,
 } from "../../../../../data/otbr";
 import type { ThreadDataSet, ThreadRouter } from "../../../../../data/thread";
@@ -43,13 +61,10 @@ import {
   showPromptDialog,
 } from "../../../../../dialogs/generic/show-dialog-box";
 import "../../../../../layouts/hass-subpage";
-import { SubscribeMixin } from "../../../../../mixins/subscribe-mixin";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
 import { brandsUrl } from "../../../../../util/brands-url";
 import { documentationUrl } from "../../../../../util/documentation-url";
 import { fileDownload } from "../../../../../util/file_download";
-import { showThreadDatasetDialog } from "./show-dialog-thread-dataset";
 
 export interface ThreadNetwork {
   name: string;
@@ -58,10 +73,32 @@ export interface ThreadNetwork {
 }
 
 @customElement("thread-config-panel")
-export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
+export class ThreadConfigPanel extends LitElement {
   @property({ type: Boolean }) public narrow = false;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: ContextType<typeof configContext>;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: (value) => value?.themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _configEntryId: string | null = null;
 
@@ -71,102 +108,122 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
 
   @state() private _otbrInfo?: OTBRInfoDict;
 
+  constructor() {
+    super();
+    new ConnectionSubscriptionController(this, {
+      subscribe: (connection) =>
+        subscribeDiscoverThreadRouters(connection, (routers) => {
+          this._routers = routers;
+        }),
+    });
+  }
+
   protected render(): TemplateResult {
-    const networks = this._groupRoutersByNetwork(this._routers, this._datasets);
+    const networks = this._groupRoutersByNetwork(
+      this._routers,
+      this._datasets,
+      this._i18n.locale.language
+    );
 
     return html`
       <hass-subpage
         .narrow=${this.narrow}
-        .hass=${this.hass}
         header="Thread"
-        back-path="/config"
+        back-path="/config/connectivity"
       >
         <ha-dropdown slot="toolbar-icon">
           <ha-icon-button
             .path=${mdiDotsVertical}
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this._i18n.localize("ui.common.menu")}
           ></ha-icon-button>
           <a
             href=${getConfigEntryDiagnosticsDownloadUrl(
               this._configEntryId || ""
             )}
             target="_blank"
+            rel="noreferrer"
             @click=${this._signUrl}
           >
             <ha-dropdown-item>
-              ${this.hass.localize(
+              ${this._i18n.localize(
                 "ui.panel.config.integrations.config_entry.download_diagnostics"
               )}
             </ha-dropdown-item>
           </a>
           <ha-dropdown-item @click=${this._addTLV}
-            >${this.hass.localize(
+            >${this._i18n.localize(
               "ui.panel.config.thread.add_dataset_from_tlv"
             )}</ha-dropdown-item
           >
           <ha-dropdown-item @click=${this._addOTBR}
-            >${this.hass.localize(
+            >${this._i18n.localize(
               "ui.panel.config.thread.add_open_thread_border_router"
             )}</ha-dropdown-item
           >
         </ha-dropdown>
         <div class="content">
-          <h2>${this.hass.localize("ui.panel.config.thread.my_network")}</h2>
-          ${networks.preferred
-            ? this._renderNetwork(networks.preferred)
-            : html`<ha-card>
-                <div class="card-content no-routers">
-                  <h3>
-                    ${this.hass.localize(
-                      "ui.panel.config.thread.no_preferred_network"
-                    )}
-                  </h3>
-                  <ha-svg-icon .path=${mdiDevices}></ha-svg-icon>
-                  <ha-button
-                    appearance="plain"
-                    size="small"
-                    href=${documentationUrl(this.hass, `/integrations/thread`)}
-                    target="_blank"
-                  >
-                    ${this.hass.localize(
-                      "ui.panel.config.thread.more_info"
-                    )}</ha-button
-                  >
-                </div>
-              </ha-card>`}
-          ${networks.networks.length
-            ? html`<h3>
-                  ${this.hass.localize("ui.panel.config.thread.other_networks")}
-                </h3>
-                ${networks.networks.map((network) =>
-                  this._renderNetwork(network)
-                )}`
-            : ""}
-          ${this.hass.auth.external?.config.canImportThreadCredentials
-            ? html`<h3>
-                  ${this.hass.localize(
-                    "ui.panel.config.thread.thread_network_send_credentials_ha"
-                  )}
-                </h3>
-                <ha-card>
-                  <div class="card-content">
-                    ${this.hass.localize(
-                      "ui.panel.config.thread.thread_network_send_credentials_ha_description"
-                    )}
-                  </div>
-                  <div class="card-actions">
-                    <ha-button
-                      size="small"
-                      @click=${this._importExternalThreadCredentials}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.thread.thread_network_send_credentials_ha"
+          <h2>${this._i18n.localize("ui.panel.config.thread.my_network")}</h2>
+          ${
+            networks.preferred
+              ? this._renderNetwork(networks.preferred)
+              : html`<ha-card>
+                  <div class="card-content no-routers">
+                    <h3>
+                      ${this._i18n.localize(
+                        "ui.panel.config.thread.no_preferred_network"
                       )}
-                    </ha-button>
+                    </h3>
+                    <ha-svg-icon .path=${mdiDevices}></ha-svg-icon>
+                    <ha-button
+                      appearance="plain"
+                      size="s"
+                      href=${documentationUrl(this._hassConfig, `/integrations/thread`)}
+                      target="_blank"
+                    >
+                      ${this._i18n.localize(
+                        "ui.panel.config.thread.more_info"
+                      )}</ha-button
+                    >
                   </div>
                 </ha-card>`
-            : nothing}
+          }
+          ${
+            networks.networks.length
+              ? html`<h3>
+                    ${this._i18n.localize("ui.panel.config.thread.other_networks")}
+                  </h3>
+                  ${networks.networks.map((network) =>
+                    this._renderNetwork(network)
+                  )}`
+              : ""
+          }
+          ${
+            this._hassConfig.auth.external?.config.canImportThreadCredentials
+              ? html`<h3>
+                    ${this._i18n.localize(
+                      "ui.panel.config.thread.thread_network_send_credentials_ha"
+                    )}
+                  </h3>
+                  <ha-card>
+                    <div class="card-content">
+                      ${this._i18n.localize(
+                        "ui.panel.config.thread.thread_network_send_credentials_ha_description"
+                      )}
+                    </div>
+                    <div class="card-actions">
+                      <ha-button
+                        size="s"
+                        @click=${this._importExternalThreadCredentials}
+                      >
+                        ${this._i18n.localize(
+                          "ui.panel.config.thread.thread_network_send_credentials_ha"
+                        )}
+                      </ha-button>
+                    </div>
+                  </ha-card>`
+              : nothing
+          }
         </div>
       </hass-subpage>
     `;
@@ -174,194 +231,252 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
 
   private _renderNetwork(network: ThreadNetwork) {
     const otbrForNetwork =
-      this._otbrInfo &&
       network.dataset &&
-      ((network.dataset.preferred_extended_address &&
-        this._otbrInfo[network.dataset.preferred_extended_address]) ||
-        Object.values(this._otbrInfo).find(
-          (otbr) => otbr.extended_pan_id === network.dataset!.extended_pan_id
-        ));
+      findOTBRInfoForDataset(this._otbrInfo, network.dataset);
     const canImportKeychain =
-      this.hass.auth.external?.config.canTransferThreadCredentialsToKeychain;
+      this._hassConfig.auth.external?.config
+        .canTransferThreadCredentialsToKeychain;
 
     return html`<ha-card>
       <div class="card-header">
-        ${network.name}${network.dataset
-          ? html`<div>
-              <ha-icon-button
-                .label=${this.hass.localize(
-                  "ui.panel.config.thread.thread_network_info"
+        ${network.name}${
+          network.dataset &&
+          !network.dataset.preferred &&
+          !network.routers?.length
+            ? html`<ha-icon-button
+                .label=${this._i18n.localize(
+                  "ui.panel.config.thread.thread_network_delete_credentials"
                 )}
-                .otbr=${otbrForNetwork}
-                .network=${network}
-                .path=${mdiInformationOutline}
-                @click=${this._showDatasetInfo}
-              ></ha-icon-button
-              >${!network.dataset.preferred && !network.routers?.length
-                ? html`<ha-icon-button
-                    .label=${this.hass.localize(
-                      "ui.panel.config.thread.thread_network_delete_credentials"
-                    )}
-                    .networkDataset=${network.dataset}
-                    .path=${mdiDeleteOutline}
-                    @click=${this._removeDataset}
-                  ></ha-icon-button>`
-                : ""}
-            </div>`
-          : ""}
+                .networkDataset=${network.dataset}
+                .path=${mdiDeleteOutline}
+                @click=${this._removeDataset}
+              ></ha-icon-button>`
+            : ""
+        }
       </div>
-      ${network.routers?.length
-        ? html`<div class="card-content routers">
-              <h4>
-                ${this.hass.localize("ui.panel.config.thread.border_routers", {
-                  count: network.routers.length,
-                })}
-              </h4>
-            </div>
-            ${network.routers.map((router) => {
-              const otbr =
-                this._otbrInfo && this._otbrInfo[router.extended_address];
-              const showDefaultRouter = !!network.dataset;
-              const isDefaultRouter =
-                showDefaultRouter &&
-                router.extended_address ===
-                  network.dataset!.preferred_extended_address;
-              const showOverflow = showDefaultRouter || otbr;
-              return html`<ha-list-item
-                class="router"
-                twoline
-                graphic="avatar"
-                .hasMeta=${showOverflow}
-              >
-                <img
-                  slot="graphic"
-                  .src=${brandsUrl(
+      ${
+        network.routers?.length
+          ? html`<div class="card-content routers">
+                <h4>
+                  ${this._i18n.localize(
+                    "ui.panel.config.thread.border_routers",
                     {
-                      domain: router.brand,
-                      type: "icon",
-                      darkOptimized: this.hass.themes?.darkMode,
-                    },
-                    this.hass.auth.data.hassUrl
+                      count: network.routers.length,
+                    }
                   )}
-                  alt=${router.brand}
-                  crossorigin="anonymous"
-                  referrerpolicy="no-referrer"
-                  @error=${this._onImageError}
-                  @load=${this._onImageLoad}
-                />
-                ${router.instance_name ||
-                router.model_name ||
-                router.server?.replace(".local.", "") ||
-                ""}
-                <span slot="secondary">${router.server}</span>
-                ${showOverflow
-                  ? html`${isDefaultRouter
-                        ? html`<ha-svg-icon
-                            .path=${mdiCellphoneKey}
-                            .title=${this.hass.localize(
-                              "ui.panel.config.thread.default_router"
+                </h4>
+              </div>
+              <ha-list-base
+                aria-label=${this._i18n.localize(
+                  "ui.panel.config.thread.border_routers",
+                  { count: network.routers.length }
+                )}
+              >
+                ${network.routers.map((router) => {
+                  const otbr =
+                    this._otbrInfo && this._otbrInfo[router.extended_address];
+                  const showDefaultRouter = !!network.dataset;
+                  const isDefaultRouter =
+                    showDefaultRouter &&
+                    router.extended_address ===
+                      network.dataset!.preferred_extended_address;
+                  const showOverflow = showDefaultRouter || otbr;
+                  return html`<ha-list-item-base
+                    class="router"
+                    .supportingText=${router.server ?? undefined}
+                  >
+                    <span slot="headline">
+                      ${
+                        router.instance_name ||
+                        router.model_name ||
+                        router.server?.replace(".local.", "") ||
+                        ""
+                      }
+                      ${
+                        isDefaultRouter
+                          ? html`<ha-svg-icon
+                              .path=${mdiCellphoneKey}
+                              .title=${this._i18n.localize(
+                                "ui.panel.config.thread.default_router"
+                              )}
+                            ></ha-svg-icon>`
+                          : nothing
+                      }
+                    </span>
+                    ${
+                      router.brand
+                        ? html`<img
+                            slot="start"
+                            .src=${brandsUrl(
+                              {
+                                domain: router.brand,
+                                type: "icon",
+                                darkOptimized: this._darkMode,
+                              },
+                              this._hassConfig.auth.data.hassUrl
                             )}
-                          ></ha-svg-icon>`
-                        : ""}
-                      <ha-dropdown
-                        slot="meta"
-                        .network=${network}
-                        .router=${router}
-                        .otbr=${otbr}
-                        @wa-select=${this._handleRouterAction}
-                      >
-                        <ha-icon-button
-                          .label=${this.hass.localize(
-                            "ui.common.overflow_menu"
-                          )}
-                          .path=${mdiDotsVertical}
-                          slot="trigger"
-                        ></ha-icon-button>
-                        ${showDefaultRouter
-                          ? html`<ha-dropdown-item
-                              value="set-default"
-                              .disabled=${isDefaultRouter}
-                            >
-                              ${isDefaultRouter
-                                ? this.hass.localize(
-                                    "ui.panel.config.thread.default_router"
-                                  )
-                                : this.hass.localize(
-                                    "ui.panel.config.thread.set_default_router"
-                                  )}
-                            </ha-dropdown-item>`
-                          : ""}
-                        ${otbr
-                          ? html`<ha-dropdown-item value="reset-router">
-                                ${this.hass.localize(
-                                  "ui.panel.config.thread.reset_border_router"
-                                )}</ha-dropdown-item
-                              >
-                              <ha-dropdown-item value="change-channel">
-                                ${this.hass.localize(
-                                  "ui.panel.config.thread.change_channel"
-                                )}</ha-dropdown-item
-                              >
-                              ${network.dataset?.preferred
-                                ? ""
-                                : html`<ha-dropdown-item value="add-to-network">
-                                    ${this.hass.localize(
-                                      "ui.panel.config.thread.add_to_my_network"
-                                    )}
-                                  </ha-dropdown-item>`}`
-                          : ""}
-                      </ha-dropdown>`
-                  : ""}
-              </ha-list-item>`;
-            })}`
-        : html`<div class="card-content no-routers">
-            <ha-svg-icon .path=${mdiDevices}></ha-svg-icon>
-            ${otbrForNetwork
-              ? html`${this.hass.localize(
-                    "ui.panel.config.thread.no_routers_otbr_network"
-                  )}
-                  <ha-button
-                    appearance="plain"
-                    size="small"
-                    .otbr=${otbrForNetwork}
-                    @click=${this._resetBorderRouterEvent}
-                    >${this.hass.localize(
-                      "ui.panel.config.thread.reset_border_router"
-                    )}</ha-button
-                  >`
-              : this.hass.localize("ui.panel.config.thread.no_border_routers")}
-          </div> `}
-      ${network.dataset && !network.dataset.preferred
-        ? html`<div class="card-actions">
-            <ha-button
-              size="small"
-              .datasetId=${network.dataset.dataset_id}
-              @click=${this._setPreferred}
-              >${this.hass.localize(
-                "ui.panel.config.thread.thread_network_make_preferred"
-              )}</ha-button
-            >
-          </div>`
-        : ""}
-      ${canImportKeychain &&
-      network.dataset?.preferred &&
-      network.routers?.length
-        ? html`<div class="card-actions">
-            <p class="send-to-phone-description">
-              ${this.hass.localize(
-                "ui.panel.config.thread.thread_network_send_credentials_phone_description"
+                            alt=${router.brand}
+                            crossorigin="anonymous"
+                            referrerpolicy="no-referrer"
+                            @error=${this._onImageError}
+                            @load=${this._onImageLoad}
+                          />`
+                        : nothing
+                    }
+                    ${
+                      showOverflow
+                        ? html`<ha-dropdown
+                            slot="end"
+                            .network=${network}
+                            .router=${router}
+                            .otbr=${otbr}
+                            @wa-select=${this._handleRouterAction}
+                          >
+                            <ha-icon-button
+                              .label=${this._i18n.localize(
+                                "ui.common.overflow_menu"
+                              )}
+                              .path=${mdiDotsVertical}
+                              slot="trigger"
+                            ></ha-icon-button>
+                            ${
+                              showDefaultRouter
+                                ? html`<ha-dropdown-item
+                                    value="set-default"
+                                    .disabled=${isDefaultRouter}
+                                  >
+                                    ${
+                                      isDefaultRouter
+                                        ? this._i18n.localize(
+                                            "ui.panel.config.thread.default_router"
+                                          )
+                                        : this._i18n.localize(
+                                            "ui.panel.config.thread.set_default_router"
+                                          )
+                                    }
+                                  </ha-dropdown-item>`
+                                : ""
+                            }
+                            ${
+                              otbr
+                                ? html`<ha-dropdown-item value="reset-router">
+                                      ${this._i18n.localize(
+                                        "ui.panel.config.thread.reset_border_router"
+                                      )}</ha-dropdown-item
+                                    >
+                                    <ha-dropdown-item value="change-channel">
+                                      ${this._i18n.localize(
+                                        "ui.panel.config.thread.change_channel"
+                                      )}</ha-dropdown-item
+                                    >
+                                    ${
+                                      network.dataset?.preferred
+                                        ? ""
+                                        : html`<ha-dropdown-item
+                                            value="add-to-network"
+                                          >
+                                            ${this._i18n.localize(
+                                              "ui.panel.config.thread.add_to_my_network"
+                                            )}
+                                          </ha-dropdown-item>`
+                                    }`
+                                : ""
+                            }
+                          </ha-dropdown>`
+                        : ""
+                    }
+                  </ha-list-item-base>`;
+                })}
+              </ha-list-base>`
+          : html`<div class="card-content no-routers">
+              <ha-svg-icon .path=${mdiDevices}></ha-svg-icon>
+              ${
+                otbrForNetwork
+                  ? html`${this._i18n.localize(
+                        "ui.panel.config.thread.no_routers_otbr_network"
+                      )}
+                      <ha-button
+                        appearance="plain"
+                        size="s"
+                        .otbr=${otbrForNetwork}
+                        @click=${this._resetBorderRouterEvent}
+                        >${this._i18n.localize(
+                          "ui.panel.config.thread.reset_border_router"
+                        )}</ha-button
+                      >`
+                  : this._i18n.localize(
+                      "ui.panel.config.thread.no_border_routers"
+                    )
+              }
+            </div> `
+      }
+      ${
+        network.dataset
+          ? html`<ha-list-nav
+              .ariaLabel=${this._i18n.localize(
+                "ui.panel.config.thread.network_info.nav_label",
+                {
+                  name: network.name || network.dataset.extended_pan_id,
+                }
               )}
-            </p>
-            <ha-button
-              size="small"
-              .networkDataset=${network.dataset}
-              @click=${this._sendCredentials}
-              >${this.hass.localize(
-                "ui.panel.config.thread.thread_network_send_credentials_phone"
-              )}</ha-button
             >
-          </div>`
-        : ""}
+              <ha-list-item-button
+                href=${`/config/thread/network-info/${network.dataset.dataset_id}${window.location.search}`}
+              >
+                <ha-svg-icon
+                  slot="start"
+                  .path=${mdiInformationOutline}
+                ></ha-svg-icon>
+                <div slot="headline">
+                  ${this._i18n.localize(
+                    "ui.panel.config.thread.network_info.title"
+                  )}
+                </div>
+                <div slot="supporting-text">
+                  ${this._i18n.localize(
+                    "ui.panel.config.thread.network_info.description"
+                  )}
+                </div>
+                <ha-icon-next slot="end"></ha-icon-next>
+              </ha-list-item-button>
+            </ha-list-nav>`
+          : nothing
+      }
+      ${
+        network.dataset && !network.dataset.preferred
+          ? html`<div class="card-actions">
+              <ha-button
+                size="s"
+                .datasetId=${network.dataset.dataset_id}
+                @click=${this._setPreferred}
+                >${this._i18n.localize(
+                  "ui.panel.config.thread.thread_network_make_preferred"
+                )}</ha-button
+              >
+            </div>`
+          : ""
+      }
+      ${
+        canImportKeychain &&
+        network.dataset?.preferred &&
+        network.routers?.length
+          ? html`<div class="card-actions">
+              <p class="send-to-phone-description">
+                ${this._i18n.localize(
+                  "ui.panel.config.thread.thread_network_send_credentials_phone_description"
+                )}
+              </p>
+              <ha-button
+                size="s"
+                .networkDataset=${network.dataset}
+                @click=${this._sendCredentials}
+                >${this._i18n.localize(
+                  "ui.panel.config.thread.thread_network_send_credentials_phone"
+                )}</ha-button
+              >
+            </div>`
+          : ""
+      }
     </ha-card>`;
   }
 
@@ -376,31 +491,25 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     ) {
       showAlertDialog(this, {
         title: "Error",
-        text: this.hass.localize("ui.panel.config.thread.no_preferred_router"),
+        text: this._i18n.localize("ui.panel.config.thread.no_preferred_router"),
       });
       return;
     }
-    this.hass.auth.external!.fireMessage({
+    this._hassConfig.auth.external!.fireMessage({
       type: "thread/store_in_platform_keychain",
       payload: {
         mac_extended_address: dataset.preferred_extended_address,
         border_agent_id: dataset.preferred_border_agent_id,
         active_operational_dataset: (
-          await getThreadDataSetTLV(this.hass, dataset.dataset_id)
+          await getThreadDataSetTLV(this._api.callWS, dataset.dataset_id)
         ).tlv,
         extended_pan_id: dataset.extended_pan_id,
       },
     });
   }
 
-  private async _showDatasetInfo(ev: Event) {
-    const network = (ev.currentTarget as any).network as ThreadNetwork;
-    const otbr = (ev.currentTarget as any).otbr as OTBRInfo;
-    showThreadDatasetDialog(this, { network, otbrInfo: otbr });
-  }
-
   private _importExternalThreadCredentials() {
-    this.hass.auth.external!.fireMessage({
+    this._hassConfig.auth.external!.fireMessage({
       type: "thread/import_credentials",
     });
   }
@@ -413,15 +522,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     ev.target.style.display = "";
   }
 
-  hassSubscribe() {
-    return [
-      subscribeDiscoverThreadRouters(this.hass, (routers: ThreadRouter[]) => {
-        this._routers = routers;
-      }),
-    ];
-  }
-
-  protected override firstUpdated(changedProps: PropertyValues) {
+  protected override firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
 
     this._refresh();
@@ -432,7 +533,8 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
   private _groupRoutersByNetwork = memoizeOne(
     (
       routers: ThreadRouter[],
-      datasets: ThreadDataSet[]
+      datasets: ThreadDataSet[],
+      language: string
     ): { preferred?: ThreadNetwork; networks: ThreadNetwork[] } => {
       let preferred: ThreadNetwork | undefined;
       const networks: Record<string, ThreadNetwork> = {};
@@ -454,7 +556,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
         }
         if (dataset.preferred) {
           preferred = {
-            name: dataset.network_name,
+            name: dataset.network_name || "",
             dataset: dataset,
             routers: networks[network]?.routers,
           };
@@ -464,27 +566,30 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
         if (network in networks) {
           networks[network].dataset = dataset;
         } else {
-          networks[network] = { name: dataset.network_name, dataset: dataset };
+          networks[network] = {
+            name: dataset.network_name || "",
+            dataset: dataset,
+          };
         }
       }
       return {
         preferred,
         networks: Object.values(networks).sort((a, b) =>
-          stringCompare(a.name, b.name, this.hass.locale.language)
+          stringCompare(a.name, b.name, language)
         ),
       };
     }
   );
 
   private async _refresh() {
-    listThreadDataSets(this.hass).then((datasets) => {
+    listThreadDataSets(this._api.callWS).then((datasets) => {
       this._datasets = datasets.datasets;
     });
-    if (!isComponentLoaded(this.hass, "otbr")) {
+    if (!isComponentLoaded(this._hassConfig.config, "otbr")) {
       return;
     }
     try {
-      this._otbrInfo = await getOTBRInfo(this.hass);
+      this._otbrInfo = await getOTBRInfo(this._api.callWS);
     } catch (_err) {
       this._otbrInfo = undefined;
     }
@@ -494,7 +599,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     const anchor = ev.target.closest("a");
     ev.preventDefault();
     const signedUrl = await getSignedPath(
-      this.hass,
+      this._api.callWS,
       anchor.getAttribute("href")
     );
     fileDownload(signedUrl.path);
@@ -506,7 +611,6 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
         this._refresh();
       },
       startFlowHandler: "otbr",
-      showAdvanced: this.hass.userData?.showAdvanced,
     });
   }
 
@@ -538,10 +642,10 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
 
   private async _resetBorderRouter(otbr: OTBRInfo) {
     const confirm = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.thread.confirm_reset_border_router"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.thread.confirm_reset_border_router_text"
       ),
     });
@@ -549,10 +653,10 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
       return;
     }
     try {
-      await OTBRCreateNetwork(this.hass, otbr.extended_address);
+      await OTBRCreateNetwork(this._api.callWS, otbr.extended_address);
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize("ui.panel.config.thread.otbr_config_failed"),
+        title: this._i18n.localize("ui.panel.config.thread.otbr_config_failed"),
         text: err.message,
       });
     }
@@ -560,16 +664,20 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
   }
 
   private async _setDataset(otbr: OTBRInfo) {
-    const networks = this._groupRoutersByNetwork(this._routers, this._datasets);
+    const networks = this._groupRoutersByNetwork(
+      this._routers,
+      this._datasets,
+      this._i18n.locale.language
+    );
     const preferedDatasetId = networks.preferred?.dataset?.dataset_id;
     if (!preferedDatasetId) {
       return;
     }
     const confirm = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.thread.confirm_set_dataset_border_router"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.thread.confirm_set_dataset_border_router_text"
       ),
     });
@@ -577,10 +685,14 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
       return;
     }
     try {
-      await OTBRSetNetwork(this.hass, otbr.extended_address, preferedDatasetId);
+      await OTBRSetNetwork(
+        this._api.callWS,
+        otbr.extended_address,
+        preferedDatasetId
+      );
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize("ui.panel.config.thread.otbr_config_failed"),
+        title: this._i18n.localize("ui.panel.config.thread.otbr_config_failed"),
         text: err.message,
       });
     }
@@ -589,7 +701,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
 
   private async _setPreferred(ev) {
     const datasetId = ev.target.datasetId;
-    await setPreferredThreadDataSet(this.hass, datasetId);
+    await setPreferredThreadDataSet(this._api.callWS, datasetId);
     this._refresh();
   }
 
@@ -598,7 +710,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     router: ThreadRouter
   ) {
     await setPreferredBorderAgent(
-      this.hass,
+      this._api.callWS,
       dataset.dataset_id,
       router.border_agent_id,
       router.extended_address
@@ -608,11 +720,11 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
 
   private async _addTLV() {
     const tlv = await showPromptDialog(this, {
-      title: this.hass.localize("ui.panel.config.thread.add_dataset"),
-      inputLabel: this.hass.localize(
+      title: this._i18n.localize("ui.panel.config.thread.add_dataset"),
+      inputLabel: this._i18n.localize(
         "ui.panel.config.thread.add_dataset_label"
       ),
-      confirmText: this.hass.localize(
+      confirmText: this._i18n.localize(
         "ui.panel.config.thread.add_dataset_button"
       ),
     });
@@ -620,7 +732,7 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
       return;
     }
     try {
-      await addThreadDataSet(this.hass, "manual", tlv);
+      await addThreadDataSet(this._api.callWS, "manual", tlv);
     } catch (err: any) {
       showAlertDialog(this, {
         title: "Error",
@@ -633,21 +745,21 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
   private async _removeDataset(ev: Event) {
     const dataset = (ev.currentTarget as any).networkDataset as ThreadDataSet;
     const confirm = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.thread.confirm_delete_dataset",
-        { name: dataset.network_name }
+        { name: dataset.network_name || dataset.extended_pan_id }
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.thread.confirm_delete_dataset_text"
       ),
       destructive: true,
-      confirmText: this.hass.localize("ui.common.delete"),
+      confirmText: this._i18n.localize("ui.common.delete"),
     });
     if (!confirm) {
       return;
     }
     try {
-      await removeThreadDataSet(this.hass, dataset.dataset_id);
+      await removeThreadDataSet(this._api.callWS, dataset.dataset_id);
     } catch (err: any) {
       showAlertDialog(this, {
         title: "Error",
@@ -660,12 +772,12 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
   private async _changeChannel(otbr: OTBRInfo) {
     const currentChannel = otbr.channel;
     const channelStr = await showPromptDialog(this, {
-      title: this.hass.localize("ui.panel.config.thread.change_channel"),
-      text: this.hass.localize("ui.panel.config.thread.change_channel_text"),
-      inputLabel: this.hass.localize(
+      title: this._i18n.localize("ui.panel.config.thread.change_channel"),
+      text: this._i18n.localize("ui.panel.config.thread.change_channel_text"),
+      inputLabel: this._i18n.localize(
         "ui.panel.config.thread.change_channel_label"
       ),
-      confirmText: this.hass.localize("ui.panel.config.thread.change_channel"),
+      confirmText: this._i18n.localize("ui.panel.config.thread.change_channel"),
       inputType: "number",
       inputMin: "11",
       inputMax: "26",
@@ -677,24 +789,26 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     const channel = parseInt(channelStr);
     if (channel < 11 || channel > 26) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.thread.change_channel_invalid"
         ),
-        text: this.hass.localize("ui.panel.config.thread.change_channel_range"),
+        text: this._i18n.localize(
+          "ui.panel.config.thread.change_channel_range"
+        ),
       });
       return;
     }
     try {
       const result = await OTBRSetChannel(
-        this.hass,
+        this._api.callWS,
         otbr.extended_address,
         channel
       );
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.thread.change_channel_initiated_title"
         ),
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.thread.change_channel_initiated_text",
           { delay: Math.floor(result.delay / 60) }
         ),
@@ -702,10 +816,10 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     } catch (err: any) {
       if (err.code === "multiprotocol_enabled") {
         showAlertDialog(this, {
-          title: this.hass.localize(
+          title: this._i18n.localize(
             "ui.panel.config.thread.change_channel_multiprotocol_enabled_title"
           ),
-          text: this.hass.localize(
+          text: this._i18n.localize(
             "ui.panel.config.thread.change_channel_multiprotocol_enabled_text"
           ),
         });
@@ -723,23 +837,15 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
     haStyle,
     css`
       .content {
-        padding: 24px 8px 32px;
-        max-width: 600px;
+        padding: 24px var(--ha-content-gutter) 32px;
+        max-width: var(--ha-content-width-narrow);
         margin: 0 auto;
         direction: ltr;
       }
-      ha-list-item.router {
-        --mdc-list-item-meta-size: auto;
-        --mdc-list-item-meta-display: flex;
-        --mdc-list-side-padding: 16px;
-        cursor: default;
-        overflow: visible;
-      }
-      ha-list-item img {
+      .router img {
+        width: 40px;
+        height: 40px;
         border-radius: var(--ha-border-radius-square);
-      }
-      ha-svg-icon[slot="meta"] {
-        width: 24px;
       }
       ha-dropdown a {
         text-decoration: none;
@@ -762,6 +868,10 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
       }
       ha-card {
         margin-bottom: 16px;
+        overflow: hidden;
+      }
+      ha-list-nav {
+        border-top: 1px solid var(--divider-color);
       }
       h3 {
         margin-top: var(--ha-space-8);
@@ -772,6 +882,10 @@ export class ThreadConfigPanel extends SubscribeMixin(LitElement) {
       .card-header {
         display: flex;
         justify-content: space-between;
+        align-items: center;
+      }
+      .card-header ha-icon-button {
+        margin-block: calc(var(--ha-space-3) * -1);
       }
 
       .send-to-phone-description {

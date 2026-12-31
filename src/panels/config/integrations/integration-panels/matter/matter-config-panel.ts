@@ -1,12 +1,9 @@
 import { customElement, property } from "lit/decorators";
 import type { RouterOptions } from "../../../../../layouts/hass-router-page";
 import { HassRouterPage } from "../../../../../layouts/hass-router-page";
-import type { HomeAssistant } from "../../../../../types";
 
 @customElement("matter-config-panel")
 class MatterConfigRouter extends HassRouterPage {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
   @property({ type: Boolean }) public narrow = false;
@@ -27,12 +24,15 @@ class MatterConfigRouter extends HassRouterPage {
         tag: "matter-options-page",
         load: () => import("./matter-options-page"),
       },
+      visualization: {
+        tag: "matter-network-visualization",
+        load: () => import("./matter-network-visualization"),
+      },
     },
   };
 
   protected updatePageEl(el): void {
     el.route = this.routeTail;
-    el.hass = this.hass;
     el.isWide = this.isWide;
     el.narrow = this.narrow;
   }

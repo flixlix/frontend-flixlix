@@ -1,9 +1,11 @@
-import { consume, type ContextType } from "@lit/context";
+import type { ContextType } from "@lit/context";
 import { mdiContentCopy, mdiEye, mdiEyeOff } from "@mdi/js";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import type { HASSDomCurrentTargetEvent } from "../../common/dom/fire_event";
 import { copyToClipboard } from "../../common/util/copy-clipboard";
-import { localizeContext } from "../../data/context";
+import { internationalizationContext } from "../../data/context";
 import { showToast } from "../../util/toast";
 import "../ha-button";
 import "../ha-icon-button";
@@ -18,7 +20,8 @@ import type { HaInput, InputType } from "./ha-input";
  * @extends {LitElement}
  *
  * @summary
- * A read-only input component with a copy-to-clipboard button.
+ * An input with a copy-to-clipboard button. It's editable unless `readonly`
+ * is set.
  * Supports optional value masking with a toggle to reveal the hidden value.
  *
  * @attr {string} value - The value to display and copy.
@@ -59,8 +62,8 @@ export class HaInputCopy extends LitElement {
     false;
 
   @state()
-  @consume({ context: localizeContext, subscribe: true })
-  private localize!: ContextType<typeof localizeContext>;
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   @state() private _showMasked = true;
 
@@ -76,9 +79,11 @@ export class HaInputCopy extends LitElement {
         <div class="textfield-container">
           <ha-input
             .type=${this.type}
-            .value=${this._showMasked && this.maskedValue
-              ? this.maskedValue
-              : this.value}
+            .value=${
+              this._showMasked && this.maskedValue
+                ? this.maskedValue
+                : this.value
+            }
             .readonly=${this.readonly}
             .disabled=${this.disabled}
             @click=${this._focusInput}
@@ -86,28 +91,33 @@ export class HaInputCopy extends LitElement {
             .autoValidate=${this.autoValidate}
             .validationMessage=${this.validationMessage}
           >
-            ${this.maskedToggle && this.maskedValue
-              ? html`<ha-icon-button
-                  slot="end"
-                  class="toggle-unmasked"
-                  .label=${this.localize(
-                    `ui.common.${this._showMasked ? "show" : "hide"}`
-                  )}
-                  @click=${this._toggleMasked}
-                  .path=${this._showMasked ? mdiEye : mdiEyeOff}
-                ></ha-icon-button>`
-              : nothing}
+            ${
+              this.maskedToggle && this.maskedValue
+                ? html`<ha-icon-button
+                    slot="end"
+                    class="toggle-unmasked"
+                    .label=${this._i18n.localize(
+                      `ui.common.${this._showMasked ? "show" : "hide"}`
+                    )}
+                    @click=${this._toggleMasked}
+                    .path=${this._showMasked ? mdiEye : mdiEyeOff}
+                  ></ha-icon-button>`
+                : nothing
+            }
           </ha-input>
         </div>
-        <ha-button @click=${this._copy} appearance="plain" size="small">
+        <ha-button @click=${this._copy} appearance="plain" size="s">
           <ha-svg-icon slot="start" .path=${mdiContentCopy}></ha-svg-icon>
-          ${this.label || this.localize("ui.common.copy")}
+          ${this.label || this._i18n.localize("ui.common.copy")}
         </ha-button>
       </div>
     `;
   }
 
-  private _focusInput(ev: Event) {
+  private _focusInput(ev: HASSDomCurrentTargetEvent<HaInput>) {
+    if (!this.readonly) {
+      return;
+    }
     const inputElement = ev.currentTarget as HaInput;
     inputElement.select();
   }
@@ -119,7 +129,7 @@ export class HaInputCopy extends LitElement {
   private async _copy(): Promise<void> {
     await copyToClipboard(this.value);
     showToast(this, {
-      message: this.localize("ui.common.copied_clipboard"),
+      message: this._i18n.localize("ui.common.copied_clipboard"),
     });
   }
 

@@ -3,8 +3,8 @@ import { customElement, property } from "lit/decorators";
 import { SPACING, NODE_SIZE } from "./hat-graph-const";
 
 /**
- * @attribute active
- * @attribute track
+ * @attr {boolean} track - Draws the connector as a solid line in the track colour.
+ * @attr {boolean} disabled - Draws the connector in the disabled colour. Also applies when an ancestor is disabled.
  */
 @customElement("hat-graph-spacer")
 export class HatGraphSpacer extends LitElement {
@@ -18,9 +18,7 @@ export class HatGraphSpacer extends LitElement {
               M 0 ${SPACING + NODE_SIZE + 1}
               V 0
             "
-          line-caps="round"
         />
-        }
       </svg>
     `;
   }
@@ -38,12 +36,19 @@ export class HatGraphSpacer extends LitElement {
     :host([track]) {
       --stroke-clr: var(--track-clr);
     }
+    :host([track]) path {
+      stroke: var(--stroke-clr);
+      stroke-width: 2;
+      stroke-dasharray: none;
+    }
     :host-context([disabled]) {
       --stroke-clr: var(--disabled-clr);
     }
     path {
-      stroke: var(--stroke-clr);
-      stroke-width: 2;
+      stroke: var(--connector-clr, var(--stroke-clr));
+      stroke-width: 1;
+      stroke-dasharray: 4 3;
+      stroke-dashoffset: 4px;
       fill: none;
     }
   `;

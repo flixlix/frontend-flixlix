@@ -14,22 +14,36 @@ import {
   mdiTune,
   mdiVectorPolyline,
 } from "@mdi/js";
+import type { ContextType } from "@lit/context";
 import type { UnsubscribeFunc } from "home-assistant-js-websocket";
 import type { CSSResultGroup, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
+import { consume } from "../../../../../common/decorators/consume";
 import { goBack } from "../../../../../common/navigate";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-card";
-import "../../../../../components/ha-fab";
 import "../../../../../components/ha-icon-button";
 import "../../../../../components/ha-icon-next";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
-import "../../../../../components/ha-progress-ring";
 import "../../../../../components/ha-spinner";
 import "../../../../../components/ha-svg-icon";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/item/ha-list-item-button";
+import "../../../../../components/list/ha-list-base";
+import "../../../../../components/list/ha-list-nav";
+import "../../../../../components/progress/ha-progress-ring";
 import type { ConfigEntry } from "../../../../../data/config_entries";
+import {
+  apiContext,
+  brandsAccessTokenContext,
+  connectionContext,
+  devicesContext,
+  entitiesContext,
+  internationalizationContext,
+  uiContext,
+} from "../../../../../data/context";
 import {
   ERROR_STATES,
   getConfigEntries,
@@ -53,17 +67,46 @@ import {
 import { showConfigFlowDialog } from "../../../../../dialogs/config-flow/show-dialog-config-flow";
 import { showAlertDialog } from "../../../../../dialogs/generic/show-dialog-box";
 import "../../../../../layouts/hass-subpage";
-import { SubscribeMixin } from "../../../../../mixins/subscribe-mixin";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../../../types";
+import type { Route } from "../../../../../types";
 import { brandsUrl } from "../../../../../util/brands-url";
 import { fileDownload } from "../../../../../util/file_download";
 import { showZWaveJSAddNodeDialog } from "./add-node/show-dialog-zwave_js-add-node";
 import { showZWaveJSRemoveNodeDialog } from "./show-dialog-zwave_js-remove-node";
 
 @customElement("zwave_js-config-dashboard")
-class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class ZWaveJSConfigDashboard extends LitElement {
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection?: ContextType<typeof connectionContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: (value) => value?.themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
+  @state()
+  @consume({ context: devicesContext, subscribe: true })
+  private _devices?: ContextType<typeof devicesContext>;
+
+  @state()
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entities?: ContextType<typeof entitiesContext>;
 
   @property({ attribute: false }) public route!: Route;
 
@@ -85,6 +128,8 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
   @state() private _multipleNetworks = false;
 
+  @query("#nvm-restore-file") private _restoreFileInput?: HTMLInputElement;
+
   private _dialogOpen = false;
 
   private _s2InclusionUnsubscribe?: Promise<UnsubscribeFunc>;
@@ -93,13 +138,31 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
   private _unsubscribeRestore?: UnsubscribeFunc;
 
-  private _backupProgress?: number;
+  @state() private _backupProgress?: number;
 
-  private _restoreProgress?: number;
+  @state() private _restoreProgress?: number;
+
+  public connectedCallback() {
+    super.connectedCallback();
+    if (this._connection && this.hasUpdated && !this._dialogOpen) {
+      this._subscribeS2Inclusion();
+    }
+  }
+
+  public disconnectedCallback() {
+    super.disconnectedCallback();
+    this._unsubscribeS2Inclusion();
+  }
 
   protected async firstUpdated() {
-    if (this.hass) {
+    if (this._connection) {
+      if (this.isConnected) {
+        this._subscribeS2Inclusion();
+      }
       await this._fetchData();
+      if (!this.isConnected) {
+        return;
+      }
       if (this._status === "connected") {
         const inclusion_state = this._network?.controller.inclusion_state;
         // show dialog if inclusion/exclusion is already in progress
@@ -110,10 +173,6 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
         }
       }
     }
-  }
-
-  public hassSubscribe(): (UnsubscribeFunc | Promise<UnsubscribeFunc>)[] {
-    return [this._subscribeS2Inclusion()];
   }
 
   protected render() {
@@ -134,53 +193,57 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     const offlineDevices = nodes.filter(
       (node) => node.status === NodeStatus.Dead
     ).length;
-    const notReadyDevices =
-      nodes.filter((node) => !node.ready && node.status !== NodeStatus.Dead)
-        .length + provisioningDevices;
+    // Not-ready nodes are included but their interview has not completed yet.
+    // They are distinct from the provisioning entries, which are not included.
+    const notReadyDevices = nodes.filter(
+      (node) => !node.ready && node.status !== NodeStatus.Dead
+    ).length;
 
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .header=${this.hass.localize(
+        .header=${this._i18n.localize(
           "ui.panel.config.zwave_js.navigation.general"
         )}
-        back-path="/config"
+        back-path="/config/connectivity"
         has-fab
       >
         <ha-icon-button
           slot="toolbar-icon"
           @click=${this._fetchData}
           .path=${mdiRefresh}
-          .label=${this.hass!.localize("ui.common.refresh")}
+          .label=${this._i18n.localize("ui.common.refresh")}
         ></ha-icon-button>
         <div class="container">
-          ${this._network
-            ? html`
-                ${this._renderNetworkStatus(
-                  provisioningDevices,
-                  offlineDevices,
-                  notReadyDevices
-                )}
-                ${this._renderNetworkCard()} ${this._renderNavigationCard()}
-                ${this._renderBackupCard()}
-              `
-            : nothing}
+          ${
+            this._network
+              ? html`
+                  ${this._renderNetworkStatus(
+                    provisioningDevices,
+                    offlineDevices,
+                    notReadyDevices
+                  )}
+                  ${this._renderNetworkCard()} ${this._renderNavigationCard()}
+                  ${this._renderBackupCard()}
+                `
+              : nothing
+          }
         </div>
-        <ha-fab
+        <ha-button
           slot="fab"
-          .label=${this.hass.localize(
-            "ui.panel.config.zwave_js.common.add_node"
-          )}
-          extended
+          size="l"
           @click=${this._addNodeClicked}
-          .disabled=${this._status !== "connected" ||
-          (this._network?.controller.inclusion_state !== InclusionState.Idle &&
-            this._network?.controller.inclusion_state !==
-              InclusionState.SmartStart)}
+          .disabled=${
+            this._status !== "connected" ||
+            (this._network?.controller.inclusion_state !==
+              InclusionState.Idle &&
+              this._network?.controller.inclusion_state !==
+                InclusionState.SmartStart)
+          }
         >
-          <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-        </ha-fab>
+          <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+          ${this._i18n.localize("ui.panel.config.zwave_js.common.add_node")}
+        </ha-button>
       </hass-subpage>
     `;
   }
@@ -194,7 +257,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     const statusParts: string[] = [];
     if (offlineDevices > 0) {
       statusParts.push(
-        this.hass.localize(
+        this._i18n.localize(
           "ui.panel.config.zwave_js.dashboard.devices_offline",
           { count: offlineDevices }
         )
@@ -202,8 +265,15 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     }
     if (notReadyDevices > 0) {
       statusParts.push(
-        this.hass.localize("ui.panel.config.zwave_js.dashboard.not_included", {
+        this._i18n.localize("ui.panel.config.zwave_js.dashboard.not_ready", {
           count: notReadyDevices,
+        })
+      );
+    }
+    if (provisioningDevices > 0) {
+      statusParts.push(
+        this._i18n.localize("ui.panel.config.zwave_js.dashboard.not_included", {
+          count: provisioningDevices,
         })
       );
     }
@@ -217,16 +287,18 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
               ></ha-svg-icon>
             </div>
             <div class="details">
-              ${this._multipleNetworks && this._configEntry
-                ? this.hass.localize(
-                    `ui.panel.config.zwave_js.network_status.${deviceOnline ? "online" : "offline"}_named`,
-                    { name: this._configEntry.title }
-                  )
-                : this.hass.localize(
-                    `ui.panel.config.zwave_js.network_status.${deviceOnline ? "online" : "offline"}`
-                  )}<br />
+              ${
+                this._multipleNetworks && this._configEntry
+                  ? this._i18n.localize(
+                      `ui.panel.config.zwave_js.network_status.${deviceOnline ? "online" : "offline"}_named`,
+                      { name: this._configEntry.title }
+                    )
+                  : this._i18n.localize(
+                      `ui.panel.config.zwave_js.network_status.${deviceOnline ? "online" : "offline"}`
+                    )
+              }<br />
               <small>
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   `ui.panel.config.zwave_js.dashboard.devices`,
                   {
                     count:
@@ -236,11 +308,13 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
                 )}
               </small>
               <small class="offline">
-                ${statusParts.length > 0
-                  ? html`(${statusParts.join(
-                      ` ${this.hass.localize("ui.common.and")} `
-                    )})`
-                  : nothing}
+                ${
+                  statusParts.length > 0
+                    ? html`(${statusParts.join(
+                        ` ${this._i18n.localize("ui.common.and")} `
+                      )})`
+                    : nothing
+                }
               </small>
             </div>
             <img
@@ -252,9 +326,9 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
                 {
                   domain: "zwave_js",
                   type: "icon",
-                  darkOptimized: this.hass.themes?.darkMode,
+                  darkOptimized: this._darkMode,
                 },
-                this.hass.auth.data.hassUrl
+                this._connection?.hassUrl()
               )}
             />
           </div>
@@ -263,20 +337,35 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     `;
   }
 
+  private _counts = memoizeOne(
+    (
+      devices: ContextType<typeof devicesContext> | undefined,
+      entities: ContextType<typeof entitiesContext> | undefined,
+      configEntryId: string
+    ) => {
+      const deviceIds = new Set(
+        Object.values(devices ?? {})
+          .filter((device) => device.config_entries.includes(configEntryId))
+          .map((device) => device.id)
+      );
+      const entityCount = Object.values(entities ?? {}).filter(
+        (entity) => entity.device_id && deviceIds.has(entity.device_id)
+      ).length;
+      return { deviceCount: deviceIds.size, entityCount };
+    }
+  );
+
   private _renderNetworkCard() {
-    const deviceIds = new Set(
-      Object.values(this.hass.devices)
-        .filter((device) => device.config_entries.includes(this.configEntryId))
-        .map((device) => device.id)
+    const { deviceCount, entityCount } = this._counts(
+      this._devices,
+      this._entities,
+      this.configEntryId
     );
-    const entityCount = Object.values(this.hass.entities).filter(
-      (entity) => entity.device_id && deviceIds.has(entity.device_id)
-    ).length;
 
     return html`
       <ha-card class="network-card">
         <div class="card-header">
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.zwave_js.dashboard.network_card_title"
           )}
           <ha-button
@@ -284,53 +373,56 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
             href=${`visualization?config_entry=${this.configEntryId}`}
           >
             <ha-svg-icon slot="start" .path=${mdiVectorPolyline}></ha-svg-icon>
-            ${this.hass.localize("ui.panel.config.zwave_js.dashboard.show_map")}
+            ${this._i18n.localize("ui.panel.config.zwave_js.dashboard.show_map")}
           </ha-button>
         </div>
         <div class="card-content network-card-content">
-          <ha-md-list>
-            <ha-md-list-item
-              type="link"
-              href=${`/config/devices/dashboard?historyBack=1&config_entry=${this.configEntryId}`}
+          <ha-list-nav
+            .ariaLabel=${this._i18n.localize(
+              "ui.panel.config.zwave_js.dashboard.network_card_title"
+            )}
+          >
+            <ha-list-item-button
+              href=${`/config/devices/dashboard?historyBack=1&config_entry=${this.configEntryId}&status=disabled`}
             >
               <ha-svg-icon slot="start" .path=${mdiDevices}></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.device_count",
-                  { count: deviceIds.size }
+                  { count: deviceCount }
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item
-              type="link"
-              href=${`/config/entities/dashboard?historyBack=1&config_entry=${this.configEntryId}`}
+            </ha-list-item-button>
+            <ha-list-item-button
+              href=${`/config/entities?historyBack=1&config_entry=${this.configEntryId}`}
             >
               <ha-svg-icon slot="start" .path=${mdiShape}></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.entity_count",
                   { count: entityCount }
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            ${this._provisioningEntries?.length
-              ? html`<ha-md-list-item
-                  type="link"
-                  href=${`provisioned?config_entry=${this.configEntryId}`}
-                >
-                  <ha-svg-icon slot="start" .path=${mdiQrcode}></ha-svg-icon>
-                  <div slot="headline">
-                    ${this.hass.localize(
-                      "ui.panel.config.zwave_js.dashboard.provisioned_count",
-                      { count: this._provisioningEntries.length }
-                    )}
-                  </div>
-                  <ha-icon-next slot="end"></ha-icon-next>
-                </ha-md-list-item>`
-              : nothing}
-          </ha-md-list>
+            </ha-list-item-button>
+            ${
+              this._provisioningEntries?.length
+                ? html`<ha-list-item-button
+                    href=${`provisioned?config_entry=${this.configEntryId}`}
+                  >
+                    <ha-svg-icon slot="start" .path=${mdiQrcode}></ha-svg-icon>
+                    <div slot="headline">
+                      ${this._i18n.localize(
+                        "ui.panel.config.zwave_js.dashboard.provisioned_count",
+                        { count: this._provisioningEntries.length }
+                      )}
+                    </div>
+                    <ha-icon-next slot="end"></ha-icon-next>
+                  </ha-list-item-button>`
+                : nothing
+            }
+          </ha-list-nav>
         </div>
       </ha-card>
     `;
@@ -340,43 +432,44 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     return html`
       <ha-card class="nav-card">
         <div class="card-content">
-          <ha-md-list>
-            <ha-md-list-item
-              type="link"
+          <ha-list-nav
+            .ariaLabel=${this._i18n.localize(
+              "ui.panel.config.zwave_js.navigation.general"
+            )}
+          >
+            <ha-list-item-button
               href=${`options?config_entry=${this.configEntryId}`}
             >
               <ha-svg-icon slot="start" .path=${mdiTune}></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.options_title"
                 )}
               </div>
               <div slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.options_description"
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item
-              type="link"
+            </ha-list-item-button>
+            <ha-list-item-button
               href=${`statistics?config_entry=${this.configEntryId}`}
             >
               <ha-svg-icon slot="start" .path=${mdiPoll}></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.navigation.statistics"
                 )}
               </div>
               <div slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.statistics_description"
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item
-              type="link"
+            </ha-list-item-button>
+            <ha-list-item-button
               href=${`logs?config_entry=${this.configEntryId}`}
             >
               <ha-svg-icon
@@ -384,40 +477,41 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
                 .path=${mdiTextBoxOutline}
               ></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.navigation.logs"
                 )}
               </div>
               <div slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.logs_description"
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item type="link" href="/config/analytics?section=zwave">
+            </ha-list-item-button>
+            <ha-list-item-button href="/config/analytics?section=zwave">
               <ha-svg-icon slot="start" .path=${mdiChartBox}></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.analytics_title"
                 )}
               </div>
               <div slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.analytics_description"
                 )}
               </div>
               <span slot="end">
-                ${this._dataCollectionOptIn !== undefined
-                  ? this.hass.localize(
-                      `ui.panel.config.zwave_js.dashboard.analytics_${this._dataCollectionOptIn ? "on" : "off"}`
-                    )
-                  : nothing}
+                ${
+                  this._dataCollectionOptIn !== undefined
+                    ? this._i18n.localize(
+                        `ui.panel.config.zwave_js.dashboard.analytics_${this._dataCollectionOptIn ? "on" : "off"}`
+                      )
+                    : nothing
+                }
               </span>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item
-              type="link"
+            </ha-list-item-button>
+            <ha-list-item-button
               href=${`network-info?config_entry=${this.configEntryId}`}
             >
               <ha-svg-icon
@@ -425,18 +519,18 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
                 .path=${mdiInformationOutline}
               ></ha-svg-icon>
               <div slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.network_info_title"
                 )}
               </div>
               <div slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.zwave_js.dashboard.network_info_description"
                 )}
               </div>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-          </ha-md-list>
+            </ha-list-item-button>
+          </ha-list-nav>
         </div>
       </ha-card>
     `;
@@ -446,107 +540,109 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     return html`
       <ha-card class="nav-card">
         <div class="card-content">
-          ${this._backupProgress !== undefined
-            ? html`<div class="backup-progress">
-                <ha-progress-ring
-                  size="small"
-                  .value=${this._backupProgress}
-                ></ha-progress-ring>
-                ${this.hass.localize(
-                  "ui.panel.config.zwave_js.dashboard.nvm_backup.creating"
-                )}
-                ${this._backupProgress}%
-              </div>`
-            : this._restoreProgress !== undefined
+          ${
+            this._backupProgress !== undefined
               ? html`<div class="backup-progress">
                   <ha-progress-ring
                     size="small"
-                    .value=${this._restoreProgress}
+                    .value=${this._backupProgress}
                   ></ha-progress-ring>
-                  ${this.hass.localize(
-                    "ui.panel.config.zwave_js.dashboard.nvm_backup.restoring"
+                  ${this._i18n.localize(
+                    "ui.panel.config.zwave_js.dashboard.nvm_backup.creating"
                   )}
-                  ${this._restoreProgress}%
+                  ${this._backupProgress}%
                 </div>`
-              : html`<ha-md-list>
-                  <ha-md-list-item>
-                    <span slot="headline">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.download_backup"
-                      )}
-                    </span>
-                    <span slot="supporting-text">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.download_backup_description"
-                      )}
-                    </span>
-                    <ha-button
-                      appearance="plain"
-                      slot="end"
+              : this._restoreProgress !== undefined
+                ? html`<div class="backup-progress">
+                    <ha-progress-ring
                       size="small"
-                      @click=${this._downloadBackup}
-                    >
-                      <ha-svg-icon
-                        .path=${mdiDownload}
-                        slot="start"
-                      ></ha-svg-icon>
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.download_action"
-                      )}
-                    </ha-button>
-                  </ha-md-list-item>
-                  <ha-md-list-item>
-                    <span slot="headline">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_backup"
-                      )}
-                    </span>
-                    <span slot="supporting-text">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_backup_description"
-                      )}
-                    </span>
-                    <ha-button
-                      appearance="plain"
-                      slot="end"
-                      size="small"
-                      @click=${this._restoreButtonClick}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_action"
-                      )}
-                    </ha-button>
-                    <input
-                      type="file"
-                      id="nvm-restore-file"
-                      accept=".bin"
-                      @change=${this._handleRestoreFileSelected}
-                      style="display: none"
-                    />
-                  </ha-md-list-item>
-                  <ha-md-list-item>
-                    <span slot="headline">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate"
-                      )}
-                    </span>
-                    <span slot="supporting-text">
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate_description"
-                      )}
-                    </span>
-                    <ha-button
-                      appearance="plain"
-                      slot="end"
-                      size="small"
-                      @click=${this._openConfigFlow}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate_action"
-                      )}
-                    </ha-button>
-                  </ha-md-list-item>
-                </ha-md-list>`}
+                      .value=${this._restoreProgress}
+                    ></ha-progress-ring>
+                    ${this._i18n.localize(
+                      "ui.panel.config.zwave_js.dashboard.nvm_backup.restoring"
+                    )}
+                    ${this._restoreProgress}%
+                  </div>`
+                : html`<ha-list-base>
+                    <ha-list-item-base>
+                      <span slot="headline">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.download_backup"
+                        )}
+                      </span>
+                      <span slot="supporting-text">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.download_backup_description"
+                        )}
+                      </span>
+                      <ha-button
+                        appearance="plain"
+                        slot="end"
+                        size="s"
+                        @click=${this._downloadBackup}
+                      >
+                        <ha-svg-icon
+                          .path=${mdiDownload}
+                          slot="start"
+                        ></ha-svg-icon>
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.download_action"
+                        )}
+                      </ha-button>
+                    </ha-list-item-base>
+                    <ha-list-item-base>
+                      <span slot="headline">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_backup"
+                        )}
+                      </span>
+                      <span slot="supporting-text">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_backup_description"
+                        )}
+                      </span>
+                      <ha-button
+                        appearance="plain"
+                        slot="end"
+                        size="s"
+                        @click=${this._restoreButtonClick}
+                      >
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_action"
+                        )}
+                      </ha-button>
+                      <input
+                        type="file"
+                        id="nvm-restore-file"
+                        accept=".bin"
+                        @change=${this._handleRestoreFileSelected}
+                        style="display: none"
+                      />
+                    </ha-list-item-base>
+                    <ha-list-item-base>
+                      <span slot="headline">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate"
+                        )}
+                      </span>
+                      <span slot="supporting-text">
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate_description"
+                        )}
+                      </span>
+                      <ha-button
+                        appearance="plain"
+                        slot="end"
+                        size="s"
+                        @click=${this._openConfigFlow}
+                      >
+                        ${this._i18n.localize(
+                          "ui.panel.config.zwave_js.dashboard.nvm_backup.migrate_action"
+                        )}
+                      </ha-button>
+                    </ha-list-item-base>
+                  </ha-list-base>`
+          }
         </div>
       </ha-card>
     `;
@@ -554,7 +650,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
   private _renderErrorScreen() {
     const item = this._configEntry!;
-    let stateText: Parameters<typeof this.hass.localize> | undefined;
+    let stateText: Parameters<LocalizeFunc> | undefined;
     let stateTextExtra: TemplateResult | string | undefined;
 
     if (item.disabled_by) {
@@ -562,14 +658,14 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
         "ui.panel.config.integrations.config_entry.disable.disabled_cause",
         {
           cause:
-            this.hass.localize(
+            this._i18n.localize(
               `ui.panel.config.integrations.config_entry.disable.disabled_by.${item.disabled_by}`
             ) || item.disabled_by,
         },
       ];
       if (item.state === "failed_unload") {
         stateTextExtra = html`.
-        ${this.hass.localize(
+        ${this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable_restart_confirm"
         )}.`;
       }
@@ -580,15 +676,17 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
         `ui.panel.config.integrations.config_entry.state.${item.state}`,
       ];
       if (item.reason) {
-        this.hass.loadBackendTranslation("config", item.domain);
-        stateTextExtra = html` ${this.hass.localize(
-          `component.${item.domain}.config.error.${item.reason}`
-        ) || item.reason}`;
+        this._i18n.loadBackendTranslation("config", item.domain);
+        stateTextExtra = html` ${
+          this._i18n.localize(
+            `component.${item.domain}.config.error.${item.reason}`
+          ) || item.reason
+        }`;
       } else {
         stateTextExtra = html`
           <br />
-          <a href="/config/logs?filter=zwave_js"
-            >${this.hass.localize(
+          <a href="/config/logs?search=zwave_js"
+            >${this._i18n.localize(
               "ui.panel.config.integrations.config_entry.check_the_logs"
             )}</a
           >
@@ -596,31 +694,34 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
       }
     }
 
-    return html` ${stateText
-      ? html`
-          <div class="error-message">
-            <ha-svg-icon .path=${mdiAlertCircleOutline}></ha-svg-icon>
-            <h3>
-              ${this._configEntry!.title}: ${this.hass.localize(...stateText)}
-            </h3>
-            <p>${stateTextExtra}</p>
-            <ha-button @click=${this._handleBack}>
-              ${this.hass?.localize("ui.common.back")}
-            </ha-button>
-          </div>
-        `
-      : nothing}`;
+    return html` ${
+      stateText
+        ? html`
+            <div class="error-message">
+              <ha-svg-icon .path=${mdiAlertCircleOutline}></ha-svg-icon>
+              <h3>
+                ${this._configEntry!.title}:
+                ${this._i18n.localize(...stateText)}
+              </h3>
+              <p>${stateTextExtra}</p>
+              <ha-button @click=${this._handleBack}>
+                ${this._i18n.localize("ui.common.back")}
+              </ha-button>
+            </div>
+          `
+        : nothing
+    }`;
   }
 
   private _handleBack(): void {
-    goBack("/config");
+    goBack("/config/integrations/integration/zwave_js");
   }
 
   private _fetchData = async () => {
     if (!this.configEntryId) {
       return;
     }
-    const configEntries = await getConfigEntries(this.hass, {
+    const configEntries = await getConfigEntries(this._api, {
       domain: "zwave_js",
     });
     this._multipleNetworks =
@@ -636,8 +737,10 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     }
 
     const [network, provisioningEntries] = await Promise.all([
-      fetchZwaveNetworkStatus(this.hass!, { entry_id: this.configEntryId }),
-      fetchZwaveProvisioningEntries(this.hass!, this.configEntryId),
+      fetchZwaveNetworkStatus(this._connection!.connection, {
+        entry_id: this.configEntryId,
+      }),
+      fetchZwaveProvisioningEntries(this._api.callWS, this.configEntryId),
     ]);
 
     this._provisioningEntries = provisioningEntries;
@@ -648,7 +751,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
     try {
       const status = await fetchZwaveDataCollectionStatus(
-        this.hass,
+        this._api.callWS,
         this.configEntryId
       );
       this._dataCollectionOptIn =
@@ -686,14 +789,14 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     try {
       this._backupProgress = 0;
       this._unsubscribeBackup = await subscribeZwaveNVMBackup(
-        this.hass!,
+        this._connection!.connection,
         this.configEntryId!,
         this._handleBackupMessage
       );
     } catch (err: any) {
       this._backupProgress = undefined;
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.zwave_js.dashboard.nvm_backup.backup_failed"
         ),
         text: err.message,
@@ -703,10 +806,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
   }
 
   private _restoreButtonClick() {
-    const fileInput = this.shadowRoot?.querySelector(
-      "#nvm-restore-file"
-    ) as HTMLInputElement;
-    fileInput?.click();
+    this._restoreFileInput?.click();
   }
 
   private async _handleRestoreFileSelected(ev: Event) {
@@ -734,14 +834,14 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
       });
 
       this._unsubscribeRestore = await restoreZwaveNVM(
-        this.hass!,
+        this._connection!.connection,
         this.configEntryId!,
         base64Data,
         this._handleRestoreMessage
       );
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_failed"
         ),
         text: err.message,
@@ -756,11 +856,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
   private _openInclusionDialog(dsk?: string, inclusionOngoing = false) {
     if (!this._dialogOpen) {
-      // Unsubscribe from S2 inclusion before opening dialog
-      if (this._s2InclusionUnsubscribe) {
-        this._s2InclusionUnsubscribe.then((unsubscribe) => unsubscribe());
-        this._s2InclusionUnsubscribe = undefined;
-      }
+      this._unsubscribeS2Inclusion();
 
       showZWaveJSAddNodeDialog(this, {
         entry_id: this.configEntryId!,
@@ -777,18 +873,27 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
     // refresh the data after the dialog is closed. add a small delay for the inclusion state to update
     setTimeout(() => this._fetchData(), 100);
     this._dialogOpen = false;
-    this._subscribeS2Inclusion();
+    if (this.isConnected) {
+      this._subscribeS2Inclusion();
+    }
   };
 
   private _subscribeS2Inclusion() {
+    this._unsubscribeS2Inclusion();
     this._s2InclusionUnsubscribe = subscribeS2Inclusion(
-      this.hass,
+      this._connection!.connection,
       this.configEntryId,
       (message) => {
         this._openInclusionDialog(message.dsk);
       }
     );
-    return this._s2InclusionUnsubscribe;
+  }
+
+  private _unsubscribeS2Inclusion() {
+    this._s2InclusionUnsubscribe
+      ?.then((unsubscribe) => unsubscribe())
+      .catch(() => undefined);
+    this._s2InclusionUnsubscribe = undefined;
   }
 
   private _handleBackupMessage = (message: any) => {
@@ -806,10 +911,9 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
           url,
           `zwave_js_backup_${new Date().toISOString().replace(/[:.]/g, "-")}.bin`
         );
-        URL.revokeObjectURL(url);
       } catch (err: any) {
         showAlertDialog(this, {
-          title: this.hass.localize(
+          title: this._i18n.localize(
             "ui.panel.config.zwave_js.dashboard.nvm_backup.backup_failed"
           ),
           text: err.message,
@@ -830,7 +934,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
       this._unsubscribeRestore = undefined;
 
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.zwave_js.dashboard.nvm_backup.restore_complete"
         ),
       });
@@ -877,16 +981,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
 
         ha-card {
           margin: 0px auto var(--ha-space-4);
-          max-width: 600px;
-        }
-
-        ha-md-list {
-          background: none;
-          padding: 0;
-        }
-
-        ha-md-list-item {
-          --md-item-overflow: visible;
+          max-width: var(--ha-content-width-narrow);
         }
 
         .network-card .card-header {
@@ -981,7 +1076,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
           gap: var(--ha-space-4);
         }
 
-        ha-button[size="small"] ha-svg-icon {
+        ha-button[size="s"] ha-svg-icon {
           --mdc-icon-size: 16px;
         }
 
@@ -990,7 +1085,7 @@ class ZWaveJSConfigDashboard extends SubscribeMixin(LitElement) {
         }
 
         .container {
-          padding: var(--ha-space-2) var(--ha-space-4)
+          padding: var(--ha-space-2) var(--ha-content-gutter)
             calc(var(--ha-space-16) + var(--safe-area-inset-bottom, 0px));
         }
       `,

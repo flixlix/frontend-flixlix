@@ -1,5 +1,6 @@
 import "@home-assistant/webawesome/dist/components/divider/divider";
 import { ResizeController } from "@lit-labs/observers/resize-controller";
+import type { ContextType } from "@lit/context";
 import {
   mdiArrowDown,
   mdiArrowUp,
@@ -17,37 +18,58 @@ import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { canShowPage } from "../common/config/can_show_page";
-import { fireEvent } from "../common/dom/fire_event";
-import type { LocalizeFunc } from "../common/translations/localize";
+import { QueryParamsController } from "../common/controllers/query-params-controller";
+import { consume } from "../common/decorators/consume";
+import { fireEvent, type HASSDomTargetEvent } from "../common/dom/fire_event";
+import {
+  dataTableQueryParamConfig,
+  dataTableQueryParamsFromState,
+  dataTableQueryStateFromUrl,
+} from "../common/url/data-table-query-params";
 import "../components/chips/ha-assist-chip";
 import "../components/data-table/ha-data-table";
 import type {
   DataTableColumnContainer,
+  DataTableGroupActions,
   DataTableRowData,
   HaDataTable,
   SortingDirection,
 } from "../components/data-table/ha-data-table";
 import { showDataTableSettingsDialog } from "../components/data-table/show-dialog-data-table-settings";
+import "../components/ha-adaptive-dialog";
 import "../components/ha-button";
-import "../components/ha-dialog";
 import "../components/ha-dialog-footer";
 import "../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../components/ha-dropdown";
 import "../components/ha-dropdown-item";
+import "../components/ha-filter-pane-chip";
 import "../components/ha-icon-button";
 import "../components/ha-svg-icon";
 import "../components/input/ha-input-search";
 import type { HaInputSearch } from "../components/input/ha-input-search";
+import {
+  configContext,
+  entitiesContext,
+  internationalizationContext,
+} from "../data/context";
 import { KeyboardShortcutMixin } from "../mixins/keyboard-shortcut-mixin";
-import type { HomeAssistant, Route } from "../types";
+import type { Route } from "../types";
 import "./hass-tabs-subpage";
 import type { PageNavigation } from "./hass-tabs-subpage";
 
 @customElement("hass-tabs-subpage-data-table")
 export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: ContextType<typeof configContext>;
 
-  @property({ attribute: false }) public localizeFunc?: LocalizeFunc;
+  @state()
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entities!: ContextType<typeof entitiesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
@@ -153,6 +175,18 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
    */
   @property({ type: Boolean }) public empty = false;
 
+  /**
+   * Show a loading state instead of the empty message until data is ready.
+   * @type {Boolean}
+   */
+  @property({ type: Boolean }) public loading = false;
+
+  /**
+   * Error to show below the column headings, with a retry action, when loading the table's data failed.
+   * Pass `true` to show the default message.
+   */
+  @property({ attribute: false }) public loadError?: boolean | string;
+
   @property({ attribute: false }) public route!: Route;
 
   /**
@@ -180,9 +214,19 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
 
   @property({ attribute: false }) public groupOrder?: string[];
 
+  @property({ attribute: false })
+  public renderGroupActions?: DataTableGroupActions;
+
   @property({ attribute: false }) public columnOrder?: string[];
 
   @property({ attribute: false }) public hiddenColumns?: string[];
+
+  /**
+   * Keep search, sorting and grouping in the URL (`search`, `sort`,
+   * `direction` and `group`). Params in the URL win over the initial values.
+   * Opt in per page, as some pages use query params for other things.
+   */
+  @property({ attribute: "sync-url", type: Boolean }) public syncUrl = false;
 
   @state() private _sortColumn?: string;
 
@@ -206,6 +250,32 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
     callback: (entries) => entries[0]?.contentRect.width > 750,
   });
 
+  // The URL is read once the table is opted in and has its columns, and only
+  // written after that, so a link isn't overwritten before it is applied
+  private _urlRead = false;
+
+  private _urlWritePending = false;
+
+  private _typedSearch?: string;
+
+  private _restoreInitial = false;
+
+  private _queryParams = new QueryParamsController(
+    this,
+    dataTableQueryParamConfig,
+    {
+      enabled: () => this.syncUrl,
+      navigated: () => {
+        if (this._urlRead) {
+          // Opened again without params, like from the sidebar
+          this._restoreInitial =
+            this._queryParams.searchParams()?.toString() === "";
+          this._applyUrl();
+        }
+      },
+    }
+  );
+
   public clearSelection() {
     this._dataTable.clearSelection();
   }
@@ -213,44 +283,71 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
   protected willUpdate(changedProperties: PropertyValues) {
     if (
       changedProperties.has("tabs") ||
-      (changedProperties.has("hass") &&
-        (this.hass?.config.components !==
-          changedProperties.get("hass")?.config.components ||
-          this.hass?.userData?.showAdvanced !==
-            changedProperties.get("hass")?.userData?.showAdvanced))
+      changedProperties.has("_hassConfig") ||
+      changedProperties.has("_entities")
     ) {
       this.showTabs =
-        this.tabs.filter((page) => canShowPage(this.hass, page)).length > 1;
+        this.tabs.filter((page) =>
+          canShowPage(this._hassConfig.config, this._entities, page)
+        ).length > 1;
     }
 
-    if (this.hasUpdated) {
+    if (!this.hasUpdated) {
+      if (this.initialGroupColumn && this.columns[this.initialGroupColumn]) {
+        this._setGroupColumn(this.initialGroupColumn);
+      }
+
+      if (this.initialSorting && this.columns[this.initialSorting.column]) {
+        this._sortColumn = this.initialSorting.column;
+        this._sortDirection = this.initialSorting.direction;
+      }
+    }
+
+    // Done here, after the page has set the initial sorting and grouping it
+    // stored
+    if (this._restoreInitial) {
+      this._restoreInitial = false;
+      this._restoreInitialState();
+    }
+
+    if (this.syncUrl && !this._urlRead && Object.keys(this.columns).length) {
+      this._urlRead = true;
+      this._applyUrl();
+    }
+  }
+
+  protected updated(changedProperties: PropertyValues) {
+    const typed = this.filter === this._typedSearch;
+    this._typedSearch = undefined;
+    if (!this.syncUrl || !this._urlRead) {
+      this._urlWritePending = false;
       return;
     }
-    if (this.initialGroupColumn && this.columns[this.initialGroupColumn]) {
-      this._setGroupColumn(this.initialGroupColumn);
-    }
-    if (this.initialSorting && this.columns[this.initialSorting.column]) {
-      this._sortColumn = this.initialSorting.column;
-      this._sortDirection = this.initialSorting.direction;
+    const sortingOrGroupingChanged =
+      this._urlWritePending ||
+      changedProperties.has("_sortColumn") ||
+      changedProperties.has("_sortDirection") ||
+      changedProperties.has("_groupColumn");
+
+    this._urlWritePending = false;
+    if (sortingOrGroupingChanged || changedProperties.has("filter")) {
+      // Typing is written once it pauses, a search set by the page or a link
+      // straight away
+      this._writeUrl(!sortingOrGroupingChanged && typed);
     }
   }
 
   protected render(): TemplateResult {
-    const localize = this.localizeFunc || this.hass.localize;
+    const localize = this._i18n.localize;
     const showPane = this._showPaneController.value ?? !this.narrow;
     const filterButton = this.hasFilters
-      ? html`<div class="relative">
-          <ha-assist-chip
-            .label=${localize("ui.components.subpage-data-table.filters")}
-            .active=${this.filters}
-            @click=${this._toggleFilters}
-          >
-            <ha-svg-icon slot="icon" .path=${mdiFilterVariant}></ha-svg-icon>
-          </ha-assist-chip>
-          ${this.filters
-            ? html`<div class="badge">${this.filters}</div>`
-            : nothing}
-        </div>`
+      ? html`<ha-filter-pane-chip
+          .label=${localize("ui.components.subpage-data-table.filters")}
+          .path=${mdiFilterVariant}
+          .count=${this.filters}
+          .active=${!!this.filters}
+          @click=${this._toggleFilters}
+        ></ha-filter-pane-chip>`
       : nothing;
 
     const selectModeBtn =
@@ -271,6 +368,7 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
       appearance="outlined"
       .value=${this.filter}
       @input=${this._handleSearchChange}
+      @blur=${this._flushUrl}
       .placeholder=${this.searchLabel}
     >
     </ha-input-search>`;
@@ -283,8 +381,7 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
               .label=${localize("ui.components.subpage-data-table.sort_by", {
                 sortColumn:
                   this._sortColumn && this.columns[this._sortColumn]
-                    ? ` ${this.columns[this._sortColumn].title || this.columns[this._sortColumn].label}` ||
-                      ""
+                    ? ` ${this.columns[this._sortColumn].title || this.columns[this._sortColumn].label}`
                     : "",
               })}
             >
@@ -300,16 +397,20 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
                       .value=${id}
                       class=${classMap({ selected: id === this._sortColumn })}
                     >
-                      ${this._sortColumn === id
-                        ? html`
-                            <ha-svg-icon
-                              slot="end"
-                              .path=${this._sortDirection === "desc"
-                                ? mdiArrowDown
-                                : mdiArrowUp}
-                            ></ha-svg-icon>
-                          `
-                        : nothing}
+                      ${
+                        this._sortColumn === id
+                          ? html`
+                              <ha-svg-icon
+                                slot="end"
+                                .path=${
+                                  this._sortDirection === "desc"
+                                    ? mdiArrowDown
+                                    : mdiArrowUp
+                                }
+                              ></ha-svg-icon>
+                            `
+                          : nothing
+                      }
                       ${column.title || column.label}
                     </ha-dropdown-item>
                   `
@@ -392,9 +493,6 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
 
     return html`
       <hass-tabs-subpage
-        .hass=${this.hass}
-        .localizeFunc=${this.localizeFunc}
-        .narrow=${this.narrow}
         .isWide=${this.isWide}
         .backPath=${this.backPath}
         .backCallback=${this.backCallback}
@@ -404,197 +502,299 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
         .pane=${showPane && this.showFilters}
         @sorting-changed=${this._sortingChanged}
       >
-        ${this._selectMode
-          ? html`<div class="selection-bar" slot="toolbar">
-              <div class="selection-controls">
-                <ha-icon-button
-                  .path=${mdiClose}
-                  @click=${this._disableSelectMode}
-                  .label=${localize(
-                    "ui.components.subpage-data-table.exit_selection_mode"
-                  )}
-                ></ha-icon-button>
-                <ha-dropdown @wa-select=${this._handleSelect}>
-                  <ha-assist-chip
+        ${
+          this._selectMode
+            ? html`<div class="selection-bar" slot="toolbar">
+                <div class="selection-controls">
+                  <ha-icon-button
+                    .path=${mdiClose}
+                    @click=${this._disableSelectMode}
                     .label=${localize(
-                      "ui.components.subpage-data-table.select"
-                    )}
-                    slot="trigger"
-                  >
-                    <ha-svg-icon
-                      slot="icon"
-                      .path=${mdiFormatListChecks}
-                    ></ha-svg-icon>
-                    <ha-svg-icon
-                      slot="trailing-icon"
-                      .path=${mdiMenuDown}
-                    ></ha-svg-icon
-                  ></ha-assist-chip>
-                  <ha-dropdown-item value="all">
-                    ${localize("ui.components.subpage-data-table.select_all")}
-                  </ha-dropdown-item>
-                  <ha-dropdown-item value="none">
-                    ${localize("ui.components.subpage-data-table.select_none")}
-                  </ha-dropdown-item>
-                  <wa-divider></wa-divider>
-                  <ha-dropdown-item value="disable_select_mode">
-                    ${localize(
                       "ui.components.subpage-data-table.exit_selection_mode"
                     )}
-                  </ha-dropdown-item>
-                </ha-dropdown>
-                ${this.selected !== undefined
-                  ? html`<p>
-                      ${localize("ui.components.subpage-data-table.selected", {
-                        selected: this.selected || "0",
-                      })}
-                    </p>`
-                  : nothing}
-              </div>
-              <div class="center-vertical">
-                <slot name="selection-bar"></slot>
-              </div>
-            </div>`
-          : nothing}
-        ${this.showFilters
-          ? !showPane
-            ? nothing
-            : html`<div class="pane" slot="pane">
-                <div class="table-header">
-                  <ha-assist-chip
-                    .label=${localize(
-                      "ui.components.subpage-data-table.filters"
-                    )}
-                    active
-                    @click=${this._toggleFilters}
-                  >
-                    <ha-svg-icon
-                      slot="icon"
-                      .path=${mdiFilterVariant}
-                    ></ha-svg-icon>
-                  </ha-assist-chip>
-                  ${this.filters
-                    ? html`<ha-icon-button
-                        .path=${mdiFilterVariantRemove}
-                        @click=${this._clearFilters}
-                        .label=${localize(
-                          "ui.components.subpage-data-table.clear_filter"
-                        )}
-                      ></ha-icon-button>`
-                    : nothing}
+                  ></ha-icon-button>
+                  <ha-dropdown @wa-select=${this._handleSelect}>
+                    <ha-assist-chip
+                      .label=${localize(
+                        "ui.components.subpage-data-table.select"
+                      )}
+                      slot="trigger"
+                    >
+                      <ha-svg-icon
+                        slot="icon"
+                        .path=${mdiFormatListChecks}
+                      ></ha-svg-icon>
+                      <ha-svg-icon
+                        slot="trailing-icon"
+                        .path=${mdiMenuDown}
+                      ></ha-svg-icon
+                    ></ha-assist-chip>
+                    <ha-dropdown-item value="all">
+                      ${localize("ui.components.subpage-data-table.select_all")}
+                    </ha-dropdown-item>
+                    <ha-dropdown-item value="none">
+                      ${localize("ui.components.subpage-data-table.select_none")}
+                    </ha-dropdown-item>
+                    <wa-divider></wa-divider>
+                    <ha-dropdown-item value="disable_select_mode">
+                      ${localize(
+                        "ui.components.subpage-data-table.exit_selection_mode"
+                      )}
+                    </ha-dropdown-item>
+                  </ha-dropdown>
+                  ${
+                    this.selected !== undefined
+                      ? html`<p>
+                          ${localize(
+                            "ui.components.subpage-data-table.selected",
+                            {
+                              selected: this.selected || "0",
+                            }
+                          )}
+                        </p>`
+                      : nothing
+                  }
                 </div>
-                <div class="pane-content">
-                  <slot name="filter-pane"></slot>
+                <div class="center-vertical">
+                  <slot name="selection-bar"></slot>
                 </div>
               </div>`
-          : nothing}
-        ${this.empty
-          ? html`<div class="center">
-              <slot name="empty">${this.noDataText}</slot>
-            </div>`
-          : html`<div slot="toolbar-icon">
-                <slot name="toolbar-icon"></slot>
-              </div>
-              ${this.narrow
-                ? html`
-                    <div slot="header">
-                      <slot name="header">
-                        <div class="search-toolbar">${searchBar}</div>
-                      </slot>
-                    </div>
-                  `
-                : ""}
-              <ha-data-table
-                .hass=${this.hass}
-                .narrow=${this.narrow}
-                .columns=${this.columns}
-                .data=${this.data}
-                .noDataText=${this.noDataText}
-                .filter=${this.filter}
-                .selectable=${this._selectMode}
-                .id=${this.id}
-                .clickable=${this.clickable}
-                .appendRow=${this.appendRow}
-                .sortColumn=${this._sortColumn}
-                .sortDirection=${this._sortDirection}
-                .groupColumn=${this._groupColumn}
-                .groupOrder=${this.groupOrder}
-                .initialCollapsedGroups=${this.initialCollapsedGroups}
-                .columnOrder=${this.columnOrder}
-                .hiddenColumns=${this.hiddenColumns}
-              >
-                ${!this.narrow
-                  ? html`
-                      <div slot="header">
-                        <slot name="top-header"></slot>
-                        <slot name="header">
-                          <div class="table-header">
-                            ${this.hasFilters && !this.showFilters
-                              ? html`${filterButton}`
-                              : nothing}${selectModeBtn}${searchBar}${groupByMenu}${sortByMenu}${settingsButton}
+            : nothing
+        }
+        ${
+          this.showFilters
+            ? !showPane
+              ? nothing
+              : html`<div class="pane" slot="pane">
+                  <div class="table-header">
+                    <ha-filter-pane-chip
+                      .label=${localize(
+                        "ui.components.subpage-data-table.filters"
+                      )}
+                      .path=${mdiFilterVariant}
+                      active
+                      @click=${this._toggleFilters}
+                    ></ha-filter-pane-chip>
+                    ${
+                      this.filters
+                        ? html`<ha-icon-button
+                            .path=${mdiFilterVariantRemove}
+                            @click=${this._clearFilters}
+                            .label=${localize(
+                              "ui.components.subpage-data-table.clear_filter"
+                            )}
+                          ></ha-icon-button>`
+                        : nothing
+                    }
+                  </div>
+                  <div class="pane-content">
+                    <slot name="filter-pane"></slot>
+                  </div>
+                </div>`
+            : nothing
+        }
+        ${
+          this.empty && !this.loading
+            ? html`<div class="center">
+                <slot name="empty">${this.noDataText}</slot>
+              </div>`
+            : html`<div slot="toolbar-icon">
+                  <slot name="toolbar-icon"></slot>
+                </div>
+                ${
+                  this.narrow
+                    ? html`
+                        <div slot="header">
+                          <slot name="header">
+                            <div class="search-toolbar">${searchBar}</div>
+                          </slot>
+                        </div>
+                      `
+                    : ""
+                }
+                <ha-data-table
+                  .narrow=${this.narrow}
+                  .columns=${this.columns}
+                  .data=${this.data}
+                  .loading=${this.loading}
+                  .noDataText=${this.noDataText}
+                  .loadError=${this.loadError}
+                  .filter=${this.filter}
+                  .selectable=${this._selectMode}
+                  .id=${this.id}
+                  .clickable=${this.clickable}
+                  .appendRow=${this.appendRow}
+                  .sortColumn=${this._sortColumn}
+                  .sortDirection=${this._sortDirection}
+                  .groupColumn=${this._groupColumn}
+                  .groupOrder=${this.groupOrder}
+                  .renderGroupActions=${this.renderGroupActions}
+                  .initialCollapsedGroups=${this.initialCollapsedGroups}
+                  .columnOrder=${this.columnOrder}
+                  .hiddenColumns=${this.hiddenColumns}
+                >
+                  ${
+                    !this.narrow
+                      ? html`
+                          <div slot="header">
+                            <slot name="top-header"></slot>
+                            <slot name="header">
+                              <div class="table-header">
+                                ${
+                                  this.hasFilters && !this.showFilters
+                                    ? html`${filterButton}`
+                                    : nothing
+                                }${selectModeBtn}${searchBar}${groupByMenu}${sortByMenu}${settingsButton}
+                              </div>
+                            </slot>
                           </div>
-                        </slot>
-                      </div>
-                    `
-                  : html`
-                      <div slot="header">
-                        <slot name="top-header"></slot>
-                      </div>
-                      <div slot="header-row" class="narrow-header-row">
-                        ${this.hasFilters && !this.showFilters
-                          ? html`${filterButton}`
-                          : nothing}
-                        ${selectModeBtn}
-                        <div class="flex"></div>
-                        ${groupByMenu}${sortByMenu}${settingsButton}
-                      </div>
-                    `}
-              </ha-data-table>`}
+                        `
+                      : html`
+                          <div slot="header">
+                            <slot name="top-header"></slot>
+                          </div>
+                          <div slot="header-row" class="narrow-header-row">
+                            ${
+                              this.hasFilters && !this.showFilters
+                                ? html`${filterButton}`
+                                : nothing
+                            }
+                            ${selectModeBtn}
+                            <div class="flex"></div>
+                            ${groupByMenu}${sortByMenu}${settingsButton}
+                          </div>
+                        `
+                  }
+                </ha-data-table>`
+        }
         <div slot="fab"><slot name="fab"></slot></div>
       </hass-tabs-subpage>
-      ${this.showFilters && !showPane
-        ? html`<ha-dialog
-            .hass=${this.hass}
-            .open=${true}
-            width="full"
-            header-title=${localize("ui.components.subpage-data-table.filters")}
-            @closed=${this._closeFilters}
-          >
-            <ha-icon-button
-              slot="headerNavigationIcon"
-              .path=${mdiClose}
-              @click=${this._closeFilters}
-              .label=${localize(
-                "ui.components.subpage-data-table.close_filter"
-              )}
-            ></ha-icon-button>
-            ${this.filters
-              ? html`<ha-icon-button
-                  slot="headerActionItems"
-                  @click=${this._clearFilters}
-                  .path=${mdiFilterVariantRemove}
-                  .label=${localize(
-                    "ui.components.subpage-data-table.clear_filter"
-                  )}
-                ></ha-icon-button>`
-              : nothing}
-            <div class="filter-dialog-content">
-              <slot name="filter-pane"></slot>
-            </div>
-            <ha-dialog-footer slot="footer">
-              <ha-button slot="primaryAction" @click=${this._closeFilters}>
-                ${localize("ui.components.subpage-data-table.show_results", {
-                  number: this.data.length,
-                })}
-              </ha-button>
-            </ha-dialog-footer>
-          </ha-dialog>`
-        : nothing}
+      ${
+        this.showFilters && !showPane
+          ? html`<ha-adaptive-dialog
+              open
+              flexcontent
+              width="full"
+              header-title=${localize("ui.components.subpage-data-table.filters")}
+              @closed=${this._closeFilters}
+            >
+              <ha-icon-button
+                slot="headerNavigationIcon"
+                data-dialog="close"
+                .path=${mdiClose}
+                .label=${localize(
+                  "ui.components.subpage-data-table.close_filter"
+                )}
+              ></ha-icon-button>
+              ${
+                this.filters
+                  ? html`<ha-icon-button
+                      slot="headerActionItems"
+                      @click=${this._clearFilters}
+                      .path=${mdiFilterVariantRemove}
+                      .label=${localize(
+                        "ui.components.subpage-data-table.clear_filter"
+                      )}
+                    ></ha-icon-button>`
+                  : nothing
+              }
+              <div class="filter-dialog-content">
+                <slot name="filter-pane"></slot>
+              </div>
+              <ha-dialog-footer slot="footer">
+                <ha-button slot="primaryAction" data-dialog="close">
+                  ${localize("ui.components.subpage-data-table.show_results", {
+                    number: this.data.length,
+                  })}
+                </ha-button>
+              </ha-dialog-footer>
+            </ha-adaptive-dialog>`
+          : nothing
+      }
     `;
   }
 
   private _clearFilters() {
     fireEvent(this, "clear-filter");
+  }
+
+  // A link with table params wins over what was picked before. The page is
+  // told with `link` set, so it shows it without storing it as the user's
+  // choice.
+  private _applyUrl() {
+    const searchParams = this._queryParams.searchParams();
+    const linked = searchParams
+      ? dataTableQueryStateFromUrl(searchParams, this.columns)
+      : undefined;
+
+    if (linked) {
+      if (linked.search !== this.filter) {
+        this.filter = linked.search;
+        fireEvent(this, "search-changed", { value: this.filter, link: true });
+      }
+      if (
+        linked.sorting &&
+        (linked.sorting.column !== this._sortColumn ||
+          linked.sorting.direction !== this._sortDirection)
+      ) {
+        this._sortColumn = linked.sorting.column;
+        this._sortDirection = linked.sorting.direction;
+        fireEvent(this, "sorting-changed", { ...linked.sorting, link: true });
+      }
+      if (linked.groupColumn && linked.groupColumn !== this._groupColumn) {
+        this._setGroupColumn(linked.groupColumn, true);
+      }
+    }
+
+    this._urlWritePending = true;
+    this.requestUpdate();
+  }
+
+  private _restoreInitialState() {
+    // Without a stored sort, use the column's default like a fresh load does
+    const defaultColumn = Object.keys(this.columns).find(
+      (columnId) => this.columns[columnId].direction
+    );
+
+    const defaultDirection = defaultColumn
+      ? this.columns[defaultColumn].direction
+      : undefined;
+
+    const sorting =
+      this.initialSorting && this.columns[this.initialSorting.column]
+        ? this.initialSorting
+        : defaultColumn && defaultDirection
+          ? { column: defaultColumn, direction: defaultDirection }
+          : undefined;
+
+    this._sortColumn = sorting?.column;
+    this._sortDirection = sorting?.direction ?? null;
+
+    const groupColumn =
+      this.initialGroupColumn && this.columns[this.initialGroupColumn]
+        ? this.initialGroupColumn
+        : "";
+
+    if (groupColumn !== (this._groupColumn ?? "")) {
+      this._setGroupColumn(groupColumn, true);
+    }
+  }
+
+  private _flushUrl() {
+    this._queryParams.flush();
+  }
+
+  private _writeUrl(debounced = false) {
+    this._queryParams.write(
+      dataTableQueryParamsFromState(
+        this.columns,
+        this.filter,
+        this._sortColumn,
+        this._sortDirection,
+        this._groupColumn
+      ),
+      debounced
+    );
   }
 
   private _toggleFilters() {
@@ -648,9 +848,9 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
     this._setGroupColumn(group);
   }
 
-  private _setGroupColumn(columnId: string) {
+  private _setGroupColumn(columnId: string, link = false) {
     this._groupColumn = columnId;
-    fireEvent(this, "grouping-changed", { value: columnId });
+    fireEvent(this, "grouping-changed", { value: columnId, link });
   }
 
   private _openSettings() {
@@ -666,7 +866,6 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
         this.hiddenColumns = hiddenColumns;
         fireEvent(this, "columns-changed", { columnOrder, hiddenColumns });
       },
-      localizeFunc: this.localizeFunc,
     });
   }
 
@@ -715,12 +914,15 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
     this._dataTable.clearSelection();
   };
 
-  private _handleSearchChange(ev: InputEvent) {
+  private _handleSearchChange(
+    ev: InputEvent & HASSDomTargetEvent<HaInputSearch>
+  ) {
     const target = ev.target as HaInputSearch;
     if (this.filter === target.value) {
       return;
     }
     this.filter = target.value ?? "";
+    this._typedSearch = this.filter;
     fireEvent(this, "search-changed", { value: this.filter });
   }
 
@@ -735,6 +937,11 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
       height: 100%;
       --data-table-border-width: 0;
       --data-table-empty-row-height: var(--safe-area-inset-bottom, 0px);
+      /* Same insets as the content padding of hass-tabs-subpage */
+      --data-table-inset-right: var(--safe-area-inset-right, 0px);
+    }
+    :host([narrow]) ha-data-table {
+      --data-table-inset-left: var(--safe-area-inset-left, 0px);
     }
     :host(:not([narrow])) ha-data-table,
     .pane {
@@ -790,19 +997,34 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
       height: 56px;
       width: 100%;
       justify-content: space-between;
-      padding: 0 16px;
+      padding-left: calc(16px + var(--data-table-inset-left, 0px));
+      padding-right: calc(16px + var(--data-table-inset-right, 0px));
       gap: var(--ha-space-4);
       box-sizing: border-box;
-      background: var(--primary-background-color);
+      background: var(
+        --ha-panel-toolbar-background,
+        var(--primary-background-color)
+      );
       border-bottom: 1px solid var(--divider-color);
+      overflow-x: auto;
+      scrollbar-width: none;
     }
     ha-input-search {
       flex: 1;
+    }
+    @media (min-width: 871px) {
+      ha-input-search {
+        --ha-input-search-height: 32px;
+        --ha-input-search-border-radius: 10px;
+      }
     }
     .search-toolbar {
       display: flex;
       align-items: center;
       color: var(--secondary-text-color);
+    }
+    .search-toolbar ha-input-search {
+      min-width: 0;
     }
     .filters {
       --mdc-text-field-fill-color: var(--input-fill-color);
@@ -852,39 +1074,21 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
       padding: 16px;
     }
 
-    .badge {
-      position: absolute;
-      top: -4px;
-      right: -4px;
-      inset-inline-end: -4px;
-      inset-inline-start: initial;
-      min-width: 16px;
-      box-sizing: border-box;
-      border-radius: var(--ha-border-radius-circle);
-      font-size: var(--ha-font-size-xs);
-      font-weight: var(--ha-font-weight-normal);
-      background-color: var(--primary-color);
-      line-height: var(--ha-line-height-normal);
-      text-align: center;
-      padding: 0px 2px;
-      color: var(--text-primary-color);
-    }
-
     .narrow-header-row {
       display: flex;
       align-items: center;
       min-width: 100%;
       gap: var(--ha-space-4);
-      padding: 0 16px;
+      padding-left: calc(16px + var(--data-table-inset-left, 0px));
+      padding-right: calc(16px + var(--data-table-inset-right, 0px));
       box-sizing: border-box;
       overflow-x: scroll;
-      -ms-overflow-style: none;
       scrollbar-width: none;
     }
 
     .narrow-header-row .flex {
       flex: 1;
-      margin-left: -16px;
+      margin-inline-start: -16px;
     }
 
     .selection-bar {
@@ -918,38 +1122,36 @@ export class HaTabsSubpageDataTable extends KeyboardShortcutMixin(LitElement) {
       gap: var(--ha-space-2);
     }
 
-    .relative {
-      position: relative;
-    }
-
-    ha-assist-chip {
+    ha-assist-chip,
+    ha-filter-pane-chip {
       --ha-assist-chip-container-shape: 10px;
       --ha-assist-chip-container-color: var(--card-background-color);
     }
 
     .select-mode-chip {
-      --md-assist-chip-icon-label-space: 0;
-      --md-assist-chip-trailing-space: 8px;
+      --ha-assist-chip-icon-label-space: 0;
+      --ha-assist-chip-trailing-space: 8px;
     }
 
-    ha-dialog {
+    ha-adaptive-dialog {
       --dialog-content-padding: 0;
+      /* Fixed height so the sheet does not resize while filtering. */
+      --ha-bottom-sheet-height: calc(
+        var(--ha-dynamic-viewport-height) - var(--ha-space-12)
+      );
+      --ha-dialog-min-height: calc(var(--safe-height) - var(--ha-space-20));
     }
 
     .filter-dialog-content {
-      height: calc(
-        100vh -
-          70px - var(--header-height, 0px) - var(
-            --safe-area-inset-top,
-            0px
-          ) - var(--safe-area-inset-bottom, 0px)
-      );
       display: flex;
       flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
     }
 
     ha-dropdown ha-assist-chip {
-      --md-assist-chip-trailing-space: 8px;
+      --ha-assist-chip-trailing-space: 8px;
     }
 
     ha-dropdown-item.selected {
@@ -969,8 +1171,9 @@ declare global {
 
   // for fire event
   interface HASSDomEvents {
-    "search-changed": { value: string };
-    "grouping-changed": { value: string };
+    // `link` is set when a link changed it, not the user
+    "search-changed": { value: string; link?: boolean };
+    "grouping-changed": { value: string; link?: boolean };
     "columns-changed": {
       columnOrder: string[] | undefined;
       hiddenColumns: string[] | undefined;

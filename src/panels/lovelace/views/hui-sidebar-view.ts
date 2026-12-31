@@ -1,25 +1,26 @@
 import { mdiArrowLeft, mdiArrowRight, mdiPlus } from "@mdi/js";
 import type { PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import type { ConfigPath } from "../../../common/util/config-path";
 import { fireEvent } from "../../../common/dom/fire_event";
+import "../../../components/ha-button";
 import type { LovelaceViewElement } from "../../../data/lovelace";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
-import type { HomeAssistant } from "../../../types";
 import type { HuiBadge } from "../badges/hui-badge";
 import "../badges/hui-view-badges";
 import type { HuiCard } from "../cards/hui-card";
 import type { HuiCardOptions } from "../components/hui-card-options";
-import { replaceCard } from "../editor/config-util";
+import { setAtPath } from "../editor/lovelace-path";
 import type { Lovelace } from "../types";
 
 @customElement("hui-sidebar-view")
 export class SideBarView extends LitElement implements LovelaceViewElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public lovelace?: Lovelace;
 
-  @property({ type: Number }) public index?: number;
+  @property({ attribute: false }) public path?: ConfigPath;
 
   @property({ attribute: false }) public isStrategy = false;
 
@@ -29,6 +30,14 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
 
   @state() private _config?: LovelaceViewConfig;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @query("#main") private _oldMain?: HTMLElement;
+
+  @query("#sidebar") private _oldSidebar?: HTMLElement;
+
+  @query(".container") private _container?: HTMLElement;
+
   private _mqlListenerRef?: () => void;
 
   private _mql?: MediaQueryList;
@@ -37,12 +46,12 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
     super.connectedCallback();
     this._mql = window.matchMedia("(min-width: 760px)");
     this._mqlListenerRef = this._createCards.bind(this);
-    this._mql.addListener(this._mqlListenerRef);
+    this._mql.addEventListener("change", this._mqlListenerRef);
   }
 
   public disconnectedCallback() {
     super.disconnectedCallback();
-    this._mql?.removeListener(this._mqlListenerRef!);
+    this._mql?.removeEventListener("change", this._mqlListenerRef!);
     this._mqlListenerRef = undefined;
     this._mql = undefined;
   }
@@ -70,8 +79,7 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
     }
 
     const oldLovelace = changedProperties.get("lovelace") as
-      | Lovelace
-      | undefined;
+      Lovelace | undefined;
 
     if (
       (!changedProperties.has("cards") &&
@@ -83,35 +91,31 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
   }
 
   protected render(): TemplateResult {
+    const editMode = Boolean(this.lovelace?.editMode) && !this.isStrategy;
     return html`
       <hui-view-badges
-        .hass=${this.hass}
         .badges=${this.badges}
         .lovelace=${this.lovelace}
-        .viewIndex=${this.index}
+        .editMode=${editMode}
+        .path=${[...this.path!, "badges"]}
         show-add-label
       ></hui-view-badges>
-      <div
-        class="container ${this.lovelace?.editMode ? "edit-mode" : ""}"
-      ></div>
-      ${this.lovelace?.editMode
-        ? html`
-            <ha-fab
-              .label=${this.hass!.localize(
-                "ui.panel.lovelace.editor.edit_card.add"
-              )}
-              extended
-              @click=${this._addCard}
-            >
-              <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-            </ha-fab>
-          `
-        : ""}
+      <div class="container ${editMode ? "edit-mode" : ""}"></div>
+      ${
+        editMode
+          ? html`
+              <ha-button size="l" @click=${this._addCard}>
+                <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+                ${this._localize("ui.panel.lovelace.editor.edit_card.add")}
+              </ha-button>
+            `
+          : ""
+      }
     `;
   }
 
   private _addCard(): void {
-    fireEvent(this, "ll-create-card");
+    fireEvent(this, "ll-create-card", { path: [...this.path!, "cards"] });
   }
 
   private _createCards(): void {
@@ -127,20 +131,18 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
     }
 
     if (this.hasUpdated) {
-      const oldMain = this.renderRoot.querySelector("#main");
-      const oldSidebar = this.renderRoot.querySelector("#sidebar");
-      const container = this.renderRoot.querySelector(".container")!;
-      if (oldMain) {
-        container.removeChild(oldMain);
+      const container = this._container!;
+      if (this._oldMain) {
+        container.removeChild(this._oldMain);
       }
-      if (oldSidebar) {
-        container.removeChild(oldSidebar);
+      if (this._oldSidebar) {
+        container.removeChild(this._oldSidebar);
       }
       container.appendChild(mainDiv);
       container.appendChild(sidebarDiv);
     } else {
       this.updateComplete.then(() => {
-        const container = this.renderRoot.querySelector(".container")!;
+        const container = this._container!;
         container.appendChild(mainDiv);
         container.appendChild(sidebarDiv);
       });
@@ -154,9 +156,8 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
         element = card;
       } else {
         element = document.createElement("hui-card-options");
-        element.hass = this.hass;
         element.lovelace = this.lovelace;
-        element.path = [this.index!, idx];
+        element.path = [...this.path!, "cards", idx];
         card.preview = true;
         const movePositionButton = document.createElement("ha-icon-button");
         movePositionButton.slot = "buttons";
@@ -168,7 +169,7 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
         movePositionButton.appendChild(moveIcon);
         movePositionButton.addEventListener("click", () => {
           this.lovelace!.saveConfig(
-            replaceCard(this.lovelace!.config, [this.index!, idx], {
+            setAtPath(this.lovelace!.config, [...this.path!, "cards", idx], {
               ...cardConfig!,
               view_layout: {
                 position:
@@ -241,13 +242,14 @@ export class SideBarView extends LitElement implements LovelaceViewElement {
       }
     }
 
-    ha-fab {
+    ha-button {
       position: fixed;
       right: calc(16px + var(--safe-area-inset-right));
       bottom: calc(16px + var(--safe-area-inset-bottom));
       inset-inline-end: calc(16px + var(--safe-area-inset-right));
       inset-inline-start: initial;
       z-index: 1;
+      --ha-button-box-shadow: var(--ha-box-shadow-l);
     }
   `;
 }

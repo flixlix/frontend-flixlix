@@ -1,20 +1,20 @@
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import { fireEvent } from "../../common/dom/fire_event";
 import type { DataEntryFlowStepAbort } from "../../data/data_entry_flow";
 import { showAddApplicationCredentialDialog } from "../../panels/config/application_credentials/show-dialog-add-application-credential";
-import type { HomeAssistant } from "../../types";
 import { showConfigFlowDialog } from "./show-dialog-config-flow";
 import type { DataEntryFlowDialogParams } from "./show-dialog-data-entry-flow";
 import { configFlowContentStyles } from "./styles";
-import "../../components/ha-button";
 
 @customElement("step-flow-abort")
 class StepFlowAbort extends LitElement {
   @property({ attribute: false }) public params!: DataEntryFlowDialogParams;
 
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public step!: DataEntryFlowStepAbort;
 
@@ -22,7 +22,7 @@ class StepFlowAbort extends LitElement {
 
   @property({ attribute: false }) public handler!: string;
 
-  protected firstUpdated(changed: PropertyValues) {
+  protected firstUpdated(changed: PropertyValues<this>) {
     super.firstUpdated(changed);
     if (this.step.reason === "missing_credentials") {
       this._handleMissingCreds();
@@ -35,14 +35,7 @@ class StepFlowAbort extends LitElement {
     }
     return html`
       <div class="content">
-        ${this.params.flowConfig.renderAbortDescription(this.hass, this.step)}
-      </div>
-      <div class="buttons">
-        <ha-button appearance="plain" @click=${this._flowDone}
-          >${this.hass.localize(
-            "ui.panel.config.integrations.config_flow.close"
-          )}</ha-button
-        >
+        ${this.params.flowConfig.renderAbortDescription(this._localize, this.step)}
       </div>
     `;
   }
@@ -56,7 +49,6 @@ class StepFlowAbort extends LitElement {
         showConfigFlowDialog(this.params.dialogParentElement!, {
           dialogClosedCallback: this.params.dialogClosedCallback,
           startFlowHandler: this.handler,
-          showAdvanced: this.hass.userData?.showAdvanced,
           navigateToResult: this.params.navigateToResult,
         });
       },
@@ -66,6 +58,10 @@ class StepFlowAbort extends LitElement {
 
   private _flowDone(): void {
     fireEvent(this, "flow-update", { step: undefined });
+  }
+
+  public close(): void {
+    this._flowDone();
   }
 
   static get styles(): CSSResultGroup {

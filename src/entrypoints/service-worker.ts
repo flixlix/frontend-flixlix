@@ -1,41 +1,69 @@
 /* eslint-disable @typescript-eslint/triple-slash-reference */
 
 /// <reference path="../types/service-worker.d.ts" />
-/* eslint-env serviceworker */
 import type { RouteHandler } from "workbox-core";
 import { cacheNames } from "workbox-core";
 import { CacheableResponsePlugin } from "workbox-cacheable-response";
 import { ExpirationPlugin } from "workbox-expiration";
-import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
+import {
+  addPlugins,
+  cleanupOutdatedCaches,
+  precacheAndRoute,
+} from "workbox-precaching";
 import { registerRoute, setCatchHandler } from "workbox-routing";
 import {
   CacheFirst,
-  NetworkOnly,
+  NetworkFirst,
   StaleWhileRevalidate,
 } from "workbox-strategies";
+import { rejectEmptyResponsePlugin } from "../util/service-worker-empty-response";
+import {
+  createNavigationFallbackPlugin,
+  getInvalidProxyCredentialReason,
+  noFallBackRegEx,
+  shouldBypassServiceWorker,
+} from "../util/service-worker-navigation";
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
 declare const __WB_MANIFEST__: Parameters<typeof precacheAndRoute>[0];
 
-const noFallBackRegEx =
-  /\/(api|static|auth|frontend_latest|frontend_es5|local)\/.*/;
+const NAVIGATION_CACHE = "navigation-cache";
+const NAVIGATION_TIMEOUT_SECONDS = 3;
+const NAVIGATION_MAX_ENTRIES = 50;
+const FILE_CACHE_MAX_ENTRIES = 500;
+
+// The access token rotates, so keying on the full URL empties the cache every
+// rotation. Other params (such as brands' "placeholder") stay in the key.
+const ignoreTokenPlugin = {
+  cacheKeyWillBeUsed: async ({ request }: { request: Request }) => {
+    const url = new URL(request.url);
+    url.searchParams.delete("token");
+    return url.href;
+  },
+};
 
 const initRouting = () => {
+  addPlugins([rejectEmptyResponsePlugin]);
   precacheAndRoute(__WB_MANIFEST__, {
     // Ignore all URL parameters.
     ignoreURLParametersMatching: [/.*/],
   });
 
-  // Cache static content (including translations) on first access.
+  // Cache static content (including translations) on first access. Match on
+  // the start of the path: custom integrations serve their own files from
+  // paths like /api/<domain>/static/, and those must not be cached forever.
   registerRoute(
-    /\/(static|frontend_latest|frontend_es5)\/.+/,
-    new CacheFirst({ matchOptions: { ignoreSearch: true } })
+    ({ url }) =>
+      url.origin === location.origin &&
+      /^\/(static|frontend_latest|frontend_es5)\/.+/.test(url.pathname),
+    new CacheFirst({
+      matchOptions: { ignoreSearch: true },
+      plugins: [rejectEmptyResponsePlugin],
+    })
   );
 
   // Cache any brand images used for 1 day
   // Brands are proxied via the local API with backend caching.
-  // Strip the rotating access token from cache keys so token rotation
-  // doesn't bust the cache, while preserving other params like "placeholder".
   registerRoute(
     ({ url, request }) =>
       url.pathname.startsWith("/api/brands/") &&
@@ -43,13 +71,7 @@ const initRouting = () => {
     new StaleWhileRevalidate({
       cacheName: "brands",
       plugins: [
-        {
-          cacheKeyWillBeUsed: async ({ request }) => {
-            const url = new URL(request.url);
-            url.searchParams.delete("token");
-            return url.href;
-          },
-        },
+        ignoreTokenPlugin,
         // Add 404 so we quickly respond to domains with missing images
         new CacheableResponsePlugin({ statuses: [0, 200, 404] }),
         new ExpirationPlugin({
@@ -60,28 +82,114 @@ const initRouting = () => {
     })
   );
 
-  // Get api from network.
-  registerRoute(/\/(api|auth)\/.*/, new NetworkOnly());
+  // A stale token gives a 403, and caching that would pin the failure.
+  const cacheableTile = new CacheableResponsePlugin({ statuses: [0, 200] });
 
-  // Get manifest and onboarding from network.
-  registerRoute(/\/(?:manifest\.json|onboarding\.html)/, new NetworkOnly());
-
-  // For the root "/" we ignore search
+  // A couple of dozen, pinned to an upstream release. Kept apart from the
+  // tiles so panning cannot evict the fonts every label needs.
   registerRoute(
-    /\/(\?.*)?$/,
-    new StaleWhileRevalidate({ matchOptions: { ignoreSearch: true } })
+    ({ url }) => /^\/api\/map_tiles\/(fonts|sprites)\//.test(url.pathname),
+    new CacheFirst({
+      cacheName: "map-assets",
+      plugins: [
+        ignoreTokenPlugin,
+        cacheableTile,
+        new ExpirationPlugin({
+          maxAgeSeconds: 60 * 60 * 24 * 30,
+          purgeOnQuotaError: true,
+        }),
+      ],
+    })
+  );
+
+  // The working set is a tile pyramid over every zoom visited, so the ceiling
+  // is generous; the quota purge is what actually bounds it.
+  registerRoute(
+    ({ url }) => /^\/api\/map_tiles\/(vector|raster)\//.test(url.pathname),
+    new CacheFirst({
+      cacheName: "map-tiles",
+      plugins: [
+        ignoreTokenPlugin,
+        cacheableTile,
+        new ExpirationPlugin({
+          maxEntries: 1000,
+          maxAgeSeconds: 60 * 60 * 24 * 7,
+          purgeOnQuotaError: true,
+        }),
+      ],
+    })
+  );
+
+  // Every map waits on this before its first tile, so serve it from cache -
+  // revalidated behind that, since it is how a moved endpoint arrives.
+  registerRoute(
+    ({ url }) => url.pathname === "/api/map_tiles/tilejson.json",
+    new StaleWhileRevalidate({
+      cacheName: "map-tilejson",
+      plugins: [
+        ignoreTokenPlugin,
+        cacheableTile,
+        new ExpirationPlugin({
+          maxAgeSeconds: 60 * 60 * 24,
+          purgeOnQuotaError: true,
+        }),
+      ],
+    })
+  );
+
+  // Short-circuit camera/image proxy requests with an expired signature or a
+  // missing/undefined token so they don't hit core and get logged as invalid
+  // login attempts. Only match invalid credentials so valid streams (such as
+  // MJPEG camera_proxy_stream) bypass event.respondWith() completely.
+  registerRoute(
+    ({ url, request, sameOrigin }) => {
+      if (!sameOrigin || request.method !== "GET") {
+        return false;
+      }
+      const reason = getInvalidProxyCredentialReason(url);
+      return reason ? { reason } : false;
+    },
+    async ({ params }) =>
+      new Response(null, {
+        status: 401,
+        statusText: (params as { reason: string }).reason,
+      })
+  );
+
+  // A stale index imports deleted bundles, so the cache is only a fallback;
+  // keyed by path so query params don't add entries. Only a 200 may replace
+  // the cached shell: a proxy redirect is status 0 and would be replayed.
+  registerRoute(
+    ({ url, request }) =>
+      request.mode === "navigate" && !shouldBypassServiceWorker(url),
+    new NetworkFirst({
+      cacheName: NAVIGATION_CACHE,
+      networkTimeoutSeconds: NAVIGATION_TIMEOUT_SECONDS,
+      plugins: [
+        createNavigationFallbackPlugin(NAVIGATION_CACHE),
+        new CacheableResponsePlugin({ statuses: [200] }),
+        new ExpirationPlugin({
+          maxEntries: NAVIGATION_MAX_ENTRIES,
+          purgeOnQuotaError: true,
+        }),
+      ],
+    })
   );
 
   // For rest of the files (on Home Assistant domain only) try both cache and network.
   // This includes "/states" response and user files from "/local".
   // First access might bring stale data from cache, but a single refresh will bring updated
   // file.
+  // Every distinct URL is a new entry, like a /local image with a
+  // cache-busting query, so cap the count rather than wait for the quota.
   registerRoute(
-    /\/.*/,
+    ({ url }) =>
+      url.origin === location.origin && !shouldBypassServiceWorker(url),
     new StaleWhileRevalidate({
       cacheName: "file-cache",
       plugins: [
         new ExpirationPlugin({
+          maxEntries: FILE_CACHE_MAX_ENTRIES,
           maxAgeSeconds: 60 * 60 * 24,
           purgeOnQuotaError: true,
         }),
@@ -138,18 +246,18 @@ const initPushNotifications = () => {
         return;
       }
       event.waitUntil(
-        self.registration
-          .showNotification(data.title, data)
-          .then((/* notification */) => {
-            firePushCallback(
-              {
-                type: "received",
-                tag: data.tag,
-                data: data.data,
-              },
-              data.data.jwt
-            );
-          })
+        self.registration.showNotification(data.title, data).then((
+          /* notification */
+        ) => {
+          firePushCallback(
+            {
+              type: "received",
+              tag: data.tag,
+              data: data.data,
+            },
+            data.data.jwt
+          );
+        })
       );
     }
   });
@@ -208,29 +316,37 @@ const catchHandler: RouteHandler = async (options) => {
   // eslint-disable-next-line no-console
   console.log("Using fallback for:", url);
 
-  return (await caches.match("/", { ignoreSearch: true })) || Response.error();
+  return (
+    (await caches.match("/", { cacheName: NAVIGATION_CACHE })) ||
+    Response.error()
+  );
 };
 
 self.addEventListener("install", (event) => {
-  // Delete all runtime caching, so that index.html has to be refetched.
-  // And add the new index.html back to the runtime cache
-  const cacheName = cacheNames.runtime;
+  // Cached indexes import the previous build's bundles.
   event.waitUntil(
-    caches.delete(cacheName).then(() =>
-      caches.open(cacheName).then((cache) => {
-        cache.add("/");
-      })
-    )
+    (async () => {
+      await Promise.all([
+        caches.delete(cacheNames.runtime),
+        caches.delete(NAVIGATION_CACHE),
+      ]);
+      try {
+        const cache = await caches.open(NAVIGATION_CACHE);
+        await cache.add("/");
+      } catch (_err) {
+        // Offline or restarting; the first navigation fills it.
+      }
+    })()
   );
 });
 
-self.addEventListener("activate", () => {
-  // Attach the service worker to any page of the app
-  // that didn't have a service worker loaded.
-  // Happens the first time they open the app without any
-  // service worker registered.
-  // This will serve code split bundles from SW.
-  clients.claim();
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    Promise.all([
+      self.registration.navigationPreload?.enable(),
+      clients.claim(),
+    ])
+  );
 });
 
 self.addEventListener("message", (message) => {

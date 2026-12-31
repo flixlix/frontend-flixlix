@@ -1,5 +1,6 @@
 import type { Connection, HassEventBase } from "home-assistant-js-websocket";
 import { getCollection } from "home-assistant-js-websocket";
+import type { ConfigPath } from "../common/util/config-path";
 import type { HuiBadge } from "../panels/lovelace/badges/hui-badge";
 import type { HuiCard } from "../panels/lovelace/cards/hui-card";
 import type { HuiSection } from "../panels/lovelace/sections/hui-section";
@@ -18,11 +19,14 @@ export interface LovelaceViewElement extends HTMLElement {
   hass?: HomeAssistant;
   lovelace?: Lovelace;
   narrow?: boolean;
+  // Temporary compatibility: custom view layouts still read the view index
   index?: number;
+  path?: ConfigPath;
   cards?: HuiCard[];
   badges?: HuiBadge[];
   sections?: HuiSection[];
   isStrategy: boolean;
+  initialRenderComplete?: Promise<void>;
   setConfig(config: LovelaceViewConfig): void;
 }
 
@@ -30,9 +34,10 @@ export interface LovelaceSectionElement extends HTMLElement {
   hass?: HomeAssistant;
   lovelace?: Lovelace;
   preview?: boolean;
-  viewIndex?: number;
-  index?: number;
+  path?: ConfigPath;
   cards?: HuiCard[];
+  badges?: HuiBadge[];
+  sections?: HuiSection[];
   isStrategy: boolean;
   importOnly?: boolean;
   setConfig(config: LovelaceSectionConfig): void;
@@ -73,7 +78,7 @@ export const getLovelaceCollection = (
       )
   );
 
-// Legacy functions to support cast for Home Assistion < 0.107
+// Legacy functions only for Cast, which can meet a Home Assistant older than 0.107
 const fetchLegacyConfig = (
   conn: Connection,
   force: boolean

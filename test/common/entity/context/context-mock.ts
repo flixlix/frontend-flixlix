@@ -1,4 +1,4 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { AreaRegistryEntry } from "../../../../src/data/area/area_registry";
 import type { DeviceRegistryEntry } from "../../../../src/data/device/device_registry";
 import type {
@@ -7,7 +7,9 @@ import type {
 } from "../../../../src/data/entity/entity_registry";
 import type { FloorRegistryEntry } from "../../../../src/data/floor_registry";
 
-export const mockStateObj = (partial: Partial<HassEntity>): HassEntity => ({
+export const mockStateObj = (
+  partial: Partial<HassEntityState>
+): HassEntityState => ({
   entity_id: "",
   attributes: {},
   state: "on",
@@ -77,6 +79,7 @@ export const mockDevice = (
   disabled_by: null,
   configuration_url: null,
   primary_config_entry: null,
+  parent_device_id: null,
   created_at: 0,
   modified_at: 0,
   ...partial,
@@ -92,6 +95,7 @@ export const mockArea = (
   created_at: 0,
   modified_at: 0,
   humidity_entity_id: null,
+  occupancy_entity_id: null,
   temperature_entity_id: null,
   icon: null,
   labels: [],

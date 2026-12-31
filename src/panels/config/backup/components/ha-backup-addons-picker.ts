@@ -1,13 +1,15 @@
 import { mdiPuzzle } from "@mdi/js";
 import { LitElement, css, html } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../common/decorators/consume";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { stringCompare } from "../../../../common/string/compare";
+import "../../../../components/ha-app-icon";
 import "../../../../components/ha-checkbox";
 import type { HaCheckbox } from "../../../../components/ha-checkbox";
-import "../../../../components/ha-formfield";
-import type { HomeAssistant } from "../../../../types";
+import "../../../../components/ha-svg-icon";
+import { internationalizationContext } from "../../../../data/context";
 import "./ha-backup-formfield-label";
 
 export interface BackupAddonItem {
@@ -20,8 +22,6 @@ export interface BackupAddonItem {
 
 @customElement("ha-backup-addons-picker")
 export class HaBackupAddonsPicker extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: false }) public addons!: BackupAddonItem[];
 
   @property({ attribute: false }) public value?: string[];
@@ -31,35 +31,46 @@ export class HaBackupAddonsPicker extends LitElement {
 
   @property({ type: Boolean }) public disabled = false;
 
-  private _addons = memoizeOne((addons: BackupAddonItem[]) =>
-    addons.sort((a, b) =>
-      stringCompare(a.name, b.name, this.hass?.locale?.language)
-    )
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: ({ locale }) => locale?.language,
+  })
+  private _language?: string;
+
+  private _addons = memoizeOne(
+    (addons: BackupAddonItem[], language: string | undefined) =>
+      addons.sort((a, b) => stringCompare(a.name, b.name, language))
   );
 
   protected render() {
     return html`
       <div class="items">
-        ${this._addons(this.addons).map(
+        ${this._addons(this.addons, this._language).map(
           (item) => html`
-            <ha-formfield>
+            <ha-checkbox
+              .id=${item.slug}
+              .checked=${this.value?.includes(item.slug) || false}
+              @change=${this._checkboxChanged}
+              .disabled=${this.disabled}
+            >
               <ha-backup-formfield-label
-                slot="label"
                 .label=${item.name}
                 .version=${this.hideVersion ? undefined : item.version}
-                .iconPath=${item.iconPath || mdiPuzzle}
-                .imageUrl=${this.addons?.find((a) => a.slug === item.slug)?.icon
-                  ? `/api/hassio/addons/${item.slug}/icon`
-                  : undefined}
               >
+                <ha-app-icon
+                  slot="icon"
+                  .slug=${item.slug}
+                  .hasIcon=${item.icon}
+                  loading="lazy"
+                >
+                  <ha-svg-icon
+                    .path=${item.iconPath || mdiPuzzle}
+                  ></ha-svg-icon>
+                </ha-app-icon>
               </ha-backup-formfield-label>
-              <ha-checkbox
-                .id=${item.slug}
-                .checked=${this.value?.includes(item.slug) || false}
-                @change=${this._checkboxChanged}
-                .disabled=${this.disabled}
-              ></ha-checkbox>
-            </ha-formfield>
+            </ha-checkbox>
           `
         )}
       </div>
@@ -83,6 +94,13 @@ export class HaBackupAddonsPicker extends LitElement {
     .items {
       display: flex;
       flex-direction: column;
+      gap: var(--ha-space-2);
+      padding-inline-start: var(--ha-space-2);
+      padding-bottom: var(--ha-space-3);
+    }
+
+    ha-app-icon {
+      --ha-app-icon-size: var(--ha-space-6);
     }
   `;
 }

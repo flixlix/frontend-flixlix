@@ -1,4 +1,4 @@
-import type { HassConfig, HassEntity } from "home-assistant-js-websocket";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import type { FrontendLocaleData } from "../../data/translation";
 import type { HomeAssistant, ValuePart } from "../../types";
 import {
@@ -9,33 +9,31 @@ import {
 import type { LocalizeFunc } from "./localize";
 
 export type FormatEntityStateFunc = (
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   state?: string
 ) => string;
 export type FormatEntityStateToPartsFunc = (
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   state?: string
 ) => ValuePart[];
 export type FormatEntityAttributeValueFunc = (
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   attribute: string,
   value?: any
 ) => string;
 export type FormatEntityAttributeValueToPartsFunc = (
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   attribute: string,
   value?: any
 ) => ValuePart[];
 export type FormatEntityAttributeNameFunc = (
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   attribute: string
 ) => string;
 
-export type EntityNameType = "entity" | "device" | "area" | "floor";
-
 export type FormatEntityNameFunc = (
-  stateObj: HassEntity,
-  name: EntityNameItem | EntityNameItem[],
+  stateObj: HassEntityState,
+  name?: string | EntityNameItem | EntityNameItem[],
   options?: EntityNameOptions
 ) => string;
 
@@ -46,8 +44,7 @@ export const computeFormatFunctions = async (
   entities: HomeAssistant["entities"],
   devices: HomeAssistant["devices"],
   areas: HomeAssistant["areas"],
-  floors: HomeAssistant["floors"],
-  sensorNumericDeviceClasses: string[]
+  floors: HomeAssistant["floors"]
 ): Promise<{
   formatEntityState: FormatEntityStateFunc;
   formatEntityStateToParts: FormatEntityStateToPartsFunc;
@@ -66,25 +63,9 @@ export const computeFormatFunctions = async (
 
   return {
     formatEntityState: (stateObj, state) =>
-      computeStateDisplay(
-        localize,
-        stateObj,
-        locale,
-        sensorNumericDeviceClasses,
-        config,
-        entities,
-        state
-      ),
+      computeStateDisplay(localize, stateObj, locale, config, entities, state),
     formatEntityStateToParts: (stateObj, state) =>
-      computeStateToParts(
-        localize,
-        stateObj,
-        locale,
-        sensorNumericDeviceClasses,
-        config,
-        entities,
-        state
-      ),
+      computeStateToParts(localize, stateObj, locale, config, entities, state),
     formatEntityAttributeValue: (stateObj, attribute, value) =>
       computeAttributeValueDisplay(
         localize,
@@ -111,10 +92,7 @@ export const computeFormatFunctions = async (
       computeEntityNameDisplay(
         stateObj,
         name,
-        entities,
-        devices,
-        areas,
-        floors,
+        { entities, devices, areas, floors },
         options
       ),
   };

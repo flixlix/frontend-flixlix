@@ -1,11 +1,14 @@
 import type { Connection } from "home-assistant-js-websocket";
-import { computeStateName } from "../common/entity/compute_state_name";
+import { DEFAULT_ENTITY_NAME } from "../common/entity/entity_name_config";
+import type { EntityStatesLookup } from "../common/entity/entity_state_lookup";
+import { getEntityState } from "../common/entity/entity_state_lookup";
 import type { HaDurationData } from "../components/ha-duration-input";
 import type { HomeAssistant } from "../types";
 import { firstWeekday } from "../common/datetime/first_weekday";
+import type { FrontendLocaleData } from "./translation";
 
 export interface RecorderInfo {
-  backlog: number | null;
+  backlog: number;
   db_in_default_location: boolean;
   max_backlog: number;
   migration_in_progress: boolean;
@@ -33,10 +36,10 @@ export interface StatisticValue {
 }
 
 export interface Statistic {
-  max: number | null;
-  mean: number | null;
-  min: number | null;
-  change: number | null;
+  max?: number | null;
+  mean?: number | null;
+  min?: number | null;
+  change?: number | null;
 }
 
 export enum StatisticMeanType {
@@ -96,11 +99,11 @@ export interface StatisticsValidationResultUnitsChanged {
   type: "units_changed";
   data: {
     statistic_id: string;
-    state_unit: string;
+    state_unit: string | null;
     state_unit_class: string | null;
-    metadata_unit: string;
+    metadata_unit: string | null;
     metadata_unit_class: string | null;
-    supported_unit: string;
+    supported_unit: string | null;
   };
 }
 
@@ -115,21 +118,43 @@ export interface StatisticsValidationResultMeanTypeChanged {
 
 export const VOLUME_UNITS = ["L", "gal", "ft³", "m³", "CCF", "MCF"] as const;
 
+export const MASS_UNITS = [
+  "g",
+  "kg",
+  "lb",
+  "mg",
+  "oz",
+  "st",
+  "t",
+  "µg",
+] as const;
+
+export const ENERGY_UNITS = [
+  "J",
+  "kJ",
+  "MJ",
+  "GJ",
+  "mWh",
+  "Wh",
+  "kWh",
+  "MWh",
+  "GWh",
+  "TWh",
+  "cal",
+  "kcal",
+  "Mcal",
+  "Gcal",
+  "thm",
+] as const;
+
 export interface StatisticsUnitConfiguration {
-  energy?: "Wh" | "kWh" | "MWh" | "GJ";
+  energy?: (typeof ENERGY_UNITS)[number];
   power?: "W" | "kW";
   pressure?:
-    | "Pa"
-    | "hPa"
-    | "kPa"
-    | "bar"
-    | "cbar"
-    | "mbar"
-    | "inHg"
-    | "psi"
-    | "mmHg";
+    "Pa" | "hPa" | "kPa" | "bar" | "cbar" | "mbar" | "inHg" | "psi" | "mmHg";
   temperature?: "°C" | "°F" | "K";
   volume?: (typeof VOLUME_UNITS)[number];
+  mass?: (typeof MASS_UNITS)[number];
 }
 
 const _statisticTypes = [
@@ -153,26 +178,78 @@ export const getRecorderInfo = (conn: Connection) =>
     type: "recorder/info",
   });
 
-export const getStatisticIds = (
-  hass: HomeAssistant,
-  statistic_type?: "mean" | "sum"
+export interface RecorderTableUsage {
+  table: string;
+  bytes: number;
+}
+
+// Byte figures are null when the database cannot report table sizes.
+export interface RecorderEntityUsage {
+  // null collects rows without a known entity
+  entity_id: string | null;
+  states: number;
+  states_bytes: number | null;
+  attributes_bytes: number | null;
+}
+
+export interface RecorderStatisticUsage {
+  // null collects rows without a known statistic
+  statistic_id: string | null;
+  source: string | null;
+  statistics: number;
+  statistics_short_term: number;
+  statistics_bytes: number | null;
+  statistics_short_term_bytes: number | null;
+}
+
+export interface RecorderDatabaseUsage {
+  generated_at: string;
+  duration: number;
+  total_bytes: number;
+  free_bytes: number | null;
+  // SQLite write-ahead log, not part of total_bytes
+  wal_bytes: number | null;
+  tables: RecorderTableUsage[] | null;
+  entities: RecorderEntityUsage[];
+  statistics: RecorderStatisticUsage[];
+}
+
+// Without refresh this returns the last report of the past hour, or null.
+export const fetchRecorderDatabaseUsage = (
+  callWS: HomeAssistant["callWS"],
+  refresh = false
 ) =>
-  hass.callWS<StatisticsMetaData[]>({
-    type: "recorder/list_statistic_ids",
-    statistic_type,
+  callWS<RecorderDatabaseUsage | null>({
+    type: "recorder/database_usage",
+    refresh,
+  });
+
+export type EntityRecordingDisabler = "user";
+
+export interface RecorderEntityOptions {
+  recording_disabled_by: EntityRecordingDisabler | null;
+}
+
+export const getRecorderEntityOptions = (
+  hass: Pick<HomeAssistant, "callWS">,
+  entity_id: string
+) =>
+  hass.callWS<RecorderEntityOptions>({
+    type: "recorder/entity_options/get",
+    entity_id,
   });
 
 export const getStatisticMetadata = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   statistic_ids?: string[]
 ) =>
-  hass.callWS<StatisticsMetaData[]>({
+  callWS<StatisticsMetaData[]>({
     type: "recorder/get_statistics_metadata",
     statistic_ids,
   });
 
 export const fetchStatistics = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   startTime: Date,
   endTime?: Date,
   statistic_ids?: string[],
@@ -180,7 +257,7 @@ export const fetchStatistics = (
   units?: StatisticsUnitConfiguration,
   types?: StatisticsTypes
 ) =>
-  hass.callWS<Statistics>({
+  callWS<Statistics>({
     type: "recorder/statistics_during_period",
     start_time: startTime.toISOString(),
     end_time: endTime?.toISOString(),
@@ -191,16 +268,17 @@ export const fetchStatistics = (
   });
 
 export const fetchStatistic = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
+  locale: FrontendLocaleData,
   statistic_id: string,
   period: {
     fixed_period?: { start: string | Date; end: string | Date };
     calendar?: { period: string; offset?: number };
-    rolling_window?: { duration: HaDurationData; offset: HaDurationData };
+    rolling_window?: { duration: HaDurationData; offset?: HaDurationData };
   },
   units?: StatisticsUnitConfiguration
 ) =>
-  hass.callWS<Statistic>({
+  callWS<Statistic>({
     type: "recorder/statistic_during_period",
     statistic_id,
     units,
@@ -219,7 +297,7 @@ export const fetchStatistic = (
     calendar: period.calendar
       ? {
           ...(period.calendar.period === "week"
-            ? { first_weekday: firstWeekday(hass.locale).substring(0, 3) }
+            ? { first_weekday: firstWeekday(locale).substring(0, 3) }
             : {}),
           ...period.calendar,
         }
@@ -227,28 +305,37 @@ export const fetchStatistic = (
     rolling_window: period.rolling_window,
   });
 
-export const validateStatistics = (hass: HomeAssistant) =>
-  hass.callWS<StatisticsValidationResults>({
+export const validateStatistics = (callWS: HomeAssistant["callWS"]) =>
+  callWS<StatisticsValidationResults>({
     type: "recorder/validate_statistics",
   });
 
 export const updateStatisticsMetadata = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   statistic_id: string,
   unit_of_measurement: string | null,
   unit_class: string | null
 ) =>
-  hass.callWS<undefined>({
+  callWS<undefined>({
     type: "recorder/update_statistics_metadata",
     statistic_id,
     unit_of_measurement,
     unit_class,
   });
 
-export const clearStatistics = (hass: HomeAssistant, statistic_ids: string[]) =>
-  hass.callWS<undefined>({
+// Without a range, the statistics are removed completely.
+export const clearStatistics = (
+  callWS: HomeAssistant["callWS"],
+  statistic_ids: string[],
+  range?: { start: Date; end: Date }
+) =>
+  callWS<undefined>({
     type: "recorder/clear_statistics",
     statistic_ids,
+    ...(range && {
+      start_time: range.start.toISOString(),
+      end_time: range.end.toISOString(),
+    }),
   });
 
 export const calculateStatisticSumGrowth = (
@@ -324,14 +411,14 @@ export const statisticsMetaHasType = (
 };
 
 export const adjustStatisticsSum = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   statistic_id: string,
   start_time: number,
   adjustment: number,
   adjustment_unit_of_measurement: string | null
 ): Promise<void> => {
   const start_time_iso = new Date(start_time).toISOString();
-  return hass.callWS<undefined>({
+  return callWS<undefined>({
     type: "recorder/adjust_sum_statistics",
     statistic_id,
     start_time: start_time_iso,
@@ -341,25 +428,27 @@ export const adjustStatisticsSum = (
 };
 
 export const getStatisticLabel = (
-  hass: HomeAssistant,
+  states: EntityStatesLookup,
+  formatEntityName: HomeAssistant["formatEntityName"],
   statisticsId: string,
   statisticsMetaData: StatisticsMetaData | undefined
 ): string => {
-  const entity = hass.states[statisticsId];
+  const entity = getEntityState(states, statisticsId);
   if (entity) {
-    return computeStateName(entity);
+    return formatEntityName(entity, DEFAULT_ENTITY_NAME);
   }
+  // External statistics have no entity to resolve a name against.
   return statisticsMetaData?.name || statisticsId;
 };
 
 export const getDisplayUnit = (
-  hass: HomeAssistant,
+  states: EntityStatesLookup,
   statisticsId: string | undefined,
   statisticsMetaData: StatisticsMetaData | undefined
 ): string | null | undefined => {
   let unit: string | undefined;
   if (statisticsId) {
-    unit = hass.states[statisticsId]?.attributes.unit_of_measurement;
+    unit = getEntityState(states, statisticsId)?.attributes.unit_of_measurement;
   }
   return unit === undefined
     ? statisticsMetaData?.statistics_unit_of_measurement
@@ -369,5 +458,5 @@ export const getDisplayUnit = (
 export const isExternalStatistic = (statisticsId: string): boolean =>
   statisticsId.includes(":");
 
-export const updateStatisticsIssues = (hass: HomeAssistant) =>
-  hass.callWS<undefined>({ type: "recorder/update_statistics_issues" });
+export const updateStatisticsIssues = (callWS: HomeAssistant["callWS"]) =>
+  callWS<undefined>({ type: "recorder/update_statistics_issues" });

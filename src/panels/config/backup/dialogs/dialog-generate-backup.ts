@@ -1,9 +1,12 @@
 import { mdiClose } from "@mdi/js";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../../common/config/is_component_loaded";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-alert";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog";
@@ -12,11 +15,10 @@ import "../../../../components/ha-dialog-header";
 import "../../../../components/ha-expansion-panel";
 import "../../../../components/ha-icon-button";
 import "../../../../components/ha-icon-button-prev";
-import "../../../../components/ha-md-list";
-import "../../../../components/ha-md-list-item";
 import "../../../../components/ha-select";
 import "../../../../components/input/ha-input";
 import type { HaInput } from "../../../../components/input/ha-input";
+import "../../../../components/item/ha-row-item";
 import type {
   BackupAgent,
   BackupConfig,
@@ -28,9 +30,11 @@ import {
   fetchBackupAgentsInfo,
   fetchBackupConfig,
 } from "../../../../data/backup";
+import { apiContext, configContext } from "../../../../data/context";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant, ValueChangedEvent } from "../../../../types";
+import type { HomeAssistantApi, ValueChangedEvent } from "../../../../types";
 import "../components/config/ha-backup-config-data";
 import type { BackupConfigData } from "../components/config/ha-backup-config-data";
 import "../components/ha-backup-agents-picker";
@@ -60,8 +64,22 @@ const STEPS = ["data", "sync"] as const;
 const DISALLOWED_AGENTS_NO_HA = [CLOUD_AGENT];
 
 @customElement("ha-dialog-generate-backup")
-class DialogGenerateBackup extends LitElement implements HassDialog {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogGenerateBackup
+  extends DirtyStateProviderMixin<FormData>()(LitElement)
+  implements HassDialog
+{
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => isComponentLoaded(config, "hassio"),
+  })
+  private _isHassio!: boolean;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _step?: "data" | "sync";
 
@@ -80,9 +98,16 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
     this._formData = INITIAL_DATA;
     this._params = _params;
     this._open = true;
+    this._initDirtyTracking({ type: "deep" }, INITIAL_DATA);
+    this._updateDirtyState(this._formData);
+  }
 
-    this._fetchAgents();
-    this._fetchBackupConfig();
+  protected updated(changedProps: PropertyValues): void {
+    super.updated(changedProps);
+    if (changedProps.has("_params") && this._params) {
+      this._fetchAgents();
+      this._fetchBackupConfig();
+    }
   }
 
   private _dialogClosed() {
@@ -99,7 +124,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
   }
 
   private async _fetchAgents() {
-    const { agents } = await fetchBackupAgentsInfo(this.hass);
+    const { agents } = await fetchBackupAgentsInfo(this._api.callWS);
     this._agents = agents
       .filter(
         (agent) =>
@@ -111,7 +136,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
   }
 
   private async _fetchBackupConfig() {
-    const { config } = await fetchBackupConfig(this.hass);
+    const { config } = await fetchBackupConfig(this._api.callWS);
     this._backupConfig = config;
   }
 
@@ -161,6 +186,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
             agents_mode: "custom",
             agent_ids: filteredAgents,
           };
+          this._updateDirtyState(this._formData);
         }
       }
     }
@@ -171,7 +197,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       return nothing;
     }
 
-    const dialogTitle = this.hass.localize(
+    const dialogTitle = this._localize(
       `ui.panel.config.backup.dialogs.generate.${this._step}.title`
     );
 
@@ -182,72 +208,81 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
+        .accessibleLabel=${dialogTitle}
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
         <ha-dialog-header slot="header">
-          ${isFirstStep
-            ? html`
-                <ha-icon-button
-                  slot="navigationIcon"
-                  data-dialog="close"
-                  .label=${this.hass.localize("ui.common.close")}
-                  .path=${mdiClose}
-                ></ha-icon-button>
-              `
-            : html`
-                <ha-icon-button-prev
-                  slot="navigationIcon"
-                  @click=${this._previousStep}
-                ></ha-icon-button-prev>
-              `}
+          ${
+            isFirstStep
+              ? html`
+                  <ha-icon-button
+                    slot="navigationIcon"
+                    data-dialog="close"
+                    .label=${this._localize("ui.common.close")}
+                    .path=${mdiClose}
+                  ></ha-icon-button>
+                `
+              : html`
+                  <ha-icon-button-prev
+                    slot="navigationIcon"
+                    @click=${this._previousStep}
+                  ></ha-icon-button-prev>
+                `
+          }
           <span slot="title" .title=${dialogTitle}> ${dialogTitle} </span>
         </ha-dialog-header>
         <div class="content">
           ${this._step === "data" ? this._renderData() : this._renderSync()}
         </div>
         <ha-dialog-footer slot="footer">
-          ${isFirstStep
-            ? html`
-                <ha-button
-                  slot="secondaryAction"
-                  @click=${this.closeDialog}
-                  appearance="plain"
-                >
-                  ${this.hass.localize("ui.common.cancel")}
-                </ha-button>
-              `
-            : nothing}
-          ${isLastStep
-            ? html`
-                <ha-button
-                  slot="primaryAction"
-                  @click=${this._submit}
-                  .disabled=${this._formData.agents_mode === "custom" &&
-                  !selectedAgents.length}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.backup.dialogs.generate.actions.create"
-                  )}
-                </ha-button>
-              `
-            : html`
-                <ha-button
-                  slot="primaryAction"
-                  @click=${this._nextStep}
-                  .disabled=${this._step === "data" && this._noDataSelected}
-                >
-                  ${this.hass.localize("ui.common.next")}
-                </ha-button>
-              `}
+          ${
+            isFirstStep
+              ? html`
+                  <ha-button
+                    slot="secondaryAction"
+                    @click=${this.closeDialog}
+                    appearance="plain"
+                  >
+                    ${this._localize("ui.common.cancel")}
+                  </ha-button>
+                `
+              : nothing
+          }
+          ${
+            isLastStep
+              ? html`
+                  <ha-button
+                    slot="primaryAction"
+                    @click=${this._submit}
+                    .disabled=${
+                      this._formData.agents_mode === "custom" &&
+                      !selectedAgents.length
+                    }
+                  >
+                    ${this._localize(
+                      "ui.panel.config.backup.dialogs.generate.actions.create"
+                    )}
+                  </ha-button>
+                `
+              : html`
+                  <ha-button
+                    slot="primaryAction"
+                    @click=${this._nextStep}
+                    .disabled=${this._step === "data" && this._noDataSelected}
+                  >
+                    ${this._localize("ui.common.next")}
+                  </ha-button>
+                `
+          }
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
   private get _noDataSelected() {
-    const hassio = isComponentLoaded(this.hass, "hassio");
+    const hassio = this._isHassio;
     if (
       this._formData?.data.include_homeassistant ||
       this._formData?.data.include_database ||
@@ -267,7 +302,6 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
 
     return html`
       <ha-backup-config-data
-        .hass=${this.hass}
         .value=${this._formData.data}
         @value-changed=${this._dataConfigChanged}
       ></ha-backup-config-data>
@@ -281,6 +315,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       ...this._formData!,
       data,
     };
+    this._updateDirtyState(this._formData);
   }
 
   private _renderSync() {
@@ -293,81 +328,82 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
     return html`
       <ha-input
         name="name"
-        .label=${this.hass.localize(
+        .label=${this._localize(
           "ui.panel.config.backup.dialogs.generate.sync.name"
         )}
         .value=${this._formData.name}
         @change=${this._nameChanged}
       >
       </ha-input>
-      <ha-md-list>
-        <ha-md-list-item>
-          <span slot="headline">
-            ${this.hass.localize(
-              "ui.panel.config.backup.dialogs.generate.sync.locations"
-            )}
-          </span>
-          <span slot="supporting-text">
-            ${this.hass.localize(
-              "ui.panel.config.backup.dialogs.generate.sync.locations_description"
-            )}
-          </span>
-          <ha-select
-            slot="end"
-            @selected=${this._selectChanged}
-            .value=${this._formData.agents_mode}
-            .options=${[
-              {
-                value: "all",
-                label: this.hass.localize(
-                  "ui.panel.config.backup.dialogs.generate.sync.locations_options.all",
-                  { count: this._allAgentIds.length }
-                ),
-                disabled: !!disabledAgentIds.length,
-              },
-              {
-                value: "custom",
-                label: this.hass.localize(
-                  "ui.panel.config.backup.dialogs.generate.sync.locations_options.custom"
-                ),
-              },
-            ]}
-          ></ha-select>
-        </ha-md-list-item>
-      </ha-md-list>
-      ${disabledAgentIds.length
-        ? html`
-            <ha-alert
-              alert-type="info"
-              .title=${this.hass.localize(
-                "ui.panel.config.backup.dialogs.generate.sync.ha_cloud_alert.title"
-              )}
-            >
-              ${this.hass.localize(
-                "ui.panel.config.backup.dialogs.generate.sync.ha_cloud_alert.description"
-              )}
-            </ha-alert>
-          `
-        : nothing}
-      ${this._formData.agents_mode === "custom"
-        ? html`
-            <ha-expansion-panel
-              .header=${this.hass.localize(
-                "ui.panel.config.backup.dialogs.generate.sync.locations"
-              )}
-              outlined
-              expanded
-            >
-              <ha-backup-agents-picker
-                .hass=${this.hass}
-                .value=${this._formData.agent_ids}
-                @value-changed=${this._agentsChanged}
-                .agents=${this._agents}
-                .disabledAgentIds=${disabledAgentIds}
-              ></ha-backup-agents-picker>
-            </ha-expansion-panel>
-          `
-        : nothing}
+      <ha-row-item>
+        <span slot="headline">
+          ${this._localize(
+            "ui.panel.config.backup.dialogs.generate.sync.locations"
+          )}
+        </span>
+        <span slot="supporting-text">
+          ${this._localize(
+            "ui.panel.config.backup.dialogs.generate.sync.locations_description"
+          )}
+        </span>
+        <ha-select
+          slot="end"
+          @selected=${this._selectChanged}
+          .value=${this._formData.agents_mode}
+          .options=${[
+            {
+              value: "all",
+              label: this._localize(
+                "ui.panel.config.backup.dialogs.generate.sync.locations_options.all",
+                { count: this._allAgentIds.length }
+              ),
+              disabled: !!disabledAgentIds.length,
+            },
+            {
+              value: "custom",
+              label: this._localize(
+                "ui.panel.config.backup.dialogs.generate.sync.locations_options.custom"
+              ),
+            },
+          ]}
+        ></ha-select>
+      </ha-row-item>
+      ${
+        disabledAgentIds.length
+          ? html`
+              <ha-alert
+                alert-type="info"
+                .title=${this._localize(
+                  "ui.panel.config.backup.dialogs.generate.sync.ha_cloud_alert.title"
+                )}
+              >
+                ${this._localize(
+                  "ui.panel.config.backup.dialogs.generate.sync.ha_cloud_alert.description"
+                )}
+              </ha-alert>
+            `
+          : nothing
+      }
+      ${
+        this._formData.agents_mode === "custom"
+          ? html`
+              <ha-expansion-panel
+                .header=${this._localize(
+                  "ui.panel.config.backup.dialogs.generate.sync.locations"
+                )}
+                outlined
+                expanded
+              >
+                <ha-backup-agents-picker
+                  .value=${this._formData.agent_ids}
+                  @value-changed=${this._agentsChanged}
+                  .agents=${this._agents}
+                  .disabledAgentIds=${disabledAgentIds}
+                ></ha-backup-agents-picker>
+              </ha-expansion-panel>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -377,6 +413,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       ...this._formData!,
       agents_mode: value,
     };
+    this._updateDirtyState(this._formData);
   }
 
   private _agentsChanged(ev) {
@@ -384,6 +421,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       ...this._formData!,
       agent_ids: ev.detail.value,
     };
+    this._updateDirtyState(this._formData);
   }
 
   private _nameChanged(ev: InputEvent) {
@@ -391,6 +429,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       ...this._formData!,
       name: (ev.target as HaInput).value ?? "",
     };
+    this._updateDirtyState(this._formData);
   }
 
   private _disabledAgentIds() {
@@ -422,7 +461,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
       include_database: data.include_database,
     };
 
-    if (isComponentLoaded(this.hass, "hassio")) {
+    if (this._isHassio) {
       params.include_folders = data.include_folders;
       params.include_all_addons = data.include_all_addons;
       params.include_addons = data.include_addons;
@@ -436,6 +475,7 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
     }
 
     this._params!.submit?.(params);
+    this._markDirtyStateClean();
     this.closeDialog();
   }
 
@@ -447,24 +487,19 @@ class DialogGenerateBackup extends LitElement implements HassDialog {
         ha-dialog {
           --dialog-content-padding: 24px;
         }
-        ha-md-list {
-          background: none;
-          padding: 0;
+        ha-row-item {
+          --ha-row-item-padding-inline: 0;
         }
-        ha-md-list-item {
-          --md-list-item-leading-space: 0;
-          --md-list-item-trailing-space: 0;
-        }
-        ha-md-list-item ha-select {
+        ha-row-item ha-select {
           min-width: 210px;
         }
         @media all and (max-width: 450px) {
-          ha-md-list-item ha-select {
+          ha-row-item ha-select {
             min-width: 160px;
             width: 160px;
           }
         }
-        ha-md-list-item ha-select > span {
+        ha-row-item ha-select > span {
           text-overflow: ellipsis;
           overflow: hidden;
           white-space: nowrap;

@@ -1,17 +1,20 @@
-import "@material/mwc-linear-progress/mwc-linear-progress";
 import { mdiDelete, mdiFileUpload } from "@mdi/js";
 import type { PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import { consume } from "../common/decorators/consume";
 import { ensureArray } from "../common/array/ensure-array";
+import { consumeLocalize } from "../common/decorators/consume-context-entry";
 import { fireEvent } from "../common/dom/fire_event";
 import { blankBeforePercent } from "../common/translations/blank_before_percent";
 import type { LocalizeFunc } from "../common/translations/localize";
-import type { HomeAssistant } from "../types";
+import { internationalizationContext } from "../data/context";
+import type { FrontendLocaleData } from "../data/translation";
 import { bytesToString } from "../util/bytes-to-string";
 import "./ha-button";
 import "./ha-icon-button";
+import "./progress/ha-progress-bar";
 
 declare global {
   interface HASSDomEvents {
@@ -22,9 +25,17 @@ declare global {
 
 @customElement("ha-file-upload")
 export class HaFileUpload extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
 
-  @property({ attribute: false }) public localize?: LocalizeFunc;
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: ({ locale }) => locale,
+  })
+  private _locale?: FrontendLocaleData;
 
   @property() public accept!: string;
 
@@ -57,10 +68,19 @@ export class HaFileUpload extends LitElement {
 
   @query("#input") private _input?: HTMLInputElement;
 
-  protected firstUpdated(changedProperties: PropertyValues) {
+  protected firstUpdated(changedProperties: PropertyValues<this>) {
     super.firstUpdated(changedProperties);
     if (this.autoOpenFileDialog) {
       this._openFilePicker();
+    }
+  }
+
+  protected updated(changedProperties: PropertyValues<this>) {
+    super.updated(changedProperties);
+    // Reset the native input when the value is cleared from outside, so
+    // picking the same file again still fires a change event.
+    if (changedProperties.has("value") && !this.value && this._input) {
+      this._input.value = "";
     }
   }
 
@@ -80,102 +100,118 @@ export class HaFileUpload extends LitElement {
   }
 
   public render(): TemplateResult {
-    const localize = this.localize || this.hass!.localize;
     return html`
-      ${this.uploading
-        ? html`<div class="container">
-            <div class="uploading">
-              <span class="header"
-                >${this.uploadingLabel ||
-                (this.value
-                  ? localize("ui.components.file-upload.uploading_name", {
-                      name: this._name,
-                    })
-                  : localize("ui.components.file-upload.uploading"))}</span
-              >
-              ${this.progress
-                ? html`<div class="progress">
-                    ${this.progress}${this.hass &&
-                    blankBeforePercent(this.hass!.locale)}%
-                  </div>`
-                : nothing}
-            </div>
-            <mwc-linear-progress
-              .indeterminate=${!this.progress}
-              .progress=${this.progress ? this.progress / 100 : undefined}
-            ></mwc-linear-progress>
-          </div>`
-        : html`<label
-            for=${this.value ? "" : "input"}
-            class="container ${classMap({
-              dragged: this._drag,
-              multiple: this.multiple,
-              value: Boolean(this.value),
-            })}"
-            @drop=${this._handleDrop}
-            @dragenter=${this._handleDragStart}
-            @dragover=${this._handleDragStart}
-            @dragleave=${this._handleDragEnd}
-            @dragend=${this._handleDragEnd}
-            >${!this.value
-              ? html`<ha-button
-                    size="small"
-                    appearance="filled"
-                    @click=${this._openFilePicker}
-                  >
-                    <ha-svg-icon
-                      slot="start"
-                      .path=${this.icon || mdiFileUpload}
-                    ></ha-svg-icon>
-                    ${this.label || localize("ui.components.file-upload.label")}
-                  </ha-button>
-                  <span class="secondary"
-                    >${this.secondary ||
-                    localize("ui.components.file-upload.secondary")}</span
-                  >
-                  <span class="supports">${this.supports}</span>`
-              : typeof this.value === "string"
-                ? html`<div class="row">
-                    <div class="value" @click=${this._openFilePicker}>
-                      <ha-svg-icon
-                        .path=${this.icon || mdiFileUpload}
-                      ></ha-svg-icon>
-                      ${this.value}
-                    </div>
-                    <ha-icon-button
-                      @click=${this._clearValue}
-                      .label=${this.deleteLabel || localize("ui.common.delete")}
-                      .path=${mdiDelete}
-                    ></ha-icon-button>
-                  </div>`
-                : (this.value instanceof FileList
-                    ? Array.from(this.value)
-                    : ensureArray(this.value)
-                  ).map(
-                    (file) =>
-                      html`<div class="row">
+      ${
+        this.uploading
+          ? html`<div class="container">
+              <div class="uploading">
+                <span class="header"
+                  >${
+                    this.uploadingLabel ||
+                    (this.value
+                      ? this._localize(
+                          "ui.components.file-upload.uploading_name",
+                          {
+                            name: this._name,
+                          }
+                        )
+                      : this._localize("ui.components.file-upload.uploading"))
+                  }</span
+                >
+                ${
+                  this.progress
+                    ? html`<div class="progress">
+                        ${this.progress}${
+                          this._locale && blankBeforePercent(this._locale)
+                        }%
+                      </div>`
+                    : nothing
+                }
+              </div>
+              <ha-progress-bar
+                .indeterminate=${!this.progress}
+                .value=${this.progress}
+                loading
+              ></ha-progress-bar>
+            </div>`
+          : html`<label
+              for=${this.value ? "" : "input"}
+              class="container ${classMap({
+                dragged: this._drag,
+                multiple: this.multiple,
+                value: Boolean(this.value),
+              })}"
+              @drop=${this._handleDrop}
+              @dragenter=${this._handleDragStart}
+              @dragover=${this._handleDragStart}
+              @dragleave=${this._handleDragEnd}
+              @dragend=${this._handleDragEnd}
+              >${
+                !this.value
+                  ? html`<ha-button
+                        size="s"
+                        appearance="filled"
+                        @click=${this._openFilePicker}
+                      >
+                        <ha-svg-icon
+                          slot="start"
+                          .path=${this.icon || mdiFileUpload}
+                        ></ha-svg-icon>
+                        ${this.label || this._localize("ui.components.file-upload.label")}
+                      </ha-button>
+                      <span class="secondary"
+                        >${
+                          this.secondary ||
+                          this._localize("ui.components.file-upload.secondary")
+                        }</span
+                      >
+                      <span class="supports">${this.supports}</span>`
+                  : typeof this.value === "string"
+                    ? html`<div class="row">
                         <div class="value" @click=${this._openFilePicker}>
                           <ha-svg-icon
                             .path=${this.icon || mdiFileUpload}
                           ></ha-svg-icon>
-                          ${file.name} - ${bytesToString(file.size)}
+                          ${this.value}
                         </div>
                         <ha-icon-button
                           @click=${this._clearValue}
-                          .label=${this.deleteLabel ||
-                          localize("ui.common.delete")}
+                          .label=${this.deleteLabel || this._localize("ui.common.delete")}
                           .path=${mdiDelete}
                         ></ha-icon-button>
                       </div>`
-                  )}
-            <input
-              id="input"
-              type="file"
-              class="file"
-              .accept=${this.accept}
-              .multiple=${this.multiple}
-              @change=${this._handleFilePicked}
-          /></label>`}
+                    : (this.value instanceof FileList
+                        ? Array.from(this.value)
+                        : ensureArray(this.value)
+                      ).map(
+                        (file) =>
+                          html`<div class="row">
+                            <div class="value" @click=${this._openFilePicker}>
+                              <ha-svg-icon
+                                .path=${this.icon || mdiFileUpload}
+                              ></ha-svg-icon>
+                              ${file.name} - ${bytesToString(file.size)}
+                            </div>
+                            <ha-icon-button
+                              @click=${this._clearValue}
+                              .label=${
+                                this.deleteLabel ||
+                                this._localize("ui.common.delete")
+                              }
+                              .path=${mdiDelete}
+                            ></ha-icon-button>
+                          </div>`
+                      )
+              }
+              <input
+                id="input"
+                type="file"
+                class="file"
+                .accept=${this.accept}
+                .multiple=${this.multiple}
+                @change=${this._handleFilePicked}
+            /></label>`
+      }
     `;
   }
 
@@ -319,7 +355,7 @@ export class HaFileUpload extends LitElement {
       --mdc-button-outline-color: var(--primary-color);
       --ha-icon-button-size: 24px;
     }
-    mwc-linear-progress {
+    ha-progress-bar {
       width: 100%;
       padding: 8px 32px;
       box-sizing: border-box;

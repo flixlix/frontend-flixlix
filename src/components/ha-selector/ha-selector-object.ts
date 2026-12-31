@@ -4,28 +4,45 @@ import {
   mdiDragHorizontalVariant,
   mdiPencil,
 } from "@mdi/js";
+import deepClone from "deep-clone-simple";
+import type { HassEntityStates } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing, type PropertyValues } from "lit";
-import { customElement, property, query } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { ensureArray } from "../../common/array/ensure-array";
+import { renderColorBadge } from "../../common/color/render-color-badge";
+import { consume } from "../../common/decorators/consume";
 import { fireEvent } from "../../common/dom/fire_event";
+import {
+  formattersContext,
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../data/context";
 import type { ObjectSelector } from "../../data/selector";
-import { formatSelectorValue } from "../../data/selector/format_selector_value";
+import { computeObjectSelectorItemColor } from "../../data/selector/compute_object_selector_item_color";
+import {
+  formatSelectorValue,
+  type FormatSelectorValueOptions,
+} from "../../data/selector/format_selector_value";
 import { showFormDialog } from "../../dialogs/form/show-form-dialog";
-import type { HomeAssistant } from "../../types";
+import type {
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+  HomeAssistantRegistries,
+} from "../../types";
+import { computeInitialHaFormData } from "../ha-form/compute-initial-ha-form-data";
 import type { HaFormSchema } from "../ha-form/types";
 import "../ha-input-helper-text";
-import "../ha-md-list";
-import "../ha-md-list-item";
 import "../ha-sortable";
 import "../ha-yaml-editor";
+import "../item/ha-list-item-base";
+import "../list/ha-list-base";
 import type { HaYamlEditor } from "../ha-yaml-editor";
 import { deepEqual } from "../../common/util/deep-equal";
 
 @customElement("ha-selector-object")
 export class HaObjectSelector extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public selector!: ObjectSelector;
 
   @property() public value?: any;
@@ -41,8 +58,29 @@ export class HaObjectSelector extends LitElement {
   @property({ type: Boolean }) public required = true;
 
   @property({ attribute: false }) public localizeValue?: (
-    key: string
+    key: string,
+    values?: Record<string, string>
   ) => string;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: HomeAssistantRegistries;
+
+  @state()
+  @consume({ context: statesContext, subscribe: true })
+  private _states!: HassEntityStates;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: (formatters) => formatters?.formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
 
   @query("ha-yaml-editor", true) private _yamlEditor?: HaYamlEditor;
 
@@ -77,68 +115,100 @@ export class HaObjectSelector extends LitElement {
     return this.selector.object?.fields?.[schema.name]?.description || "";
   };
 
+  private _formatField(item: any, field: string): string {
+    const fields = this.selector.object!.fields!;
+    const value = formatSelectorValue(
+      this._formatOptions(
+        this._i18n,
+        this._registries,
+        this._states,
+        this._formatEntityName
+      ),
+      item[field],
+      fields[field]?.selector
+    );
+    const translationKey = this.selector.object!.translation_key;
+    if (!value || !this.localizeValue || !translationKey) {
+      return value;
+    }
+    return (
+      this.localizeValue(`${translationKey}.fields.${field}.overview_label`, {
+        value,
+      }) || value
+    );
+  }
+
   private _renderItem(item: any, index: number) {
-    const labelField =
-      this.selector.object!.label_field ||
-      Object.keys(this.selector.object!.fields!)[0];
+    const fields = this.selector.object!.fields!;
+    const preferredLabel = this.selector.object!.label_field;
+    const hasValidLabelField = preferredLabel && preferredLabel in fields;
 
-    const labelSelector = this.selector.object!.fields![labelField].selector;
-
-    const label = labelSelector
-      ? formatSelectorValue(this.hass, item[labelField], labelSelector)
-      : "";
+    const label = hasValidLabelField
+      ? this._formatField(item, preferredLabel!)
+      : Object.keys(fields)
+          .map((key) => this._formatField(item, key))
+          .filter(Boolean)
+          .join(" · ");
 
     let description = "";
 
     const descriptionField = this.selector.object!.description_field;
-    if (descriptionField) {
-      const descriptionSelector =
-        this.selector.object!.fields![descriptionField].selector;
-
-      description = descriptionSelector
-        ? formatSelectorValue(
-            this.hass,
-            item[descriptionField],
-            descriptionSelector
-          )
-        : "";
+    if (
+      descriptionField &&
+      descriptionField in fields &&
+      fields[descriptionField]?.selector
+    ) {
+      description = this._formatField(item, descriptionField);
     }
 
-    const reorderable = this.selector.object!.multiple || false;
+    const color = computeObjectSelectorItemColor(this.selector, item);
+
+    const reorderable = this._reorderable;
     const multiple = this.selector.object!.multiple || false;
     return html`
-      <ha-md-list-item class="item">
-        ${reorderable
-          ? html`
-              <ha-svg-icon
-                class="handle"
-                .path=${mdiDragHorizontalVariant}
-                slot="start"
-              ></ha-svg-icon>
-            `
-          : nothing}
+      <ha-list-item-base class="item">
+        ${
+          reorderable
+            ? html`
+                <ha-svg-icon
+                  class="handle"
+                  .path=${mdiDragHorizontalVariant}
+                  slot="start"
+                ></ha-svg-icon>
+              `
+            : nothing
+        }
+        ${
+          color
+            ? html`<span class="color" slot="start" aria-hidden="true">
+                ${renderColorBadge(color)}
+              </span>`
+            : nothing
+        }
         <div slot="headline" class="label">${label}</div>
-        ${description
-          ? html`<div slot="supporting-text" class="description">
-              ${description}
-            </div>`
-          : nothing}
+        ${
+          description
+            ? html`<div slot="supporting-text" class="description">
+                ${description}
+              </div>`
+            : nothing
+        }
         <ha-icon-button
           slot="end"
           .item=${item}
           .index=${index}
-          .label=${this.hass.localize("ui.common.edit")}
+          .label=${this._i18n.localize("ui.common.edit")}
           .path=${mdiPencil}
           @click=${this._editItem}
         ></ha-icon-button>
         <ha-icon-button
           slot="end"
           .index=${index}
-          .label=${this.hass.localize("ui.common.delete")}
+          .label=${this._i18n.localize("ui.common.delete")}
           .path=${multiple ? mdiDelete : mdiClose}
           @click=${this._deleteItem}
         ></ha-icon-button>
-      </ha-md-list-item>
+      </ha-list-item-base>
     `;
   }
 
@@ -150,16 +220,17 @@ export class HaObjectSelector extends LitElement {
           ${this.label ? html`<label>${this.label}</label>` : nothing}
           <div class="items-container">
             <ha-sortable
+              .disabled=${!this._reorderable}
               handle-selector=".handle"
               draggable-selector=".item"
               @item-moved=${this._itemMoved}
             >
-              <ha-md-list>
+              <ha-list-base>
                 ${items.map((item, index) => this._renderItem(item, index))}
-              </ha-md-list>
+              </ha-list-base>
             </ha-sortable>
             <ha-button appearance="filled" @click=${this._addItem}>
-              ${this.hass.localize("ui.common.add")}
+              ${this._i18n.localize("ui.common.add")}
             </ha-button>
           </div>
         `;
@@ -168,21 +239,22 @@ export class HaObjectSelector extends LitElement {
       return html`
         ${this.label ? html`<label>${this.label}</label>` : nothing}
         <div class="items-container">
-          ${this.value
-            ? html`<ha-md-list>
-                ${this._renderItem(this.value, 0)}
-              </ha-md-list>`
-            : html`
-                <ha-button appearance="filled" @click=${this._addItem}>
-                  ${this.hass.localize("ui.common.add")}
-                </ha-button>
-              `}
+          ${
+            this.value
+              ? html`<ha-list-base>
+                  ${this._renderItem(this.value, 0)}
+                </ha-list-base>`
+              : html`
+                  <ha-button appearance="filled" @click=${this._addItem}>
+                    ${this._i18n.localize("ui.common.add")}
+                  </ha-button>
+                `
+          }
         </div>
       `;
     }
 
     return html`<ha-yaml-editor
-        .hass=${this.hass}
         .readonly=${this.disabled}
         .label=${this.label}
         .required=${this.required}
@@ -190,12 +262,29 @@ export class HaObjectSelector extends LitElement {
         .defaultValue=${this.value}
         @value-changed=${this._handleChange}
       ></ha-yaml-editor>
-      ${this.helper
-        ? html`<ha-input-helper-text .disabled=${this.disabled}
-            >${this.helper}</ha-input-helper-text
-          >`
-        : ""} `;
+      ${
+        this.helper
+          ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
+          : ""
+      } `;
   }
+
+  private _formatOptions = memoizeOne(
+    (
+      i18n: HomeAssistantInternationalization,
+      registries: HomeAssistantRegistries,
+      states: HassEntityStates,
+      formatEntityName: HomeAssistantFormatters["formatEntityName"]
+    ): FormatSelectorValueOptions => ({
+      locale: i18n.locale,
+      localize: i18n.localize,
+      states,
+      devices: registries.devices,
+      areas: registries.areas,
+      floors: registries.floors,
+      formatEntityName,
+    })
+  );
 
   private _schema = memoizeOne((selector: ObjectSelector) => {
     if (!selector.object || !selector.object.fields) {
@@ -205,14 +294,24 @@ export class HaObjectSelector extends LitElement {
       name: key,
       selector: field.selector,
       required: field.required ?? false,
+      ...("default" in field
+        ? { default: field.default as HaFormSchema["default"] }
+        : {}),
     }));
   });
+
+  private get _reorderable(): boolean {
+    return (
+      (this.selector.object?.multiple ?? false) &&
+      this.selector.object?.reorder !== false
+    );
+  }
 
   private _itemMoved(ev) {
     ev.stopPropagation();
     const newIndex = ev.detail.newIndex;
     const oldIndex = ev.detail.oldIndex;
-    if (!this.selector.object!.multiple) {
+    if (!this._reorderable) {
       return;
     }
     const newValue = ensureArray(this.value ?? []).concat();
@@ -224,13 +323,25 @@ export class HaObjectSelector extends LitElement {
   private async _addItem(ev) {
     ev.stopPropagation();
 
+    const schema = this._schema(this.selector);
+    const data = {
+      ...computeInitialHaFormData(schema, {
+        skipUnsupportedSelectors: true,
+      }),
+      ...Object.fromEntries(
+        schema
+          .filter((field) => "default" in field)
+          .map((field) => [field.name, deepClone(field.default)])
+      ),
+    };
+
     const newItem = await showFormDialog(this, {
-      title: this.hass.localize("ui.common.add"),
-      schema: this._schema(this.selector),
-      data: {},
+      title: this._i18n.localize("ui.common.add"),
+      schema,
+      data,
       computeLabel: this._computeLabel,
       computeHelper: this._computeHelper,
-      submitText: this.hass.localize("ui.common.add"),
+      submitText: this._i18n.localize("ui.common.add"),
     });
 
     if (newItem === null) {
@@ -253,12 +364,12 @@ export class HaObjectSelector extends LitElement {
     const index = ev.currentTarget.index;
 
     const updatedItem = await showFormDialog(this, {
-      title: this.hass.localize("ui.common.edit"),
+      title: this._i18n.localize("ui.common.edit"),
       schema: this._schema(this.selector),
       data: item,
       computeLabel: this._computeLabel,
       computeHelper: this._computeHelper,
-      submitText: this.hass.localize("ui.common.save"),
+      submitText: this._i18n.localize("ui.common.save"),
     });
 
     if (updatedItem === null) {
@@ -280,7 +391,7 @@ export class HaObjectSelector extends LitElement {
     const index = ev.currentTarget.index;
 
     if (!this.selector.object!.multiple) {
-      fireEvent(this, "value-changed", { value: undefined });
+      fireEvent(this, "value-changed", { value: "" });
       return;
     }
 
@@ -289,7 +400,7 @@ export class HaObjectSelector extends LitElement {
     fireEvent(this, "value-changed", { value: newValue });
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
     if (
       changedProps.has("value") &&
@@ -318,31 +429,36 @@ export class HaObjectSelector extends LitElement {
   static get styles() {
     return [
       css`
-        ha-md-list {
-          gap: var(--ha-space-2);
+        ha-list-base {
+          --ha-list-gap: var(--ha-space-2);
+          --ha-list-padding: var(--ha-space-2) 0;
         }
-        ha-md-list-item {
+        ha-list-item-base {
           border: 1px solid var(--divider-color);
           border-radius: var(--ha-border-radius-md);
-          --ha-md-list-item-gap: 0;
-          --md-list-item-top-space: 0;
-          --md-list-item-bottom-space: 0;
-          --md-list-item-leading-space: 12px;
-          --md-list-item-trailing-space: 4px;
-          --md-list-item-two-line-container-height: 48px;
-          --md-list-item-one-line-container-height: 48px;
+          --ha-row-item-gap: 0;
+          --ha-row-item-padding-block: 0;
+          --ha-row-item-padding-inline: var(--ha-space-3) var(--ha-space-1);
+        }
+        ha-list-item-base::part(start),
+        ha-list-item-base::part(end) {
+          color: var(--ha-color-text-secondary);
         }
         .handle {
           cursor: move;
           padding: 8px;
           margin-inline-start: -8px;
         }
+        .color {
+          display: flex;
+          margin-inline-end: var(--ha-space-3);
+        }
         label {
           margin-bottom: 8px;
           display: block;
         }
-        ha-md-list-item .label,
-        ha-md-list-item .description {
+        ha-list-item-base .label,
+        ha-list-item-base .description {
           text-overflow: ellipsis;
           overflow: hidden;
           white-space: nowrap;

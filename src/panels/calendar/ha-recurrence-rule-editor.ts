@@ -1,19 +1,32 @@
 import { TZDate } from "@date-fns/tz";
+import type { HassConfig } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import type { ByWeekday, Options, WeekdayStr } from "rrule";
 import { RRule, Weekday } from "rrule";
 import { formatDate, formatTime } from "../../common/datetime/calc_date";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { firstWeekdayIndex } from "../../common/datetime/first_weekday";
-import type { LocalizeKeys } from "../../common/translations/localize";
+import type {
+  HASSDomCurrentTargetEvent,
+  HASSDomTargetEvent,
+} from "../../common/dom/fire_event";
+import type {
+  LocalizeFunc,
+  LocalizeKeys,
+} from "../../common/translations/localize";
 import "../../components/chips/ha-chip-set";
 import "../../components/chips/ha-filter-chip";
+import type { HaFilterChip } from "../../components/chips/ha-filter-chip";
 import "../../components/ha-date-input";
 import "../../components/ha-select";
 import type { HaSelectSelectEvent } from "../../components/ha-select";
 import "../../components/input/ha-input";
-import type { HomeAssistant } from "../../types";
+import type { HaInput } from "../../components/input/ha-input";
+import { configContext } from "../../data/context";
+import type { HomeAssistant, ValueChangedEvent } from "../../types";
 import type {
   MonthlyRepeatItem,
   RepeatEnd,
@@ -34,8 +47,6 @@ import {
 
 @customElement("ha-recurrence-rule-editor")
 export class RecurrenceRuleEditor extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public disabled = false;
 
   @property() public value = "";
@@ -47,6 +58,16 @@ export class RecurrenceRuleEditor extends LitElement {
   @property({ attribute: false }) public locale!: HomeAssistant["locale"];
 
   @property() public timezone?: string;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _config!: HassConfig;
 
   @state() private _computedRRule = "";
 
@@ -82,10 +103,26 @@ export class RecurrenceRuleEditor extends LitElement {
     }
 
     if (changedProps.has("dtstart") || changedProps.has("_interval")) {
-      this._monthlyRepeatItems = this.dtstart
-        ? getMonthlyRepeatItems(this.hass, this._interval, this.dtstart)
-        : [];
       this._computeWeekday();
+    }
+
+    if (
+      changedProps.has("dtstart") ||
+      changedProps.has("_interval") ||
+      changedProps.has("_localize") ||
+      changedProps.has("locale") ||
+      changedProps.has("_config")
+    ) {
+      this._monthlyRepeatItems =
+        this.dtstart && this._config
+          ? getMonthlyRepeatItems(
+              this._localize,
+              this.locale,
+              this._config,
+              this._interval,
+              this.dtstart
+            )
+          : [];
     }
 
     if (
@@ -169,13 +206,13 @@ export class RecurrenceRuleEditor extends LitElement {
     return html`
       <ha-select
         id="freq"
-        label=${this.hass.localize("ui.components.calendar.event.repeat.label")}
+        label=${this._localize("ui.components.calendar.event.repeat.label")}
         @selected=${this._onRepeatSelected}
         .value=${this._freq}
         .options=${["none", "yearly", "monthly", "weekly", "daily"].map(
           (freq) => ({
             value: freq,
-            label: this.hass.localize(
+            label: this._localize(
               `ui.components.calendar.event.repeat.freq.${freq}` as LocalizeKeys
             ),
           })
@@ -187,17 +224,19 @@ export class RecurrenceRuleEditor extends LitElement {
   renderMonthly() {
     return html`
       ${this.renderInterval()}
-      ${this._monthlyRepeatItems.length > 0
-        ? html`<ha-select
-            id="monthly"
-            label=${this.hass.localize(
-              "ui.components.calendar.event.repeat.monthly.label"
-            )}
-            @selected=${this._onMonthlyDetailSelected}
-            .value=${this._monthlyRepeat || this._monthlyRepeatItems[0]?.value}
-            .options=${this._monthlyRepeatItems}
-          ></ha-select>`
-        : nothing}
+      ${
+        this._monthlyRepeatItems.length > 0
+          ? html`<ha-select
+              id="monthly"
+              label=${this._localize(
+                "ui.components.calendar.event.repeat.monthly.label"
+              )}
+              @selected=${this._onMonthlyDetailSelected}
+              .value=${this._monthlyRepeat || this._monthlyRepeatItems[0]?.value}
+              .options=${this._monthlyRepeatItems}
+            ></ha-select>`
+          : nothing
+      }
     `;
   }
 
@@ -212,7 +251,7 @@ export class RecurrenceRuleEditor extends LitElement {
               .value=${item}
               .selected=${this._weekday.has(item)}
               @click=${this._onWeekdayToggle}
-              .label=${this.hass.localize(
+              .label=${this._localize(
                 `ui.components.calendar.event.repeat.weekly.weekday.${
                   item.toLowerCase() as Lowercase<WeekdayStr>
                 }`
@@ -233,7 +272,7 @@ export class RecurrenceRuleEditor extends LitElement {
     return html`
       <ha-input
         id="interval"
-        label=${this.hass.localize(
+        label=${this._localize(
           "ui.components.calendar.event.repeat.interval.label"
         )}
         type="number"
@@ -242,9 +281,10 @@ export class RecurrenceRuleEditor extends LitElement {
         @change=${this._onIntervalChange}
       >
         <span slot="end">
-          ${this.hass.localize(
-            `ui.components.calendar.event.repeat.interval.${this
-              ._freq!}` as LocalizeKeys
+          ${this._localize(
+            `ui.components.calendar.event.repeat.interval.${
+              this._freq!
+            }` as LocalizeKeys
           )}
         </span>
       </ha-input>
@@ -255,52 +295,54 @@ export class RecurrenceRuleEditor extends LitElement {
     return html`
       <ha-select
         id="end"
-        label=${this.hass.localize(
-          "ui.components.calendar.event.repeat.end.label"
-        )}
+        label=${this._localize("ui.components.calendar.event.repeat.end.label")}
         .value=${this._end}
         @selected=${this._onEndSelected}
         .options=${["never", "after", "on"].map((end) => ({
           value: end,
-          label: this.hass.localize(
+          label: this._localize(
             `ui.components.calendar.event.repeat.end.${end as RepeatEnd}`
           ),
         }))}
       >
       </ha-select>
-      ${this._end === "after"
-        ? html`
-            <ha-input
-              id="after"
-              label=${this.hass.localize(
-                "ui.components.calendar.event.repeat.end_after.label"
-              )}
-              type="number"
-              min="1"
-              .value=${this._count!}
-              @change=${this._onCountChange}
-            >
-              <span slot="end">
-                ${this.hass.localize(
-                  "ui.components.calendar.event.repeat.end_after.ocurrences"
+      ${
+        this._end === "after"
+          ? html`
+              <ha-input
+                id="after"
+                label=${this._localize(
+                  "ui.components.calendar.event.repeat.end_after.label"
                 )}
-              </span>
-            </ha-input>
-          `
-        : nothing}
-      ${this._end === "on"
-        ? html`
-            <ha-date-input
-              id="on"
-              label=${this.hass.localize(
-                "ui.components.calendar.event.repeat.end_on.label"
-              )}
-              .locale=${this.locale}
-              .value=${formatDate(this._untilDay!, this.timezone!)}
-              @value-changed=${this._onUntilChange}
-            ></ha-date-input>
-          `
-        : nothing}
+                type="number"
+                min="1"
+                .value=${this._count!}
+                @change=${this._onCountChange}
+              >
+                <span slot="end">
+                  ${this._localize(
+                    "ui.components.calendar.event.repeat.end_after.ocurrences"
+                  )}
+                </span>
+              </ha-input>
+            `
+          : nothing
+      }
+      ${
+        this._end === "on"
+          ? html`
+              <ha-date-input
+                id="on"
+                label=${this._localize(
+                  "ui.components.calendar.event.repeat.end_on.label"
+                )}
+                .locale=${this.locale}
+                .value=${formatDate(this._untilDay!, this.timezone!)}
+                @value-changed=${this._onUntilChange}
+              ></ha-date-input>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -314,8 +356,8 @@ export class RecurrenceRuleEditor extends LitElement {
     `;
   }
 
-  private _onIntervalChange(e: Event) {
-    this._interval = (e.target! as any).value;
+  private _onIntervalChange(e: HASSDomTargetEvent<HaInput>) {
+    this._interval = Number(e.target.value);
   }
 
   private _onRepeatSelected(e: HaSelectSelectEvent<RepeatFrequency>) {
@@ -344,9 +386,12 @@ export class RecurrenceRuleEditor extends LitElement {
     this._monthday = selectedItem.bymonthday;
   }
 
-  private _onWeekdayToggle(e: MouseEvent) {
-    const target = e.currentTarget as any;
-    const value = target.value as WeekdayStr;
+  private _onWeekdayToggle(
+    e: MouseEvent &
+      HASSDomCurrentTargetEvent<HaFilterChip & { value: WeekdayStr }>
+  ) {
+    const target = e.currentTarget;
+    const value = target.value;
     if (this._weekday.has(value)) {
       this._weekday.delete(value);
     } else {
@@ -378,11 +423,11 @@ export class RecurrenceRuleEditor extends LitElement {
     e.stopPropagation();
   }
 
-  private _onCountChange(e: Event) {
-    this._count = (e.target! as any).value;
+  private _onCountChange(e: HASSDomTargetEvent<HaInput>) {
+    this._count = Number(e.target.value);
   }
 
-  private _onUntilChange(e: CustomEvent) {
+  private _onUntilChange(e: ValueChangedEvent<string>) {
     e.stopPropagation();
     this._untilDay = new Date(
       new TZDate(e.detail.value + "T00:00:00", this.timezone).getTime()
@@ -429,7 +474,7 @@ export class RecurrenceRuleEditor extends LitElement {
       );
       // rrule.js can't compute some UNTIL variations so we compute that ourself. Must be
       // in the same format as dtstart.
-      let newUntilValue;
+      let newUntilValue: string;
       if (this.allDay) {
         // For all-day events, only use the date part
         newUntilValue = until.toISOString().split("T")[0].replace(/-/g, "");

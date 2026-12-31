@@ -1,70 +1,54 @@
 import { LitElement, html } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../../../common/translations/localize";
 import "../../../../../../components/ha-icon-next";
-import "../../../../../../components/ha-md-list-item";
-import "../../../../../../components/ha-md-list";
-import type { HomeAssistant } from "../../../../../../types";
+import "../../../../../../components/item/ha-list-item-button";
+import "../../../../../../components/list/ha-list-base";
 import { sharedStyles } from "./matter-add-device-shared-styles";
 
 @customElement("matter-add-device-main")
 class MatterAddDeviceMain extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   render() {
     return html`
       <div class="content">
         <p class="text">
-          ${this.hass.localize(`ui.dialogs.matter-add-device.main.question`)}
+          ${this._localize(`ui.dialogs.matter-add-device.main.question`)}
         </p>
       </div>
-      <ha-md-list>
-        <ha-md-list-item
-          interactive
-          type="button"
-          .step=${"new"}
-          @click=${this._onItemClick}
-          @keydown=${this._onItemClick}
-        >
+      <ha-list-base>
+        <ha-list-item-button .step=${"new"} @click=${this._onItemClick}>
           <span slot="headline">
-            ${this.hass.localize(
-              `ui.dialogs.matter-add-device.main.answer_new`
-            )}
+            ${this._localize(`ui.dialogs.matter-add-device.main.answer_new`)}
           </span>
           <span slot="supporting-text">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.dialogs.matter-add-device.main.answer_new_description`
             )}
           </span>
           <ha-icon-next slot="end"></ha-icon-next>
-        </ha-md-list-item>
-        <ha-md-list-item
-          interactive
-          type="button"
-          .step=${"existing"}
-          @click=${this._onItemClick}
-          @keydown=${this._onItemClick}
-        >
+        </ha-list-item-button>
+        <ha-list-item-button .step=${"existing"} @click=${this._onItemClick}>
           <span slot="headline">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.dialogs.matter-add-device.main.answer_existing`
             )}
           </span>
           <span slot="supporting-text">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.dialogs.matter-add-device.main.answer_existing_description`
             )}
           </span>
           <ha-icon-next slot="end"></ha-icon-next>
-        </ha-md-list-item>
-      </ha-md-list>
+        </ha-list-item-button>
+      </ha-list-base>
     `;
   }
 
   private _onItemClick(ev) {
-    if (ev.type === "keydown" && ev.key !== "Enter" && ev.key !== " ") {
-      return;
-    }
     const item = ev.currentTarget as any;
     const step = item.step as "new" | "existing";
     fireEvent(this, "step-selected", { step });

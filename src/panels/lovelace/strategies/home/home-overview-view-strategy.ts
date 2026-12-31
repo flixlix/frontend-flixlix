@@ -2,13 +2,17 @@ import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
 import { getAreasFloorHierarchy } from "../../../../common/areas/areas-floor-hierarchy";
 import { isComponentLoaded } from "../../../../common/config/is_component_loaded";
+import { getEntityContext } from "../../../../common/entity/context/get_entity_context";
 import {
   findEntities,
   generateEntityFilter,
 } from "../../../../common/entity/entity_filter";
 import { floorDefaultIcon } from "../../../../components/ha-floor-icon";
 import type { AreaRegistryEntry } from "../../../../data/area/area_registry";
-import { getEnergyPreferences } from "../../../../data/energy";
+import type { EnergyPreferences } from "../../../../data/energy";
+import { getEnergyPreferences, isGridSource } from "../../../../data/energy";
+import { getHomeBatteryStateOfChargeEntities } from "../../../../data/energy-battery";
+import type { SecurityAlertEntityConfig } from "../../../../data/frontend";
 import type { LovelaceCardConfig } from "../../../../data/lovelace/config/card";
 import type {
   LovelaceSectionConfig,
@@ -16,30 +20,81 @@ import type {
   LovelaceStrategySectionConfig,
 } from "../../../../data/lovelace/config/section";
 import type { LovelaceViewConfig } from "../../../../data/lovelace/config/view";
+import type { ShortcutItem } from "../../../../data/home_shortcuts";
+import { resolveShortcutItems } from "../../../../data/home_shortcuts";
 import type { HomeAssistant } from "../../../../types";
+import { hasClimateEntities } from "../../../climate/strategies/climate-view-strategy";
 import type {
   AreaCardConfig,
+  ConditionalCardConfig,
   DiscoveredDevicesCardConfig,
   EmptyStateCardConfig,
+  HeadingCardConfig,
   HomeSummaryCard,
   MarkdownCardConfig,
   RepairsCardConfig,
+  ShortcutCardConfig,
   TileCardConfig,
   UpdatesCardConfig,
 } from "../../cards/types";
 import {
+  computeFavoriteCardConfig,
+  computeFavoriteCardsSize,
+} from "../helpers/favorite-cards";
+import { findLightEntities } from "../../../light/strategies/light-view-strategy";
+import { findMaintenanceEntities } from "../../../maintenance/strategies/maintenance-view-strategy";
+import {
+  computeDefaultSecurityAlertVisibility,
+  filterSecurityAlertEntities,
+} from "../../../security/strategies/security-alerts";
+import { findSecurityEntities } from "../../../security/strategies/security-view-strategy";
+import {
   LARGE_SCREEN_CONDITION,
   SMALL_SCREEN_CONDITION,
-} from "../helpers/screen-conditions";
-import type { CommonControlSectionStrategyConfig } from "../usage_prediction/common-controls-section-strategy";
+} from "../helpers/view-columns-conditions";
+import type { LovelaceStrategyDependency } from "../types";
+import type { CommonControlsSectionStrategyConfig } from "../usage_prediction/common-controls-section-strategy";
+import { generateLovelaceSectionStrategy } from "../get-strategy";
 import { HOME_SUMMARIES_FILTERS } from "./helpers/home-summaries";
 import { OTHER_DEVICES_FILTERS } from "./helpers/other-devices-filters";
 
 export interface HomeOverviewViewStrategyConfig {
   type: "home-overview";
+  alert_entities?: SecurityAlertEntityConfig[];
+  maintenance_hidden_entities?: string[];
+  climate_hidden_entities?: string[];
+  light_hidden_entities?: string[];
+  security_hidden_entities?: string[];
   favorite_entities?: string[];
   home_panel?: boolean;
+  hide_welcome_message?: boolean;
+  hide_suggested_entities?: boolean;
+  shortcuts?: ShortcutItem[];
 }
+
+const energyPreferencesPromises = new WeakMap<
+  HomeAssistant["connection"],
+  Promise<EnergyPreferences | undefined>
+>();
+
+export const preloadHomeEnergyPreferences = (
+  config: HomeAssistant["config"],
+  connection: HomeAssistant["connection"],
+  callWS: HomeAssistant["callWS"]
+) => {
+  if (!isComponentLoaded(config, "energy")) {
+    return Promise.resolve(undefined);
+  }
+
+  const existing = energyPreferencesPromises.get(connection);
+  if (existing) {
+    return existing;
+  }
+
+  const request = getEnergyPreferences(callWS).catch(() => undefined);
+  energyPreferencesPromises.set(connection, request);
+  return request;
+};
 
 const computeAreaCard = (
   areaId: string,
@@ -72,6 +127,14 @@ const computeAreaCard = (
 
 @customElement("home-overview-view-strategy")
 export class HomeOverviewViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [
+    "entities",
+    "devices",
+    "areas",
+    "floors",
+    "panels",
+  ];
+
   static async generate(
     config: HomeOverviewViewStrategyConfig,
     hass: HomeAssistant
@@ -88,10 +151,41 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
     const allEntities = Object.keys(hass.states);
 
     const otherDevicesFilters = OTHER_DEVICES_FILTERS.map((filter) =>
-      generateEntityFilter(hass, filter)
+      generateEntityFilter(
+        hass.states,
+        hass.entities,
+        hass.devices,
+        hass.areas,
+        hass.floors,
+        filter
+      )
     );
 
-    const entitiesWithoutAreas = findEntities(allEntities, otherDevicesFilters);
+    const primaryFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        entity_category: "none",
+      }
+    );
+
+    // Only show the devices tile if the other devices view has content: it
+    // only renders area-less primary entities that belong to a device.
+    const hasOtherDevices = allEntities.some(
+      (entityId) =>
+        otherDevicesFilters.some((filter) => filter(entityId)) &&
+        primaryFilter(entityId) &&
+        !!getEntityContext(
+          hass.states[entityId],
+          hass.entities,
+          hass.devices,
+          hass.areas,
+          hass.floors
+        ).device
+    );
 
     const floorsSections: LovelaceSectionConfig[] = [];
     for (const floorStructure of home.floors) {
@@ -124,13 +218,13 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
       }
     }
 
-    if (home.areas.length > 0 || entitiesWithoutAreas.length > 0) {
+    if (home.areas.length > 0 || hasOtherDevices) {
       const cards: LovelaceCardConfig[] = [];
       for (const areaId of home.areas) {
         cards.push(computeAreaCard(areaId, hass));
       }
 
-      if (entitiesWithoutAreas.length > 0) {
+      if (hasOtherDevices) {
         cards.push({
           type: "tile",
           entity: "zone.home", // zone entity to represent unassigned area as it always exists
@@ -185,74 +279,232 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
     const favoriteEntities = (config.favorite_entities || []).filter(
       (entityId) => hass.states[entityId] !== undefined
     );
-    const maxCommonControls = Math.max(8, favoriteEntities.length);
+    const maxCommonControls = Math.max(
+      8,
+      computeFavoriteCardsSize(favoriteEntities)
+    );
 
-    const favoritesSection = {
-      strategy: {
-        type: "common-controls",
-        limit: maxCommonControls,
-        include_entities: favoriteEntities,
-        hide_empty: true,
-        heading: {
-          type: "heading",
-          heading: hass.localize("ui.panel.lovelace.strategy.home.favorites"),
-          heading_style: "title",
-          visibility: [LARGE_SCREEN_CONDITION],
-          grid_options: {
-            rows: "auto", // Compact style
-          },
-        },
-      } satisfies CommonControlSectionStrategyConfig,
-      column_span: maxColumns,
-    } as LovelaceStrategySectionConfig;
+    const favoritesHeadingCard: HeadingCardConfig = {
+      type: "heading",
+      heading: hass.localize("ui.panel.lovelace.strategy.home.favorites"),
+      heading_style: "title",
+      visibility: [LARGE_SCREEN_CONDITION],
+      grid_options: {
+        rows: "auto",
+      },
+    };
+
+    let favoritesSection: LovelaceSectionRawConfig | undefined;
+    if (!config.hide_suggested_entities) {
+      const generatedFavoritesSection = await generateLovelaceSectionStrategy(
+        {
+          strategy: {
+            type: "common-controls",
+            limit: maxCommonControls,
+            include_entities: favoriteEntities,
+            hide_empty: true,
+            heading: favoritesHeadingCard,
+          } satisfies CommonControlsSectionStrategyConfig,
+          column_span: maxColumns,
+        } satisfies LovelaceStrategySectionConfig,
+        hass
+      );
+      if (!generatedFavoritesSection.disabled) {
+        favoritesSection = {
+          ...generatedFavoritesSection,
+          column_span: maxColumns,
+        };
+      }
+    } else if (favoriteEntities.length > 0) {
+      favoritesSection = {
+        type: "grid",
+        column_span: maxColumns,
+        cards: [
+          favoritesHeadingCard,
+          ...favoriteEntities.map(computeFavoriteCardConfig),
+        ],
+      };
+    }
 
     const mediaPlayerFilter = HOME_SUMMARIES_FILTERS.media_players.map(
-      (filter) => generateEntityFilter(hass, filter)
+      (filter) =>
+        generateEntityFilter(
+          hass.states,
+          hass.entities,
+          hass.devices,
+          hass.areas,
+          hass.floors,
+          filter
+        )
     );
 
-    const lightsFilters = HOME_SUMMARIES_FILTERS.light.map((filter) =>
-      generateEntityFilter(hass, filter)
+    const energyPrefs = await preloadHomeEnergyPreferences(
+      hass.config,
+      hass.connection,
+      hass.callWS
     );
-
-    const climateFilters = HOME_SUMMARIES_FILTERS.climate.map((filter) =>
-      generateEntityFilter(hass, filter)
-    );
-
-    const securityFilters = HOME_SUMMARIES_FILTERS.security.map((filter) =>
-      generateEntityFilter(hass, filter)
-    );
+    energyPreferencesPromises.delete(hass.connection);
 
     const hasLights =
-      hass.panels.light && findEntities(allEntities, lightsFilters).length > 0;
+      hass.panels.light &&
+      findLightEntities(hass, config.light_hidden_entities).length > 0;
     const hasMediaPlayers =
       findEntities(allEntities, mediaPlayerFilter).length > 0;
     const hasClimate =
       hass.panels.climate &&
-      findEntities(allEntities, climateFilters).length > 0;
+      hasClimateEntities(hass, config.climate_hidden_entities);
     const hasSecurity =
       hass.panels.security &&
-      findEntities(allEntities, securityFilters).length > 0;
+      findSecurityEntities(hass, config.security_hidden_entities).length > 0;
+    const hasMaintenance =
+      hass.panels.maintenance &&
+      findMaintenanceEntities(
+        hass,
+        getHomeBatteryStateOfChargeEntities(energyPrefs),
+        config.maintenance_hidden_entities
+      ).length > 0;
 
-    const weatherFilter = generateEntityFilter(hass, {
-      domain: "weather",
-      entity_category: "none",
-    });
+    const alertEntities = config.alert_entities ?? [];
+    const potentialAlertEntities = alertEntities.filter(
+      (alertEntity) => alertEntity.severity !== "warning"
+    );
+    const alertSeverityEntities = filterSecurityAlertEntities(
+      potentialAlertEntities,
+      hass,
+      "alert"
+    );
+    const alertActiveConditions = alertSeverityEntities.map((alertEntity) => ({
+      condition: "and" as const,
+      conditions: computeDefaultSecurityAlertVisibility(alertEntity.entity),
+    }));
+
+    const weatherFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        domain: "weather",
+        entity_category: "none",
+      }
+    );
 
     const weatherEntity = Object.keys(hass.states)
       .filter(weatherFilter)
       .sort()[0];
 
-    const energyPrefs = isComponentLoaded(hass, "energy")
-      ? // It raises if not configured, just swallow that.
-        await getEnergyPreferences(hass).catch(() => undefined)
-      : undefined;
-
     const hasEnergy =
       hass.panels.energy &&
-      (energyPrefs?.energy_sources.some(
-        (source) => source.type === "grid" && !!source.stat_energy_from
+      (energyPrefs?.sources.some(
+        (source) => isGridSource(source) && !!source.stat_energy_from
       ) ??
         false);
+
+    const summaryCardBuilders: Record<
+      string,
+      () => LovelaceCardConfig | undefined
+    > = {
+      light: () =>
+        hasLights
+          ? ({
+              type: "home-summary",
+              summary: "light",
+              hidden_entities: config.light_hidden_entities?.length
+                ? config.light_hidden_entities
+                : undefined,
+              tap_action: {
+                action: "navigate",
+                navigation_path: "/light?historyBack=1",
+              },
+            } satisfies HomeSummaryCard)
+          : undefined,
+      climate: () =>
+        hasClimate
+          ? ({
+              type: "home-summary",
+              summary: "climate",
+              hidden_entities: config.climate_hidden_entities?.length
+                ? config.climate_hidden_entities
+                : undefined,
+              tap_action: {
+                action: "navigate",
+                navigation_path: "/climate?historyBack=1",
+              },
+            } satisfies HomeSummaryCard)
+          : undefined,
+      security: () => {
+        if (!hasSecurity) {
+          return undefined;
+        }
+        const card: HomeSummaryCard = {
+          type: "home-summary",
+          summary: "security",
+          hidden_entities: config.security_hidden_entities?.length
+            ? config.security_hidden_entities
+            : undefined,
+          tap_action: {
+            action: "navigate",
+            navigation_path: "/security?historyBack=1",
+          },
+        };
+        if (alertEntities.length) {
+          card.alert_entities = alertEntities;
+        }
+        return card;
+      },
+      media_players: () =>
+        hasMediaPlayers
+          ? ({
+              type: "home-summary",
+              summary: "media_players",
+              tap_action: {
+                action: "navigate",
+                navigation_path: "media-players",
+              },
+            } satisfies HomeSummaryCard)
+          : undefined,
+      maintenance: () =>
+        hasMaintenance
+          ? ({
+              type: "home-summary",
+              summary: "maintenance",
+              hidden_entities: config.maintenance_hidden_entities?.length
+                ? config.maintenance_hidden_entities
+                : undefined,
+              tap_action: {
+                action: "navigate",
+                navigation_path: config.home_panel
+                  ? "/maintenance?historyBack=1&backPath=/home"
+                  : "/maintenance?historyBack=1",
+              },
+            } satisfies HomeSummaryCard)
+          : undefined,
+      weather: () =>
+        weatherEntity
+          ? ({
+              type: "tile",
+              entity: weatherEntity,
+              name: hass.localize(
+                "ui.panel.lovelace.strategy.home.summary_list.weather"
+              ),
+              state_content: ["temperature", "state"],
+            } satisfies TileCardConfig)
+          : undefined,
+      energy: () =>
+        hasEnergy
+          ? ({
+              type: "home-summary",
+              summary: "energy",
+              tap_action: {
+                action: "navigate",
+                navigation_path: config.home_panel
+                  ? "/energy?historyBack=1&backPath=/home"
+                  : "/energy?historyBack=1",
+              },
+            } satisfies HomeSummaryCard)
+          : undefined,
+    };
 
     // Build summary cards (used in both mobile section and sidebar)
     const summaryCards: LovelaceCardConfig[] = [
@@ -279,63 +531,27 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
         type: "discovered-devices",
         hide_empty: true,
       } satisfies DiscoveredDevicesCardConfig,
-      hasLights &&
-        ({
-          type: "home-summary",
-          summary: "light",
-          tap_action: {
-            action: "navigate",
-            navigation_path: "/light?historyBack=1",
-          },
-        } satisfies HomeSummaryCard),
-      hasClimate &&
-        ({
-          type: "home-summary",
-          summary: "climate",
-          tap_action: {
-            action: "navigate",
-            navigation_path: "/climate?historyBack=1",
-          },
-        } satisfies HomeSummaryCard),
-      hasSecurity &&
-        ({
-          type: "home-summary",
-          summary: "security",
-          tap_action: {
-            action: "navigate",
-            navigation_path: "/security?historyBack=1",
-          },
-        } satisfies HomeSummaryCard),
-      hasMediaPlayers &&
-        ({
-          type: "home-summary",
-          summary: "media_players",
-          tap_action: {
-            action: "navigate",
-            navigation_path: "media-players",
-          },
-        } satisfies HomeSummaryCard),
-      weatherEntity &&
-        ({
-          type: "tile",
-          entity: weatherEntity,
-          name: hass.localize(
-            "ui.panel.lovelace.strategy.home.summary_list.weather"
-          ),
-          state_content: ["temperature", "state"],
-        } satisfies TileCardConfig),
-      hasEnergy &&
-        ({
-          type: "home-summary",
-          summary: "energy",
-          tap_action: {
-            action: "navigate",
-            navigation_path: config.home_panel
-              ? "/energy?historyBack=1&backPath=/home"
-              : "/energy?historyBack=1",
-          },
-        } satisfies HomeSummaryCard),
-    ].filter(Boolean) as LovelaceCardConfig[];
+    ];
+
+    for (const item of resolveShortcutItems(config.shortcuts)) {
+      if (item.type === "summary") {
+        if (item.hidden) continue;
+        const card = summaryCardBuilders[item.key]?.();
+        if (card) summaryCards.push(card);
+      } else {
+        summaryCards.push({
+          type: "shortcut",
+          label: item.label,
+          icon: item.icon,
+          color: item.color,
+          tap_action: { action: "navigate", navigation_path: item.path },
+        } satisfies ShortcutCardConfig);
+      }
+    }
+
+    const hasVisibleSummaryCards = summaryCards.some(
+      (card) => !("hide_empty" in card && card.hide_empty)
+    );
 
     // Build summary cards for sidebar (full width: columns 12)
     const sidebarSummaryCards = summaryCards.map((card) => ({
@@ -357,6 +573,29 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
       heading_style: "title",
     };
 
+    const alertsCard: HomeSummaryCard | undefined =
+      potentialAlertEntities.length
+        ? ({
+            type: "home-summary",
+            summary: "alerts",
+            alert_entities: potentialAlertEntities,
+            hide_empty: true,
+            tap_action: {
+              action: "navigate",
+              navigation_path: "/security?historyBack=1",
+            },
+          } satisfies HomeSummaryCard)
+        : undefined;
+
+    const mobileAlertsSection: LovelaceSectionConfig | undefined = alertsCard
+      ? {
+          type: "grid",
+          column_span: maxColumns,
+          visibility: [SMALL_SCREEN_CONDITION],
+          cards: [{ ...alertsCard, grid_options: { columns: 6 } }],
+        }
+      : undefined;
+
     // Mobile summary section (visible on small screens only)
     const mobileSummarySection: LovelaceSectionConfig | undefined =
       mobileSummaryCards.length > 0
@@ -370,7 +609,7 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
 
     // Sidebar section
     const sidebarSection: LovelaceSectionConfig | undefined =
-      sidebarSummaryCards.length > 0
+      sidebarSummaryCards.length > 0 || alertsCard
         ? {
             type: "grid",
             cards: [
@@ -378,90 +617,124 @@ export class HomeOverviewViewStrategy extends ReactiveElement {
                 ...summaryHeadingCard,
                 grid_options: { rows: "auto" }, // Compact style
               },
+              ...(alertsCard
+                ? [{ ...alertsCard, grid_options: { columns: 12 } }]
+                : []),
               ...sidebarSummaryCards,
             ],
           }
         : undefined;
 
+    const emptyStateCard = {
+      type: "empty-state",
+      icon: "mdi:home-assistant",
+      content_only: true,
+      title: hass.localize("ui.panel.lovelace.strategy.home.welcome_title"),
+      content: hass.localize("ui.panel.lovelace.strategy.home.welcome_content"),
+      ...(config.home_panel && hass.user?.is_admin
+        ? {
+            buttons: [
+              {
+                icon: "mdi:plus",
+                text: hass.localize(
+                  "ui.panel.lovelace.strategy.home.welcome_add_device"
+                ),
+                appearance: "filled" as const,
+                variant: "brand" as const,
+                tap_action: {
+                  action: "fire-dom-event" as const,
+                  home_panel: {
+                    type: "add_integration",
+                  },
+                },
+              },
+              {
+                icon: "mdi:home-edit",
+                text: hass.localize(
+                  "ui.panel.lovelace.strategy.home.welcome_edit_areas"
+                ),
+                appearance: "plain" as const,
+                variant: "brand" as const,
+                tap_action: {
+                  action: "navigate" as const,
+                  navigation_path: "/config/areas/dashboard",
+                },
+              },
+            ],
+          }
+        : {}),
+    } as EmptyStateCardConfig;
+
     // No sections, show empty state
-    if (floorsSections.length === 0) {
+    if (
+      floorsSections.length === 0 &&
+      !alertsCard &&
+      !favoritesSection &&
+      !hasVisibleSummaryCards
+    ) {
       return {
         type: "panel",
-        cards: [
-          {
-            type: "empty-state",
-            icon: "mdi:home-assistant",
-            icon_color: "primary",
-            content_only: true,
-            title: hass.localize(
-              "ui.panel.lovelace.strategy.home.welcome_title"
-            ),
-            content: hass.localize(
-              "ui.panel.lovelace.strategy.home.welcome_content"
-            ),
-            ...(config.home_panel && hass.user?.is_admin
-              ? {
-                  buttons: [
-                    {
-                      icon: "mdi:plus",
-                      text: hass.localize(
-                        "ui.panel.lovelace.strategy.home.welcome_add_device"
-                      ),
-                      appearance: "filled",
-                      variant: "brand",
-                      tap_action: {
-                        action: "fire-dom-event",
-                        home_panel: {
-                          type: "add_integration",
-                        },
-                      },
-                    },
-                    {
-                      icon: "mdi:home-edit",
-                      text: hass.localize(
-                        "ui.panel.lovelace.strategy.home.welcome_edit_areas"
-                      ),
-                      appearance: "plain",
-                      variant: "brand",
-                      tap_action: {
-                        action: "navigate",
-                        navigation_path: "/config/areas/dashboard",
-                      },
-                    },
-                  ],
-                }
-              : {}),
-          } as EmptyStateCardConfig,
-        ],
+        cards: [emptyStateCard],
       };
     }
 
+    const emptyStateSection: LovelaceSectionConfig | undefined =
+      floorsSections.length === 0 &&
+      !favoritesSection &&
+      !hasVisibleSummaryCards &&
+      alertsCard
+        ? {
+            type: "grid",
+            column_span: maxColumns,
+            cards: alertActiveConditions.length
+              ? [
+                  {
+                    type: "conditional",
+                    conditions: [
+                      {
+                        condition: "not",
+                        conditions: [
+                          {
+                            condition: "or",
+                            conditions: alertActiveConditions,
+                          },
+                        ],
+                      },
+                    ],
+                    card: emptyStateCard,
+                  } satisfies ConditionalCardConfig,
+                ]
+              : [emptyStateCard],
+          }
+        : undefined;
+
     const sections = (
-      [favoritesSection, mobileSummarySection, ...floorsSections] satisfies (
-        | LovelaceSectionRawConfig
-        | undefined
-      )[]
+      [
+        emptyStateSection,
+        mobileAlertsSection,
+        favoritesSection,
+        mobileSummarySection,
+        ...floorsSections,
+      ] satisfies (LovelaceSectionRawConfig | undefined)[]
     ).filter(Boolean) as LovelaceSectionRawConfig[];
 
     return {
       type: "sections",
       max_columns: maxColumns,
       sections: sections,
-      header: {
-        layout: "responsive",
-        card: {
-          type: "markdown",
-          text_only: true,
-          content: `## ${hass.localize("ui.panel.lovelace.strategy.home.welcome_user", { user: "{{ user }}" })}`,
-        } satisfies MarkdownCardConfig,
-      },
+      ...(!config.hide_welcome_message && {
+        header: {
+          layout: "responsive",
+          card: {
+            type: "markdown",
+            text_only: true,
+            content: `## ${hass.localize("ui.panel.lovelace.strategy.home.welcome_user", { user: "{{ user }}" })}`,
+          } satisfies MarkdownCardConfig,
+        },
+      }),
       ...(sidebarSection && {
         sidebar: {
           sections: [sidebarSection],
-          content_label: hass.localize("ui.panel.lovelace.strategy.home.home"),
-          sidebar_label: hass.localize(
-            "ui.panel.lovelace.strategy.home.summaries"
-          ),
           visibility: [LARGE_SCREEN_CONDITION],
         },
       }),

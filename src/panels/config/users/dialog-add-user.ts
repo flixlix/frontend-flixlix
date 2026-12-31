@@ -1,18 +1,22 @@
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { HASSDomTargetEvent } from "../../../common/dom/fire_event";
 import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
 import "../../../components/ha-button";
 import "../../../components/ha-dialog";
 import "../../../components/ha-dialog-footer";
 import "../../../components/ha-icon-button";
-import "../../../components/ha-md-list-item";
-import "../../../components/ha-switch";
-import type { HaSwitch } from "../../../components/ha-switch";
 import "../../../components/input/ha-input";
 import type { HaInput } from "../../../components/input/ha-input";
+import "../../../components/item/ha-list-item-switch";
+import type { HaListItemSwitch } from "../../../components/item/ha-list-item-switch";
 import { createAuthForUser } from "../../../data/auth";
+import { apiContext } from "../../../data/context";
 import type { User } from "../../../data/user";
 import {
   SYSTEM_GROUP_ID_ADMIN,
@@ -20,13 +24,28 @@ import {
   createUser,
   deleteUser,
 } from "../../../data/user";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant, ValueChangedEvent } from "../../../types";
+import type { HomeAssistantApi, ValueChangedEvent } from "../../../types";
 import type { AddUserDialogParams } from "./show-dialog-add-user";
 
+interface AddUserFormState {
+  name?: string;
+  username?: string;
+  password?: string;
+  passwordConfirm?: string;
+  isAdmin?: boolean;
+  localOnly?: boolean;
+}
+
 @customElement("dialog-add-user")
-export class DialogAddUser extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class DialogAddUser extends DirtyStateProviderMixin<AddUserFormState>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _loading = false;
 
@@ -70,9 +89,21 @@ export class DialogAddUser extends LitElement {
     }
 
     this._open = true;
+
+    this._initDirtyTracking(
+      { type: "shallow" },
+      {
+        name: this._name,
+        username: this._username,
+        password: "",
+        passwordConfirm: "",
+        isAdmin: false,
+        localOnly: false,
+      }
+    );
   }
 
-  protected firstUpdated(changedProperties: PropertyValues) {
+  protected firstUpdated(changedProperties: PropertyValues<this>) {
     super.firstUpdated(changedProperties);
     this.addEventListener("keypress", (ev) => {
       if (ev.key === "Enter") {
@@ -88,117 +119,113 @@ export class DialogAddUser extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        prevent-scrim-close
-        header-title=${this.hass.localize(
-          "ui.panel.config.users.add_user.caption"
-        )}
+        .preventScrimClose=${this.isDirtyState}
+        header-title=${this._localize("ui.panel.config.users.add_user.caption")}
         @closed=${this._dialogClosed}
       >
         <div>
           ${this._error ? html` <div class="error">${this._error}</div> ` : ""}
-          ${this._allowChangeName
-            ? html`<ha-input
-                class="name"
-                name="name"
-                .label=${this.hass.localize(
-                  "ui.panel.config.users.editor.name"
-                )}
-                .value=${this._name}
-                required
-                .validationMessage=${this.hass.localize(
-                  "ui.common.error_required"
-                )}
-                @input=${this._handleValueChanged}
-                @blur=${this._maybePopulateUsername}
-                autofocus
-              ></ha-input>`
-            : ""}
+          ${
+            this._allowChangeName
+              ? html`<ha-input
+                  class="name"
+                  name="name"
+                  .label=${this._localize("ui.panel.config.users.editor.name")}
+                  .value=${this._name}
+                  required
+                  .validationMessage=${this._localize(
+                    "ui.common.error_required"
+                  )}
+                  @input=${this._handleValueChanged}
+                  @blur=${this._maybePopulateUsername}
+                  autofocus
+                ></ha-input>`
+              : ""
+          }
           <ha-input
             class="username"
             name="username"
-            .label=${this.hass.localize(
-              "ui.panel.config.users.editor.username"
-            )}
+            autocomplete="username"
+            .label=${this._localize("ui.panel.config.users.editor.username")}
             .value=${this._username}
             required
             @input=${this._handleValueChanged}
-            .validationMessage=${this.hass.localize("ui.common.error_required")}
+            .validationMessage=${this._localize("ui.common.error_required")}
             ?autofocus=${!this._allowChangeName}
           ></ha-input>
 
           <ha-input
             type="password"
             password-toggle
-            .label=${this.hass.localize(
-              "ui.panel.config.users.add_user.password"
-            )}
+            .label=${this._localize("ui.panel.config.users.add_user.password")}
             name="password"
+            autocomplete="new-password"
             .value=${this._password}
             required
             @input=${this._handleValueChanged}
-            .validationMessage=${this.hass.localize("ui.common.error_required")}
+            .validationMessage=${this._localize("ui.common.error_required")}
           ></ha-input>
 
           <ha-input
             type="password"
             password-toggle
-            .label=${this.hass.localize(
+            .label=${this._localize(
               "ui.panel.config.users.add_user.password_confirm"
             )}
             name="passwordConfirm"
+            autocomplete="new-password"
             .value=${this._passwordConfirm}
             @input=${this._handleValueChanged}
             required
-            .invalid=${this._password !== "" &&
-            this._passwordConfirm !== "" &&
-            this._passwordConfirm !== this._password}
-            .errorMessage=${this.hass.localize(
+            .invalid=${
+              this._password !== "" &&
+              this._passwordConfirm !== "" &&
+              this._passwordConfirm !== this._password
+            }
+            .errorMessage=${this._localize(
               "ui.panel.config.users.add_user.password_not_match"
             )}
           ></ha-input>
-          <ha-md-list-item>
+          <ha-list-item-switch
+            .checked=${this._localOnly}
+            @change=${this._localOnlyChanged}
+          >
             <span slot="headline"
-              >${this.hass.localize(
+              >${this._localize(
                 "ui.panel.config.users.editor.local_access_only"
               )}</span
             >
             <span slot="supporting-text"
-              >${this.hass.localize(
+              >${this._localize(
                 "ui.panel.config.users.editor.local_access_only_description"
               )}</span
             >
-            <ha-switch
-              slot="end"
-              .checked=${this._localOnly}
-              @change=${this._localOnlyChanged}
-            ></ha-switch>
-          </ha-md-list-item>
-          <ha-md-list-item>
+          </ha-list-item-switch>
+          <ha-list-item-switch
+            .checked=${this._isAdmin}
+            @change=${this._adminChanged}
+          >
             <span slot="headline"
-              >${this.hass.localize("ui.panel.config.users.editor.admin")}</span
+              >${this._localize("ui.panel.config.users.editor.admin")}</span
             >
             <span slot="supporting-text"
-              >${this.hass.localize(
+              >${this._localize(
                 "ui.panel.config.users.editor.admin_description"
               )}</span
             >
-            <ha-switch
-              slot="end"
-              .checked=${this._isAdmin}
-              @change=${this._adminChanged}
-            ></ha-switch>
-          </ha-md-list-item>
-          ${!this._isAdmin
-            ? html`
-                <ha-alert alert-type="info">
-                  ${this.hass.localize(
-                    "ui.panel.config.users.users_privileges_note"
-                  )}
-                </ha-alert>
-              `
-            : nothing}
+          </ha-list-item-switch>
+          ${
+            !this._isAdmin
+              ? html`
+                  <ha-alert alert-type="info">
+                    ${this._localize(
+                      "ui.panel.config.users.users_privileges_note"
+                    )}
+                  </ha-alert>
+                `
+              : nothing
+          }
         </div>
 
         <ha-dialog-footer slot="footer">
@@ -207,18 +234,20 @@ export class DialogAddUser extends LitElement {
             appearance="plain"
             @click=${this._close}
           >
-            ${this.hass!.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
-            .disabled=${!this._name ||
-            !this._username ||
-            !this._password ||
-            this._password !== this._passwordConfirm}
+            .disabled=${
+              !this._name ||
+              !this._username ||
+              !this._password ||
+              this._password !== this._passwordConfirm
+            }
             @click=${this._createUser}
             .loading=${this._loading}
           >
-            ${this.hass.localize("ui.panel.config.users.add_user.create")}
+            ${this._localize("ui.panel.config.users.add_user.create")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
@@ -243,6 +272,7 @@ export class DialogAddUser extends LitElement {
 
     if (parts.length) {
       this._username = parts[0].toLowerCase();
+      this._publishDirtyState();
     }
   }
 
@@ -250,16 +280,32 @@ export class DialogAddUser extends LitElement {
     this._error = undefined;
     const target = ev.target as HaInput;
     this[`_${target.name}`] = target.value;
+    this._publishDirtyState();
   }
 
-  private async _adminChanged(ev: Event): Promise<void> {
-    const target = ev.target as HaSwitch;
+  private async _adminChanged(
+    ev: HASSDomTargetEvent<HaListItemSwitch>
+  ): Promise<void> {
+    const target = ev.target;
     this._isAdmin = target.checked;
+    this._publishDirtyState();
   }
 
-  private _localOnlyChanged(ev: Event): void {
-    const target = ev.target as HaSwitch;
+  private _localOnlyChanged(ev: HASSDomTargetEvent<HaListItemSwitch>): void {
+    const target = ev.target;
     this._localOnly = target.checked;
+    this._publishDirtyState();
+  }
+
+  private _publishDirtyState(): void {
+    this._updateDirtyState({
+      name: this._name,
+      username: this._username,
+      password: this._password,
+      passwordConfirm: this._passwordConfirm,
+      isAdmin: this._isAdmin,
+      localOnly: this._localOnly,
+    });
   }
 
   private async _createUser(ev: Event) {
@@ -274,7 +320,7 @@ export class DialogAddUser extends LitElement {
     let user: User;
     try {
       const userResponse = await createUser(
-        this.hass,
+        this._api.callWS,
         this._name,
         [this._isAdmin ? SYSTEM_GROUP_ID_ADMIN : SYSTEM_GROUP_ID_USER],
         this._localOnly
@@ -288,13 +334,13 @@ export class DialogAddUser extends LitElement {
 
     try {
       await createAuthForUser(
-        this.hass,
+        this._api.callWS,
         user.id,
         this._username,
         this._password
       );
     } catch (err: any) {
-      await deleteUser(this.hass, user.id);
+      await deleteUser(this._api.callWS, user.id);
       this._loading = false;
       this._error = err.message;
       return;
@@ -307,6 +353,7 @@ export class DialogAddUser extends LitElement {
       },
     ];
     this._params!.userAddedCallback(user);
+    this._markDirtyStateClean();
     this._close();
   }
 
@@ -321,10 +368,8 @@ export class DialogAddUser extends LitElement {
           display: flex;
           padding: 8px 0;
         }
-        ha-md-list-item {
-          --md-list-item-leading-space: 0;
-          --md-list-item-trailing-space: 0;
-          --md-item-overflow: visible;
+        ha-list-item-switch {
+          --ha-row-item-padding-inline: 0;
         }
       `,
     ];

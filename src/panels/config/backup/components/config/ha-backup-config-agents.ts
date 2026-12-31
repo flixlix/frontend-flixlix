@@ -3,14 +3,17 @@ import { css, html, LitElement, nothing, type TemplateResult } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { join } from "lit/directives/join";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import { computeDomain } from "../../../../../common/entity/compute_domain";
 import { navigate } from "../../../../../common/navigate";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-icon-button";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
 import "../../../../../components/ha-svg-icon";
 import "../../../../../components/ha-switch";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/list/ha-list-base";
 import type {
   BackupAgent,
   BackupAgentsConfig,
@@ -22,14 +25,39 @@ import {
   isNetworkMountAgent,
 } from "../../../../../data/backup";
 import type { CloudStatus } from "../../../../../data/cloud";
-import type { HomeAssistant } from "../../../../../types";
+import {
+  brandsAccessTokenContext,
+  configContext,
+  uiContext,
+} from "../../../../../data/context";
 import { brandsUrl } from "../../../../../util/brands-url";
 
 const DEFAULT_AGENTS = [];
 
 @customElement("ha-backup-config-agents")
 class HaBackupConfigAgents extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ auth }) => auth.data.hassUrl,
+  })
+  private _hassUrl!: string;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
 
   @property({ attribute: false }) public cloudStatus?: CloudStatus;
 
@@ -52,11 +80,12 @@ class HaBackupConfigAgents extends LitElement {
         this.cloudStatus?.logged_in &&
         !this.cloudStatus.active_subscription
       ) {
-        return this.hass.localize(
+        return this._localize(
           "ui.panel.config.backup.agents.cloud_agent_no_subcription"
         );
       }
-      return this.hass.localize(
+
+      return this._localize(
         "ui.panel.config.backup.agents.cloud_agent_description"
       );
     }
@@ -65,7 +94,7 @@ class HaBackupConfigAgents extends LitElement {
 
     if (isNetworkMountAgent(agentId)) {
       texts.push(
-        this.hass.localize(
+        this._localize(
           "ui.panel.config.backup.agents.network_mount_agent_description"
         )
       );
@@ -79,7 +108,7 @@ class HaBackupConfigAgents extends LitElement {
         html`<div class="unencrypted-warning">
           <span class="dot warning"></span>
           <span>
-            ${this.hass.localize(
+            ${this._localize(
               "ui.panel.config.backup.agents.encryption_turned_off"
             )}
           </span>
@@ -89,14 +118,18 @@ class HaBackupConfigAgents extends LitElement {
 
     const retention = this.agentsConfig?.[agentId]?.retention;
 
-    if (retention) {
+    if (retention && !this._value.includes(agentId)) {
+      texts.push(
+        this._localize("ui.panel.config.backup.agents.retention_inactive")
+      );
+    } else if (retention) {
       if (retention.copies === null && retention.days === null) {
         texts.push(
-          this.hass.localize("ui.panel.config.backup.agents.retention_all")
+          this._localize("ui.panel.config.backup.agents.retention_all")
         );
       } else {
         texts.push(
-          this.hass.localize(
+          this._localize(
             `ui.panel.config.backup.agents.retention_${retention.copies ? "backups" : "days"}`,
             {
               count: retention.copies || retention.days,
@@ -153,9 +186,9 @@ class HaBackupConfigAgents extends LitElement {
           {
             domain,
             type: "icon",
-            darkOptimized: this.hass.themes?.darkMode,
+            darkOptimized: this._darkMode,
           },
-          this.hass.auth.data.hassUrl
+          this._hassUrl
         )}
         crossorigin="anonymous"
         referrerpolicy="no-referrer"
@@ -179,87 +212,103 @@ class HaBackupConfigAgents extends LitElement {
     const allAgents = [...availableAgents, ...unavailableAgents];
 
     return html`
-      ${allAgents.length > 0
-        ? html`
-            <ha-md-list>
-              ${availableAgents.map((agent) => {
-                const agentId = agent.agent_id;
-                const name = computeBackupAgentName(
-                  this.hass.localize,
-                  agentId,
-                  allAgents
-                );
-                const description = this._description(agentId);
-                const noCloudSubscription =
-                  agentId === CLOUD_AGENT &&
-                  this.cloudStatus?.logged_in &&
-                  !this.cloudStatus.active_subscription;
+      ${
+        allAgents.length > 0
+          ? html`
+              <ha-list-base>
+                ${availableAgents.map((agent) => {
+                  const agentId = agent.agent_id;
+                  const name = computeBackupAgentName(
+                    this._localize,
+                    agentId,
+                    allAgents
+                  );
+                  const description = this._description(agentId);
+                  const noCloudSubscription =
+                    agentId === CLOUD_AGENT &&
+                    this.cloudStatus?.logged_in &&
+                    !this.cloudStatus.active_subscription;
 
-                return html`
-                  <ha-md-list-item>
-                    ${this._renderAgentIcon(agentId)}
-                    <div slot="headline" class="name">${name}</div>
-                    ${description
-                      ? html`<div slot="supporting-text">${description}</div>`
-                      : nothing}
-                    ${this.showSettings
-                      ? html`
-                          <ha-icon-button
-                            id=${agentId}
-                            slot="end"
-                            path=${mdiCog}
-                            @click=${this._showAgentSettings}
-                          ></ha-icon-button>
-                        `
-                      : nothing}
-                    <ha-switch
-                      slot="end"
-                      id=${agentId}
-                      .checked=${this._value.includes(agentId)}
-                      .disabled=${noCloudSubscription &&
-                      !this._value.includes(agentId)}
-                      @change=${this._agentToggled}
-                    ></ha-switch>
-                  </ha-md-list-item>
-                `;
-              })}
-              ${unavailableAgents.length > 0 && this.showSettings
-                ? html`
-                    <p class="heading">
-                      ${this.hass.localize(
-                        "ui.panel.config.backup.agents.unavailable_agents"
-                      )}
-                    </p>
-                    ${unavailableAgents.map((agent) => {
-                      const agentId = agent.agent_id;
-                      const name = computeBackupAgentName(
-                        this.hass.localize,
-                        agentId,
-                        allAgents
-                      );
+                  return html`
+                    <ha-list-item-base wrap-headline wrap-supporting-text>
+                      ${this._renderAgentIcon(agentId)}
+                      <div slot="headline" class="name">${name}</div>
+                      ${
+                        description
+                          ? html`<div slot="supporting-text">
+                              ${description}
+                            </div>`
+                          : nothing
+                      }
+                      ${
+                        this.showSettings
+                          ? html`
+                              <ha-icon-button
+                                id=${agentId}
+                                slot="end"
+                                path=${mdiCog}
+                                .label=${this._localize(
+                                  "ui.panel.config.backup.agents.location_settings"
+                                )}
+                                @click=${this._showAgentSettings}
+                              ></ha-icon-button>
+                            `
+                          : nothing
+                      }
+                      <ha-switch
+                        slot="end"
+                        id=${agentId}
+                        .accessibleLabel=${name}
+                        .checked=${this._value.includes(agentId)}
+                        .disabled=${
+                          noCloudSubscription && !this._value.includes(agentId)
+                        }
+                        @change=${this._agentToggled}
+                      ></ha-switch>
+                    </ha-list-item-base>
+                  `;
+                })}
+                ${
+                  unavailableAgents.length > 0 && this.showSettings
+                    ? html`
+                        <p class="heading">
+                          ${this._localize(
+                            "ui.panel.config.backup.agents.unavailable_agents"
+                          )}
+                        </p>
+                        ${unavailableAgents.map((agent) => {
+                          const agentId = agent.agent_id;
+                          const name = computeBackupAgentName(
+                            this._localize,
+                            agentId,
+                            allAgents
+                          );
 
-                      return html`
-                        <ha-md-list-item>
-                          ${this._renderAgentIcon(agentId)}
-                          <div slot="headline" class="name">${name}</div>
-                          <ha-icon-button
-                            id=${agentId}
-                            slot="end"
-                            path=${mdiDelete}
-                            @click=${this._deleteAgent}
-                          ></ha-icon-button>
-                        </ha-md-list-item>
-                      `;
-                    })}
-                  `
-                : nothing}
-            </ha-md-list>
-          `
-        : html`
-            <p>
-              ${this.hass.localize("ui.panel.config.backup.agents.no_agents")}
-            </p>
-          `}
+                          return html`
+                            <ha-list-item-base wrap-headline>
+                              ${this._renderAgentIcon(agentId)}
+                              <div slot="headline" class="name">${name}</div>
+                              <ha-icon-button
+                                id=${agentId}
+                                slot="end"
+                                path=${mdiDelete}
+                                .label=${this._localize("ui.common.remove")}
+                                @click=${this._deleteAgent}
+                              ></ha-icon-button>
+                            </ha-list-item-base>
+                          `;
+                        })}
+                      `
+                    : nothing
+                }
+              </ha-list-base>
+            `
+          : html`
+              <p>
+                ${this._localize("ui.panel.config.backup.agents.no_agents")}
+              </p>
+            `
+      }
     `;
   }
 
@@ -293,30 +342,21 @@ class HaBackupConfigAgents extends LitElement {
   }
 
   static styles = css`
-    ha-md-list {
-      background: none;
-      --md-list-item-leading-space: 0;
-      --md-list-item-trailing-space: 0;
+    ha-list-base {
+      --ha-row-item-padding-inline: 0;
     }
-    ha-md-list-item {
-      --md-item-overflow: visible;
-    }
-    ha-md-list-item .name {
+    ha-list-item-base .name {
       word-break: break-word;
     }
-    ha-md-list-item img {
+    ha-list-item-base img {
       width: 48px;
     }
-    ha-md-list-item ha-svg-icon[slot="start"] {
+    ha-list-item-base ha-svg-icon[slot="start"] {
       --mdc-icon-size: 48px;
       color: var(--primary-text-color);
     }
-    ha-md-list-item [slot="supporting-text"] {
-      display: flex;
-      align-items: center;
-      flex-direction: row;
+    ha-list-item-base::part(end) {
       gap: var(--ha-space-2);
-      line-height: var(--ha-line-height-condensed);
     }
     .unencrypted-warning {
       display: flex;
@@ -338,7 +378,7 @@ class HaBackupConfigAgents extends LitElement {
       .separator {
         display: none;
       }
-      ha-md-list-item [slot="supporting-text"] {
+      ha-list-item-base [slot="supporting-text"] {
         display: flex;
         align-items: flex-start;
         flex-direction: column;

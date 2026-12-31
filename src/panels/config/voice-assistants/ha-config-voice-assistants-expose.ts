@@ -1,20 +1,22 @@
-import { consume } from "@lit/context";
 import {
   mdiCloseBoxMultiple,
   mdiCloseCircleOutline,
   mdiPlus,
   mdiPlusBoxMultiple,
 } from "@mdi/js";
+import type { HassConfig, HassEntityStates } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { LitElement, css, html } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import memoize from "memoize-one";
+import { DataTableSettingsController } from "../../../common/controllers/data-table-settings-controller";
+import { consume } from "../../../common/decorators/consume";
+import { preserveUnchangedEntityStatesRecord } from "../../../common/decorators/consume-context-entry";
 import { storage } from "../../../common/decorators/storage";
 import type { HASSDomEvent } from "../../../common/dom/fire_event";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
-import { computeStateName } from "../../../common/entity/compute_state_name";
 import type { EntityDomainFilter } from "../../../common/entity/entity_domain_filter";
 import {
   generateEntityDomainFilter,
@@ -27,15 +29,22 @@ import type {
   DataTableRowData,
   RowClickedEvent,
   SelectionChangedEvent,
-  SortingChangedEvent,
 } from "../../../components/data-table/ha-data-table";
 import "../../../components/ha-button";
-import "../../../components/ha-fab";
 import "../../../components/ha-tooltip";
 import type { AlexaEntity } from "../../../data/alexa";
 import { fetchCloudAlexaEntities } from "../../../data/alexa";
 import type { CloudStatus, CloudStatusLoggedIn } from "../../../data/cloud";
-import { entitiesContext } from "../../../data/context";
+import {
+  apiContext,
+  areasContext,
+  configContext,
+  devicesContext,
+  entitiesContext,
+  formattersContext,
+  internationalizationContext,
+  statesContext,
+} from "../../../data/context";
 import type { ExtEntityRegistryEntry } from "../../../data/entity/entity_registry";
 import { getExtendedEntityRegistryEntries } from "../../../data/entity/entity_registry";
 import type { ExposeEntitySettings } from "../../../data/expose";
@@ -48,26 +57,30 @@ import "../../../layouts/hass-loading-screen";
 import "../../../layouts/hass-tabs-subpage-data-table";
 import type { HaTabsSubpageDataTable } from "../../../layouts/hass-tabs-subpage-data-table";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+  Route,
+} from "../../../types";
+import { areaGroupActions } from "../areas/area-group-actions";
 import {
-  getEntityIdTableColumn,
-  getDomainTableColumn,
   getAreaTableColumn,
+  getDomainTableColumn,
+  getEntityIdTableColumn,
 } from "../common/data-table-columns";
-import "./expose/expose-assistant-icon";
 import {
-  getAssistantsTableColumn,
   getAssistantsSortableKey,
+  getAssistantsTableColumn,
 } from "./expose/assistants-table-column";
+import { getAvailableAssistants } from "./expose/available-assistants";
 import { voiceAssistantTabs } from "./ha-config-voice-assistants";
 import { showExposeEntityDialog } from "./show-dialog-expose-entity";
 import { showVoiceSettingsDialog } from "./show-dialog-voice-settings";
-import { getAvailableAssistants } from "./expose/available-assistants";
 
 @customElement("ha-config-voice-assistants-expose")
 export class VoiceAssistantsExpose extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public cloudStatus?: CloudStatus;
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
@@ -85,16 +98,84 @@ export class VoiceAssistantsExpose extends LitElement {
   @consume({ context: entitiesContext, subscribe: true })
   _entities!: HomeAssistant["entities"];
 
-  @state() private _extEntities?: Record<string, ExtEntityRegistryEntry>;
+  @state()
+  @consume({ context: devicesContext, subscribe: true })
+  private _devices!: HomeAssistant["devices"];
 
   @state()
-  @storage({
-    storage: "sessionStorage",
-    key: "voice-expose-table-search",
-    state: true,
-    subscribe: false,
+  @consume({ context: areasContext, subscribe: true })
+  private _areas!: HomeAssistant["areas"];
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: VoiceAssistantsExpose, states) {
+      if (!states) {
+        return this._states;
+      }
+      const cloudStatus = this.cloudStatus?.logged_in
+        ? this.cloudStatus
+        : undefined;
+      const alexaManual =
+        cloudStatus?.prefs.alexa_enabled &&
+        !isEmptyEntityDomainFilter(cloudStatus.alexa_entities);
+      const googleManual =
+        cloudStatus?.prefs.google_enabled &&
+        !isEmptyEntityDomainFilter(cloudStatus.google_entities);
+      const manFilterFuncs =
+        cloudStatus && (alexaManual || googleManual)
+          ? this._getEntityFilterFuncs(
+              cloudStatus.google_entities,
+              cloudStatus.alexa_entities
+            )
+          : undefined;
+      const picked: HassEntityStates = {};
+      for (const [entityId, stateObj] of Object.entries(states)) {
+        if (
+          Object.values(this.exposedEntities?.[entityId] ?? {}).some(Boolean) ||
+          (alexaManual && manFilterFuncs!.amazon(entityId)) ||
+          (googleManual && manFilterFuncs!.google(entityId))
+        ) {
+          picked[entityId] = stateObj;
+        }
+      }
+      return preserveUnchangedEntityStatesRecord(this._states, picked);
+    },
+    watch: ["exposedEntities", "cloudStatus"],
   })
-  private _filter = "";
+  private _states?: HassEntityStates;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _config!: HassConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  @state() private _extEntities?: Record<string, ExtEntityRegistryEntry>;
+
+  private _tableSettings = new DataTableSettingsController(this, {
+    search: "voice-expose-table-search",
+    sorting: "voice-expose-table-sort",
+    grouping: "voice-expose-table-grouping",
+  });
 
   @state() private _searchParms = new URLSearchParams(window.location.search);
 
@@ -104,20 +185,6 @@ export class VoiceAssistantsExpose extends LitElement {
     "cloud.google_assistant" | "cloud.alexa" | "conversation",
     string[] | undefined
   >;
-
-  @storage({
-    key: "voice-expose-table-sort",
-    state: false,
-    subscribe: false,
-  })
-  private _activeSorting?: SortingChangedEvent;
-
-  @storage({
-    key: "voice-expose-table-grouping",
-    state: false,
-    subscribe: false,
-  })
-  private _activeGrouping?: string;
 
   @storage({
     key: "voice-expose-table-collapsed",
@@ -141,7 +208,7 @@ export class VoiceAssistantsExpose extends LitElement {
   private _activeHiddenColumns?: string[];
 
   private get _availableAssistants() {
-    return getAvailableAssistants(this.cloudStatus, this.hass);
+    return getAvailableAssistants(this.cloudStatus, this._config);
   }
 
   @query("hass-tabs-subpage-data-table", true)
@@ -171,7 +238,6 @@ export class VoiceAssistantsExpose extends LitElement {
           <ha-state-icon
             title=${ifDefined(entry.entity?.state)}
             .stateObj=${entry.entity}
-            .hass=${this.hass}
           ></ha-state-icon>
         `,
       },
@@ -188,7 +254,6 @@ export class VoiceAssistantsExpose extends LitElement {
       domain: getDomainTableColumn(localize),
       assistants: getAssistantsTableColumn(
         localize,
-        this.hass,
         availableAssistants,
         entitiesToCheck,
         supportedEntities,
@@ -208,10 +273,9 @@ export class VoiceAssistantsExpose extends LitElement {
             ? "-"
             : aliases.length === 1
               ? aliases[0]
-              : this.hass.localize(
-                  "ui.panel.config.voice_assistants.expose.aliases",
-                  { count: aliases.length }
-                );
+              : localize("ui.panel.config.voice_assistants.expose.aliases", {
+                  count: aliases.length,
+                });
         },
       },
       remove: {
@@ -225,6 +289,9 @@ export class VoiceAssistantsExpose extends LitElement {
           html`<ha-icon-button
             @click=${this._removeEntity}
             .path=${mdiCloseCircleOutline}
+            .label=${localize(
+              "ui.panel.config.voice_assistants.expose.headers.remove"
+            )}
           ></ha-icon-button>`,
       },
     })
@@ -250,6 +317,8 @@ export class VoiceAssistantsExpose extends LitElement {
   private _filteredEntities = memoize(
     (
       localize: LocalizeFunc,
+      formatEntityName: HomeAssistantFormatters["formatEntityName"],
+      states: HassEntityStates,
       entities: Record<string, ExtEntityRegistryEntry>,
       exposedEntities: Record<string, ExposeEntitySettings>,
       devices: HomeAssistant["devices"],
@@ -290,7 +359,7 @@ export class VoiceAssistantsExpose extends LitElement {
 
       const result: Record<string, DataTableRowData> = {};
 
-      let filteredEntities = Object.values(this.hass.states);
+      let filteredEntities = Object.values(states);
 
       filteredEntities = filteredEntities.filter((entity) =>
         showAssistants.some(
@@ -322,7 +391,7 @@ export class VoiceAssistantsExpose extends LitElement {
           (entry?.device_id ? devices[entry.device_id!]?.area_id : undefined);
         const area = areaId ? areas[areaId] : undefined;
         const _assistants = Object.keys(
-          exposedEntities?.[entityState.entity_id]
+          exposedEntities?.[entityState.entity_id] ?? {}
         ).filter(
           (key) =>
             showAssistants.includes(key) &&
@@ -332,10 +401,8 @@ export class VoiceAssistantsExpose extends LitElement {
           entity_id: entityState.entity_id,
           entity: entityState,
           name:
-            computeStateName(entityState) ||
-            this.hass.localize(
-              "ui.panel.config.entities.picker.unnamed_entity"
-            ),
+            formatEntityName(entityState) ||
+            localize("ui.panel.config.entities.picker.unnamed_entity"),
           domain: domainToName(localize, computeDomain(entityState.entity_id)),
           area: area ? area.name : undefined,
           assistants: _assistants,
@@ -349,7 +416,7 @@ export class VoiceAssistantsExpose extends LitElement {
           (this.cloudStatus as CloudStatusLoggedIn).google_entities,
           (this.cloudStatus as CloudStatusLoggedIn).alexa_entities
         );
-        Object.keys(this.hass.states).forEach((entityId) => {
+        Object.keys(states).forEach((entityId) => {
           const assistants: string[] = [];
           if (alexaManual && manFilterFuncs.amazon(entityId)) {
             assistants.push("cloud.alexa");
@@ -367,7 +434,7 @@ export class VoiceAssistantsExpose extends LitElement {
             !filteredAssistants ||
             filteredAssistants.some((ass) => assistants.includes(ass))
           ) {
-            const entityState = this.hass.states[entityId];
+            const entityState = states[entityId];
             const entry: ExtEntityRegistryEntry | undefined =
               entities[entityId];
             const areaId =
@@ -379,12 +446,12 @@ export class VoiceAssistantsExpose extends LitElement {
             result[entityId] = {
               entity_id: entityState.entity_id,
               entity: entityState,
-              name: computeStateName(entityState),
+              name: formatEntityName(entityState),
               area: area ? area.name : undefined,
               assistants: [
                 ...(exposedEntities
                   ? Object.keys(
-                      exposedEntities?.[entityState.entity_id]
+                      exposedEntities?.[entityState.entity_id] ?? {}
                     ).filter(
                       (key) =>
                         showAssistants.includes(key) &&
@@ -397,9 +464,11 @@ export class VoiceAssistantsExpose extends LitElement {
               aliases: entry?.aliases || [],
             };
           }
-          result[entityId].assistants_sortable_key = getAssistantsSortableKey(
-            result[entityId].assistants
-          );
+          if (result[entityId]) {
+            result[entityId].assistants_sortable_key = getAssistantsSortableKey(
+              result[entityId].assistants
+            );
+          }
         });
       }
       return Object.values(result);
@@ -431,9 +500,14 @@ export class VoiceAssistantsExpose extends LitElement {
   };
 
   private async _fetchEntities() {
-    this._extEntities = await getExtendedEntityRegistryEntries(
-      this.hass,
+    const entries = await getExtendedEntityRegistryEntries(
+      this._api.callWS,
       Object.keys(this._entities)
+    );
+    this._extEntities = Object.fromEntries(
+      Object.entries(entries).filter(
+        (entry): entry is [string, ExtEntityRegistryEntry] => entry[1] !== null
+      )
     );
     this._fetchSupportedEntities();
   }
@@ -442,10 +516,10 @@ export class VoiceAssistantsExpose extends LitElement {
     let alexaEntitiesProm: Promise<AlexaEntity[]> | undefined;
     let googleEntitiesProm: Promise<GoogleEntity[]> | undefined;
     if (this.cloudStatus?.logged_in && this.cloudStatus.prefs.alexa_enabled) {
-      alexaEntitiesProm = fetchCloudAlexaEntities(this.hass);
+      alexaEntitiesProm = fetchCloudAlexaEntities(this._api.callWS);
     }
     if (this.cloudStatus?.logged_in && this.cloudStatus.prefs.google_enabled) {
-      googleEntitiesProm = fetchCloudGoogleEntities(this.hass);
+      googleEntitiesProm = fetchCloudGoogleEntities(this._api.callWS);
     }
     const [alexaEntities, googleEntities] = await Promise.all([
       alexaEntitiesProm,
@@ -467,136 +541,138 @@ export class VoiceAssistantsExpose extends LitElement {
       return;
     }
     if (
-      changedProperties.has("hass") &&
-      this.hass.config.state === "RUNNING" &&
-      changedProperties.get("hass")?.config.state !== this.hass.config.state
+      changedProperties.has("_config") &&
+      this._config?.state === "RUNNING" &&
+      changedProperties.get("_config")?.state !== this._config.state
     ) {
       this._fetchSupportedEntities();
     }
   }
 
   protected render() {
-    if (!this.hass || !this.exposedEntities || !this._extEntities) {
+    if (!this._states || !this.exposedEntities || !this._extEntities) {
       return html`<hass-loading-screen></hass-loading-screen>`;
     }
 
     const filteredEntities = this._filteredEntities(
-      this.hass.localize,
+      this._i18n.localize,
+      this._formatEntityName,
+      this._states,
       this._extEntities,
       this.exposedEntities,
-      this.hass.devices,
-      this.hass.areas,
+      this._devices,
+      this._areas,
       this.cloudStatus,
       this._searchParms
     );
 
     return html`
       <hass-tabs-subpage-data-table
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .backPath=${this._searchParms.has("historyBack")
-          ? undefined
-          : "/config"}
+        back-path="/config"
         .route=${this.route}
         .tabs=${voiceAssistantTabs}
         .columns=${this._columns(
           this.narrow,
           this._availableAssistants,
           this._supportedEntities,
-          this.hass.language,
-          this.hass.localize,
+          this._i18n.language,
+          this._i18n.localize,
           filteredEntities
         )}
         .data=${filteredEntities}
-        .searchLabel=${this.hass.localize(
+        .searchLabel=${this._i18n.localize(
           "ui.panel.config.entities.picker.search",
           {
             number: filteredEntities.length,
           }
         )}
-        .filter=${this._filter}
+        .filter=${this._tableSettings.search}
         selectable
         .selected=${this._selectedEntities.length}
         clickable
-        .initialSorting=${this._activeSorting}
-        .initialGroupColumn=${this._activeGrouping}
+        .initialSorting=${this._tableSettings.sorting}
+        .initialGroupColumn=${this._tableSettings.grouping}
+        .renderGroupActions=${this._groupActions(
+          this._tableSettings.grouping,
+          this._areas
+        )}
         .initialCollapsedGroups=${this._activeCollapsed}
         .columnOrder=${this._activeColumnOrder}
         .hiddenColumns=${this._activeHiddenColumns}
         @columns-changed=${this._handleColumnsChanged}
-        @sorting-changed=${this._handleSortingChanged}
+        @sorting-changed=${this._tableSettings.sortingChanged}
         @selection-changed=${this._handleSelectionChanged}
-        @grouping-changed=${this._handleGroupingChanged}
+        @grouping-changed=${this._tableSettings.groupingChanged}
         @collapsed-changed=${this._handleCollapseChanged}
         @clear-filter=${this._clearFilter}
-        @search-changed=${this._handleSearchChange}
+        @search-changed=${this._tableSettings.searchChanged}
+        sync-url
         @row-click=${this._openEditEntry}
         id="entity_id"
         has-fab
       >
-        ${this._selectedEntities.length
-          ? html`
-              <div class="header-btns" slot="selection-bar">
-                ${!this.narrow
-                  ? html`
-                      <ha-button
-                        appearance="plain"
-                        size="small"
-                        @click=${this._exposeSelected}
-                        >${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.expose"
-                        )}</ha-button
-                      >
-                      <ha-button
-                        appearance="plain"
-                        size="small"
-                        @click=${this._unexposeSelected}
-                        >${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.unexpose"
-                        )}</ha-button
-                      >
-                    `
-                  : html`
-                      <ha-icon-button
-                        id="expose-button"
-                        @click=${this._exposeSelected}
-                        .path=${mdiPlusBoxMultiple}
-                        .label=${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.expose"
-                        )}
-                      ></ha-icon-button>
-                      <ha-tooltip for="expose-button" placement="left">
-                        ${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.expose"
-                        )}
-                      </ha-tooltip>
-                      <ha-tooltip for="unexpose-button" placement="left">
-                        ${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.unexpose"
-                        )}
-                      </ha-tooltip>
-                      <ha-icon-button
-                        id="unexpose-button"
-                        @click=${this._unexposeSelected}
-                        .path=${mdiCloseBoxMultiple}
-                        .label=${this.hass.localize(
-                          "ui.panel.config.voice_assistants.expose.unexpose"
-                        )}
-                      ></ha-icon-button>
-                    `}
-              </div>
-            `
-          : ""}
-        <ha-fab
-          slot="fab"
-          .label=${this.hass.localize(
-            "ui.panel.config.voice_assistants.expose.add"
-          )}
-          extended
-          @click=${this._addEntry}
-        >
-          <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-        </ha-fab>
+        ${
+          this._selectedEntities.length
+            ? html`
+                <div class="header-btns" slot="selection-bar">
+                  ${
+                    !this.narrow
+                      ? html`
+                          <ha-button
+                            appearance="plain"
+                            size="s"
+                            @click=${this._exposeSelected}
+                            >${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.expose"
+                            )}</ha-button
+                          >
+                          <ha-button
+                            appearance="plain"
+                            size="s"
+                            @click=${this._unexposeSelected}
+                            >${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.unexpose"
+                            )}</ha-button
+                          >
+                        `
+                      : html`
+                          <ha-icon-button
+                            id="expose-button"
+                            @click=${this._exposeSelected}
+                            .path=${mdiPlusBoxMultiple}
+                            .label=${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.expose"
+                            )}
+                          ></ha-icon-button>
+                          <ha-tooltip for="expose-button" placement="left">
+                            ${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.expose"
+                            )}
+                          </ha-tooltip>
+                          <ha-tooltip for="unexpose-button" placement="left">
+                            ${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.unexpose"
+                            )}
+                          </ha-tooltip>
+                          <ha-icon-button
+                            id="unexpose-button"
+                            @click=${this._unexposeSelected}
+                            .path=${mdiCloseBoxMultiple}
+                            .label=${this._i18n.localize(
+                              "ui.panel.config.voice_assistants.expose.unexpose"
+                            )}
+                          ></ha-icon-button>
+                        `
+                  }
+                </div>
+              `
+            : ""
+        }
+        <ha-button slot="fab" size="l" @click=${this._addEntry}>
+          <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+          ${this._i18n.localize("ui.panel.config.voice_assistants.expose.add")}
+        </ha-button>
       </hass-tabs-subpage-data-table>
     `;
   }
@@ -609,15 +685,11 @@ export class VoiceAssistantsExpose extends LitElement {
       filterAssistants: assistants,
       exposedEntities: this.exposedEntities!,
       exposeEntities: (entities) => {
-        exposeEntities(this.hass, assistants, entities, true).then(() =>
+        exposeEntities(this._api.callWS, assistants, entities, true).then(() =>
           fireEvent(this, "exposed-entities-changed")
         );
       },
     });
-  }
-
-  private _handleSearchChange(ev: CustomEvent) {
-    this._filter = ev.detail.value;
   }
 
   private _handleSelectionChanged(
@@ -632,7 +704,7 @@ export class VoiceAssistantsExpose extends LitElement {
     const assistants = this._searchParms.has("assistants")
       ? this._searchParms.get("assistants")!.split(",")
       : this._availableAssistants;
-    exposeEntities(this.hass, assistants, [entityId], false).then(() =>
+    exposeEntities(this._api.callWS, assistants, [entityId], false).then(() =>
       fireEvent(this, "exposed-entities-changed")
     );
   };
@@ -642,10 +714,10 @@ export class VoiceAssistantsExpose extends LitElement {
       ? this._searchParms.get("assistants")!.split(",")
       : this._availableAssistants;
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.unexpose_confirm_title"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.unexpose_confirm_text",
         {
           assistants: assistants
@@ -654,13 +726,13 @@ export class VoiceAssistantsExpose extends LitElement {
           entities: this._selectedEntities.length,
         }
       ),
-      confirmText: this.hass.localize(
+      confirmText: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.unexpose"
       ),
-      dismissText: this.hass.localize("ui.common.cancel"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       confirm: () => {
         exposeEntities(
-          this.hass,
+          this._api.callWS,
           assistants,
           this._selectedEntities,
           false
@@ -675,10 +747,10 @@ export class VoiceAssistantsExpose extends LitElement {
       ? this._searchParms.get("assistants")!.split(",")
       : this._availableAssistants;
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.expose_confirm_title"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.expose_confirm_text",
         {
           assistants: assistants
@@ -687,13 +759,13 @@ export class VoiceAssistantsExpose extends LitElement {
           entities: this._selectedEntities.length,
         }
       ),
-      confirmText: this.hass.localize(
+      confirmText: this._i18n.localize(
         "ui.panel.config.voice_assistants.expose.expose"
       ),
-      dismissText: this.hass.localize("ui.common.cancel"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       confirm: () => {
         exposeEntities(
-          this.hass,
+          this._api.callWS,
           assistants,
           this._selectedEntities,
           true
@@ -716,6 +788,9 @@ export class VoiceAssistantsExpose extends LitElement {
       exposedEntitiesChanged: () => {
         fireEvent(this, "exposed-entities-changed");
       },
+      entityEntryUpdated: (entry) => {
+        this._extEntities = { ...this._extEntities, [entityId]: entry };
+      },
     });
   }
 
@@ -723,13 +798,7 @@ export class VoiceAssistantsExpose extends LitElement {
     navigate(window.location.pathname, { replace: true });
   }
 
-  private _handleSortingChanged(ev: CustomEvent) {
-    this._activeSorting = ev.detail;
-  }
-
-  private _handleGroupingChanged(ev: CustomEvent) {
-    this._activeGrouping = ev.detail.value;
-  }
+  private _groupActions = memoize(areaGroupActions);
 
   private _handleCollapseChanged(ev: CustomEvent) {
     this._activeCollapsed = ev.detail.value;

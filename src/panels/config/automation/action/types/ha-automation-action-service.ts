@@ -1,20 +1,31 @@
+import type { ContextType } from "@lit/context";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { assert } from "superstruct";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import { consume } from "../../../../../common/decorators/consume";
+import { servicesContext } from "../../../../../data/context";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import { hasTemplate } from "../../../../../common/string/has-template";
+import "../../../../../components/ha-checkbox";
 import "../../../../../components/ha-service-control";
 import "../../../../../components/input/ha-input";
 import type { HaInput } from "../../../../../components/input/ha-input";
 import type { ServiceAction } from "../../../../../data/script";
 import { serviceActionStruct } from "../../../../../data/script";
-import type { HomeAssistant } from "../../../../../types";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
+import { errorMessage, targetErrorText } from "../../automation-errors";
+import { AutomationFieldErrorsController } from "../../automation-field-errors";
 import type { ActionElement } from "../ha-automation-action-row";
 
 @customElement("ha-automation-action-service")
 export class HaServiceAction extends LitElement implements ActionElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: servicesContext, subscribe: true })
+  private _services!: ContextType<typeof servicesContext>;
 
   @property({ attribute: false }) public action!: ServiceAction;
 
@@ -26,32 +37,41 @@ export class HaServiceAction extends LitElement implements ActionElement {
 
   @state() private _responseChecked = false;
 
+  private readonly _fieldErrors = new AutomationFieldErrorsController(this, {
+    inlineFields: ["target", "data"],
+  });
+
   public static get defaultConfig(): ServiceAction {
     return { action: "", data: {} };
   }
 
-  protected willUpdate(changedProperties: PropertyValues) {
-    if (!changedProperties.has("action")) {
-      return;
-    }
+  public static checkUiSupport(
+    localize: LocalizeFunc,
+    action: ServiceAction
+  ): Error | undefined {
     try {
-      assert(this.action, serviceActionStruct);
+      assert(action, serviceActionStruct);
     } catch (err: any) {
-      fireEvent(this, "ui-mode-not-available", err);
-      return;
+      return err;
     }
-
     if (
-      this.action &&
-      Object.entries(this.action).some(
+      action &&
+      Object.entries(action).some(
         ([key, val]) => !["data", "target"].includes(key) && hasTemplate(val)
       )
     ) {
-      fireEvent(
-        this,
-        "ui-mode-not-available",
-        Error(this.hass.localize("ui.errors.config.no_template_editor_support"))
-      );
+      return Error(localize("ui.errors.config.no_template_editor_support"));
+    }
+    return undefined;
+  }
+
+  protected willUpdate(changedProperties: PropertyValues<this>) {
+    if (!changedProperties.has("action")) {
+      return;
+    }
+    const err = HaServiceAction.checkUiSupport(this._localize, this.action);
+    if (err) {
+      fireEvent(this, "ui-mode-not-available", err);
       return;
     }
     if (this.action.entity_id) {
@@ -72,53 +92,86 @@ export class HaServiceAction extends LitElement implements ActionElement {
     const [domain, service] = this._action.action
       ? this._action.action.split(".", 2)
       : [undefined, undefined];
+
+    const targetError = this._fieldErrors.fieldError("target");
+    const dataError = this._fieldErrors.ownFieldError("data");
+
+    const optionalResponse =
+      domain && service
+        ? !!this._services[domain]?.[service]?.response?.optional
+        : false;
+
     return html`
       <ha-service-control
         .narrow=${this.narrow}
-        .hass=${this.hass}
         .value=${this._action}
         .disabled=${this.disabled}
-        .showAdvanced=${this.hass.userData?.showAdvanced}
         .hidePicker=${!!this._action.metadata}
+        .targetError=${
+          targetError ? targetErrorText(this._localize, targetError) : undefined
+        }
+        .dataErrors=${this._fieldErrors.nestedFieldErrors("data")}
+        .dataError=${
+          dataError ? errorMessage(this._localize, dataError) : undefined
+        }
         @value-changed=${this._actionChanged}
       ></ha-service-control>
-      ${domain && service && this.hass.services[domain]?.[service]?.response
-        ? html`<ha-settings-row .narrow=${this.narrow}>
-            ${this.hass.services[domain][service].response!.optional
-              ? html`<ha-checkbox
-                  .checked=${this._action.response_variable ||
-                  this._responseChecked}
-                  .disabled=${this.disabled}
-                  @change=${this._responseCheckboxChanged}
-                  slot="prefix"
-                ></ha-checkbox>`
-              : html`<div slot="prefix" class="checkbox-spacer"></div>`}
-            <span slot="heading"
-              >${this.hass.localize(
-                "ui.panel.config.automation.editor.actions.type.service.response_variable"
-              )}</span
-            >
-            <span slot="description">
-              ${this.hass.services[domain][service].response!.optional
-                ? this.hass.localize(
-                    "ui.panel.config.automation.editor.actions.type.service.has_optional_response"
-                  )
-                : this.hass.localize(
-                    "ui.panel.config.automation.editor.actions.type.service.has_response"
-                  )}
-            </span>
-            <ha-input
-              .value=${this._action.response_variable || ""}
-              .required=${!this.hass.services[domain][service].response!
-                .optional}
-              .disabled=${this.disabled ||
-              (this.hass.services[domain][service].response!.optional &&
-                !this._action.response_variable &&
-                !this._responseChecked)}
-              @change=${this._responseVariableChanged}
-            ></ha-input>
-          </ha-settings-row>`
-        : nothing}
+      ${
+        domain && service && this._services[domain]?.[service]?.response
+          ? html`<ha-settings-row .narrow=${this.narrow}>
+              ${
+                optionalResponse
+                  ? html`<ha-checkbox
+                      .accessibleLabel=${this._localize(
+                        "ui.panel.config.automation.editor.actions.type.service.response_variable"
+                      )}
+                      .checked=${
+                        !!this._action.response_variable ||
+                        this._responseChecked
+                      }
+                      .disabled=${this.disabled}
+                      @change=${this._responseCheckboxChanged}
+                      slot="prefix"
+                    ></ha-checkbox>`
+                  : html`<div slot="prefix" class="checkbox-spacer"></div>`
+              }
+              <span
+                slot="heading"
+                class=${optionalResponse ? "clickable" : ""}
+                @click=${optionalResponse ? this._toggleCheckbox : undefined}
+                >${this._localize(
+                  "ui.panel.config.automation.editor.actions.type.service.response_variable"
+                )}</span
+              >
+              <span
+                slot="description"
+                class=${optionalResponse ? "clickable" : ""}
+                @click=${optionalResponse ? this._toggleCheckbox : undefined}
+              >
+                ${
+                  optionalResponse
+                    ? this._localize(
+                        "ui.panel.config.automation.editor.actions.type.service.has_optional_response"
+                      )
+                    : this._localize(
+                        "ui.panel.config.automation.editor.actions.type.service.has_response"
+                      )
+                }
+              </span>
+              <ha-input
+                .value=${this._action.response_variable || ""}
+                .required=${!optionalResponse}
+                .disabled=${
+                  this.disabled ||
+                  (optionalResponse &&
+                    !this._action.response_variable &&
+                    !this._responseChecked)
+                }
+                @change=${this._responseVariableChanged}
+              ></ha-input>
+            </ha-settings-row>`
+          : nothing
+      }
     `;
   }
 
@@ -134,8 +187,8 @@ export class HaServiceAction extends LitElement implements ActionElement {
       if (
         domain &&
         service &&
-        this.hass.services[domain]?.[service] &&
-        !("response" in this.hass.services[domain][service])
+        this._services[domain]?.[service] &&
+        !("response" in this._services[domain][service])
       ) {
         delete value.response_variable;
         this._responseChecked = false;
@@ -154,6 +207,13 @@ export class HaServiceAction extends LitElement implements ActionElement {
       delete value.response_variable;
     }
     fireEvent(this, "value-changed", { value });
+  }
+
+  private _toggleCheckbox(ev: Event) {
+    const checkbox = (
+      ev.currentTarget as HTMLElement
+    )?.parentElement?.querySelector("ha-checkbox");
+    checkbox?.click();
   }
 
   private _responseCheckboxChanged(ev) {
@@ -182,13 +242,11 @@ export class HaServiceAction extends LitElement implements ActionElement {
         1px solid var(--divider-color)
       );
     }
-    ha-checkbox {
-      margin-left: -16px;
-      margin-inline-start: -16px;
-      margin-inline-end: initial;
-    }
     .checkbox-spacer {
       width: 32px;
+    }
+    .clickable {
+      cursor: pointer;
     }
   `;
 }

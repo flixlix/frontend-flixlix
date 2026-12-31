@@ -1,13 +1,23 @@
+import type { ContextType } from "@lit/context";
+import { ResizeController } from "@lit-labs/observers/resize-controller";
 import type HlsType from "hls.js";
 import type { PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../common/decorators/consume";
 import { isComponentLoaded } from "../common/config/is_component_loaded";
+import { consumeLocalize } from "../common/decorators/consume-context-entry";
 import { fireEvent } from "../common/dom/fire_event";
+import {
+  claimFullscreenEnterHide,
+  FULLSCREEN_ENTER_TIME,
+} from "../common/dom/entering-fullscreen";
+import type { LocalizeFunc } from "../common/translations/localize";
 import { nextRender } from "../common/util/render-status";
 import { fetchStreamUrl } from "../data/camera";
-import type { HomeAssistant } from "../types";
+import { apiContext, configContext, connectionContext } from "../data/context";
+import { isExternal } from "../data/external";
 import "./ha-alert";
 
 type HlsLite = Omit<
@@ -15,9 +25,25 @@ type HlsLite = Omit<
   "subtitleTrackController" | "audioTrackController" | "emeController"
 >;
 
+const HIDDEN_CLEANUP_DELAY = 60000;
+
 @customElement("ha-hls-player")
-class HaHLSPlayer extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class HaHLSPlayer extends LitElement {
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: ContextType<typeof configContext>;
+
+  @state()
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  @state()
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: ContextType<typeof connectionContext>;
 
   @property() public entityid?: string;
 
@@ -51,13 +77,27 @@ class HaHLSPlayer extends LitElement {
 
   @state() private _errorIsFatal = false;
 
-  @state() private _url!: string;
+  private _url?: string;
 
   private _hlsPolyfillInstance?: HlsLite;
 
   private _exoPlayer = false;
 
+  // The app's player only follows the video when told, also when the video
+  // changes size without the window, like in a dialog that grows
+  private _exoPlayerResize = new ResizeController(this, {
+    target: null,
+    skipInitial: true,
+    callback: () => this._resizeExoPlayer(),
+  });
+
   private static streamCount = 0;
+
+  private _hiddenCleanupTimeout?: number;
+
+  // Increased on every clean up, so a start that is still waiting on the
+  // network knows it is outdated
+  private _cleanUpCount = 0;
 
   private _handleVisibilityChange = () => {
     if (document.pictureInPictureElement) {
@@ -65,19 +105,38 @@ class HaHLSPlayer extends LitElement {
       return;
     }
     if (document.hidden) {
-      this._cleanUp();
+      if (isExternal && !claimFullscreenEnterHide(this)) {
+        // The companion apps pause JavaScript timers while in the background,
+        // so a delayed clean up would not run until the app is opened again
+        this._cleanUp();
+        return;
+      }
+      this._hiddenCleanupTimeout = window.setTimeout(
+        () => {
+          this._hiddenCleanupTimeout = undefined;
+          this._cleanUp();
+        },
+        isExternal ? FULLSCREEN_ENTER_TIME : HIDDEN_CLEANUP_DELAY
+      );
+    } else if (this._hiddenCleanupTimeout) {
+      // stream was not cleaned up yet, just cancel the cleanup
+      clearTimeout(this._hiddenCleanupTimeout);
+      this._hiddenCleanupTimeout = undefined;
     } else {
-      this._resetError();
-      this._startHls();
+      this._restartHls();
     }
   };
+
+  /** The video that plays the stream, undefined while the app plays it. */
+  public get videoElement(): HTMLVideoElement | undefined {
+    return this._exoPlayer ? undefined : (this._videoEl ?? undefined);
+  }
 
   public connectedCallback() {
     super.connectedCallback();
     HaHLSPlayer.streamCount += 1;
     if (this.hasUpdated) {
-      this._resetError();
-      this._startHls();
+      this._restartHls();
     }
     document.addEventListener("visibilitychange", this._handleVisibilityChange);
   }
@@ -88,39 +147,45 @@ class HaHLSPlayer extends LitElement {
       "visibilitychange",
       this._handleVisibilityChange
     );
+    clearTimeout(this._hiddenCleanupTimeout);
+    this._hiddenCleanupTimeout = undefined;
     HaHLSPlayer.streamCount -= 1;
     this._cleanUp();
   }
 
   protected render(): TemplateResult {
     return html`
-      ${this._error
-        ? html`<ha-alert
-            alert-type="error"
-            class=${this._errorIsFatal ? "fatal" : "retry"}
-          >
-            ${this._error}
-          </ha-alert>`
-        : ""}
-      ${!this._errorIsFatal
-        ? html`<video
-            .poster=${this.posterUrl}
-            ?autoplay=${this.autoPlay}
-            .muted=${this.muted}
-            ?playsinline=${this.playsInline}
-            ?controls=${this.controls}
-            @loadeddata=${this._loadedData}
-            style=${styleMap({
-              height: this.aspectRatio == null ? "100%" : "auto",
-              aspectRatio: this.aspectRatio,
-              objectFit: this.fitMode,
-            })}
-          ></video>`
-        : ""}
+      ${
+        this._error
+          ? html`<ha-alert
+              alert-type="error"
+              class=${this._errorIsFatal ? "fatal" : "retry"}
+            >
+              ${this._error}
+            </ha-alert>`
+          : ""
+      }
+      ${
+        !this._errorIsFatal
+          ? html`<video
+              .poster=${this.posterUrl}
+              ?autoplay=${this.autoPlay}
+              .muted=${this.muted}
+              ?playsinline=${this.playsInline}
+              ?controls=${this.controls}
+              @loadeddata=${this._loadedData}
+              style=${styleMap({
+                height: this.aspectRatio == null ? "100%" : "auto",
+                aspectRatio: this.aspectRatio,
+                objectFit: this.fitMode,
+              })}
+            ></video>`
+          : ""
+      }
     `;
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
 
     const entityChanged = changedProps.has("entityid");
@@ -136,22 +201,46 @@ class HaHLSPlayer extends LitElement {
     }
   }
 
+  /** Starts the stream again, replacing a start that is still pending. */
+  private _restartHls() {
+    if (this.entityid) {
+      // The stream URL stops working once the stream has been idle for a while
+      this._getStreamUrlFromEntityId();
+      return;
+    }
+    this._cleanUp();
+    this._resetError();
+    this._startHls();
+  }
+
   private async _getStreamUrlFromEntityId(): Promise<void> {
     this._cleanUp();
     this._resetError();
+    this._url = undefined;
 
-    if (!isComponentLoaded(this.hass!, "stream")) {
+    if (!isComponentLoaded(this._config.config, "stream")) {
       this._setFatalError("Streaming component is not loaded.");
       return;
     }
 
-    if (!this.entityid) {
+    const entityId = this.entityid;
+    if (!entityId) {
       return;
     }
+    const cleanUpCount = this._cleanUpCount;
     try {
-      const { url } = await fetchStreamUrl(this.hass!, this.entityid);
+      const { url } = await fetchStreamUrl(
+        this._api.callWS,
+        this._connection.hassUrl,
+        entityId
+      );
 
-      this._url = this.hass.hassUrl(url);
+      if (cleanUpCount !== this._cleanUpCount) {
+        // Removed, hidden or switched camera while fetching
+        return;
+      }
+
+      this._url = this._connection.hassUrl(url);
       this._cleanUp();
       this._resetError();
       this._startHls();
@@ -160,18 +249,27 @@ class HaHLSPlayer extends LitElement {
       // eslint-disable-next-line
       console.error(err);
 
+      if (cleanUpCount !== this._cleanUpCount || entityId !== this.entityid) {
+        // Removed, hidden or switched camera while fetching
+        return;
+      }
       fireEvent(this, "streams", { hasAudio: false, hasVideo: false });
     }
   }
 
   private async _startHls(): Promise<void> {
-    const masterPlaylistPromise = fetch(this._url);
+    const url = this._url;
+    if (!url) {
+      return;
+    }
+    const cleanUpCount = this._cleanUpCount;
+    const masterPlaylistPromise = fetch(url);
 
     // eslint-disable-next-line @typescript-eslint/naming-convention
     const Hls: typeof HlsType = (await import("hls.js/dist/hls.light.mjs"))
       .default;
 
-    if (!this.isConnected) {
+    if (cleanUpCount !== this._cleanUpCount || !this.isConnected) {
       return;
     }
 
@@ -184,16 +282,16 @@ class HaHLSPlayer extends LitElement {
 
     if (!hlsSupported) {
       this._setFatalError(
-        this.hass.localize("ui.components.media-browser.video_not_supported")
+        this._localize("ui.components.media-browser.video_not_supported")
       );
       return;
     }
 
     const useExoPlayer =
-      this.allowExoPlayer && this.hass.auth.external?.config.hasExoPlayer;
+      this.allowExoPlayer && this._config.auth.external?.config.hasExoPlayer;
     const masterPlaylist = await (await masterPlaylistPromise).text();
 
-    if (!this.isConnected) {
+    if (cleanUpCount !== this._cleanUpCount || !this.isConnected) {
       return;
     }
 
@@ -209,9 +307,9 @@ class HaHLSPlayer extends LitElement {
     let playlist_url: string;
     if (match !== null && matchTwice === null) {
       // Only send the regular playlist url if we match exactly once
-      playlist_url = new URL(match[3], this._url).href;
+      playlist_url = new URL(match[3], url).href;
     } else {
-      playlist_url = this._url;
+      playlist_url = url;
     }
 
     const codecs = match ? `${match[1]},${match[2]}` : undefined;
@@ -233,10 +331,12 @@ class HaHLSPlayer extends LitElement {
 
   private async _renderHLSExoPlayer(url: string) {
     this._exoPlayer = true;
+    fireEvent(this, "exoplayer-changed", { active: true });
     window.addEventListener("resize", this._resizeExoPlayer);
+    this._exoPlayerResize.observe(this._videoEl);
     this.updateComplete.then(() => nextRender()).then(this._resizeExoPlayer);
     this._videoEl.style.visibility = "hidden";
-    await this.hass!.auth.external!.fireMessage({
+    await this._config.auth.external!.fireMessage({
       type: "exoplayer/play_hls",
       payload: {
         url,
@@ -250,7 +350,7 @@ class HaHLSPlayer extends LitElement {
       return;
     }
     const rect = this._videoEl.getBoundingClientRect();
-    this.hass!.auth.external!.fireMessage({
+    this._config.auth.external!.fireMessage({
       type: "exoplayer/resize",
       payload: {
         left: rect.left,
@@ -297,11 +397,10 @@ class HaHLSPlayer extends LitElement {
       lowLatencyMode: this._isLLHLSSupported(),
     });
     this._hlsPolyfillInstance = hls;
+    // Load the source once, before attaching. MEDIA_ATTACHED fires again on
+    // every recoverMediaError(), and loading there would restart the stream.
+    hls.loadSource(url);
     hls.attachMedia(videoEl);
-    hls.on(Hls.Events.MEDIA_ATTACHED, () => {
-      this._resetError();
-      hls.loadSource(url);
-    });
     hls.on(Hls.Events.FRAG_LOADED, (_event, _data: any) => {
       this._resetError();
     });
@@ -350,20 +449,27 @@ class HaHLSPlayer extends LitElement {
 
   private async _renderHLSNative(videoEl: HTMLVideoElement, url: string) {
     videoEl.src = url;
-    videoEl.addEventListener("loadedmetadata", () => {
-      videoEl.play();
-    });
+    videoEl.addEventListener(
+      "loadedmetadata",
+      () => {
+        videoEl.play();
+      },
+      { once: true }
+    );
   }
 
   private _cleanUp() {
+    this._cleanUpCount++;
     if (this._hlsPolyfillInstance) {
       this._hlsPolyfillInstance.destroy();
       this._hlsPolyfillInstance = undefined;
     }
     if (this._exoPlayer) {
       window.removeEventListener("resize", this._resizeExoPlayer);
-      this.hass!.auth.external!.fireMessage({ type: "exoplayer/stop" });
+      this._exoPlayerResize.unobserve(this._videoEl);
+      this._config.auth.external!.fireMessage({ type: "exoplayer/stop" });
       this._exoPlayer = false;
+      fireEvent(this, "exoplayer-changed", { active: false });
     }
     if (this._videoEl) {
       this._videoEl.removeAttribute("src");
@@ -413,8 +519,12 @@ class HaHLSPlayer extends LitElement {
       max-height: var(--video-max-height, calc(100vh - 97px));
     }
 
+    /* Scrolls in a player that is only as high as its picture */
     .fatal {
       display: block;
+      box-sizing: border-box;
+      max-height: 100%;
+      overflow: auto;
       padding: 100px 16px;
     }
 
@@ -425,6 +535,10 @@ class HaHLSPlayer extends LitElement {
 }
 
 declare global {
+  interface HASSDomEvents {
+    "exoplayer-changed": { active: boolean };
+  }
+
   interface HTMLElementTagNameMap {
     "ha-hls-player": HaHLSPlayer;
   }

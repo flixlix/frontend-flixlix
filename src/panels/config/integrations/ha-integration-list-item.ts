@@ -1,196 +1,217 @@
-import type { GraphicType } from "@material/mwc-list/mwc-list-item-base";
-import { ListItemBase } from "@material/mwc-list/mwc-list-item-base";
-import { styles } from "@material/mwc-list/mwc-list-item.css";
-import {
-  mdiDevices,
-  mdiFileCodeOutline,
-  mdiPackageVariant,
-  mdiWeb,
-} from "@mdi/js";
-import type { CSSResultGroup } from "lit";
+import { mdiPackageVariant, mdiPlus, mdiWeb } from "@mdi/js";
+import type { CSSResultGroup, TemplateResult } from "lit";
 import { css, html, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
-import { classMap } from "lit/directives/class-map";
-import { domainToName } from "../../../data/integration";
-import type { HomeAssistant } from "../../../types";
-import { brandsUrl } from "../../../util/brands-url";
-import type { IntegrationListItem } from "./dialog-add-integration";
-import "../../../components/ha-svg-icon";
+import { customElement, property, state } from "lit/decorators";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import "../../../components/ha-domain-icon";
+import "../../../components/ha-icon";
 import "../../../components/ha-icon-next";
+import "../../../components/ha-label";
+import "../../../components/ha-svg-icon";
 import "../../../components/ha-tooltip";
+import { HaListItemButton } from "../../../components/item/ha-list-item-button";
+import { domainToName } from "../../../data/integration";
+import type { IntegrationListItem } from "./add-integration-list";
 
 @customElement("ha-integration-list-item")
-export class HaIntegrationListItem extends ListItemBase {
-  public hass!: HomeAssistant;
+export class HaIntegrationListItem extends HaListItemButton {
+  @property({ attribute: false }) public integration!: IntegrationListItem;
 
-  @property({ attribute: false }) public integration?: IntegrationListItem;
+  // Padding, not margin, so the virtualized list measures it
+  @property({ type: Boolean, reflect: true }) public card = false;
 
-  @property({ type: String, reflect: true }) graphic: GraphicType = "medium";
+  @property({ type: Boolean, attribute: "opens-flow" }) public opensFlow =
+    false;
 
-  // eslint-disable-next-line lit/attribute-names
-  @property({ type: Boolean }) hasMeta = true;
+  @property({ type: Boolean }) public discovered = false;
 
-  // @ts-expect-error
-  protected override renderSingleLine() {
-    if (!this.integration) {
-      return nothing;
-    }
-    return html`${this.integration.name ||
-    domainToName(this.hass.localize, this.integration.domain)}
-    ${this.integration.is_helper ? " (helper)" : ""}`;
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  protected override _renderStart(): TemplateResult {
+    const integration = this.integration;
+    return html`
+      <div part="start" class="start">
+        ${
+          integration.icon
+            ? html`<ha-icon .icon=${integration.icon}></ha-icon>`
+            : html`<ha-domain-icon
+                brand-fallback
+                .domain=${integration.domain}
+              ></ha-domain-icon>`
+        }
+      </div>
+    `;
   }
 
-  // @ts-expect-error
-  protected override renderGraphic() {
-    if (!this.integration) {
-      return nothing;
-    }
-    const graphicClasses = {
-      multi: this.multipleGraphics,
-    };
-
-    return html` <span
-      class="mdc-deprecated-list-item__graphic material-icons ${classMap(
-        graphicClasses
-      )}"
-    >
-      ${this.integration.is_discovered
-        ? html`<ha-svg-icon
-            class="discovered-icon"
-            .path=${mdiDevices}
-          ></ha-svg-icon>`
-        : html`<img
-            alt=""
-            loading="lazy"
-            src=${brandsUrl(
-              {
-                domain: this.integration.domain,
-                type: "icon",
-                darkOptimized: this.hass.themes?.darkMode,
-              },
-              this.hass.auth.data.hassUrl
-            )}
-            crossorigin="anonymous"
-            referrerpolicy="no-referrer"
-          />`}
-    </span>`;
+  protected override _renderContent(): TemplateResult {
+    const integration = this.integration;
+    return html`
+      <div part="content" class="content">
+        <div part="headline" class="headline">
+          ${
+            integration.name || domainToName(this._localize, integration.domain)
+          }
+          ${
+            integration.is_helper
+              ? ` (${this._localize("ui.panel.config.integrations.config_entry.helper")})`
+              : nothing
+          }
+        </div>
+        ${
+          integration.description
+            ? html`<div part="supporting-text" class="supporting">
+                ${integration.description}
+              </div>`
+            : nothing
+        }
+      </div>
+    `;
   }
 
-  // @ts-expect-error
-  protected override renderMeta() {
-    if (!this.integration) {
-      return nothing;
-    }
-    return html`<span class="mdc-deprecated-list-item__meta material-icons">
-      ${this.integration.cloud
-        ? html` <ha-svg-icon id="icon-cloud" .path=${mdiWeb}></ha-svg-icon>
-            <ha-tooltip for="icon-cloud" placement="left"
-              >${this.hass.localize(
-                "ui.panel.config.integrations.config_entry.depends_on_cloud"
-              )}
-            </ha-tooltip>`
-        : nothing}
-      ${!this.integration.is_built_in
-        ? html`<span
-            class=${this.integration.overwrites_built_in
-              ? "overwrites"
-              : "custom"}
-          >
-            <ha-svg-icon
-              id="icon-custom"
-              .path=${mdiPackageVariant}
-            ></ha-svg-icon>
-            <ha-tooltip for="icon-custom" placement="left"
-              >${this.hass.localize(
-                this.integration.overwrites_built_in
-                  ? "ui.panel.config.integrations.config_entry.custom_overwrites_core"
-                  : "ui.panel.config.integrations.config_entry.custom_integration"
-              )}</ha-tooltip
-            ></span
-          >`
-        : nothing}
-      ${!this.integration.config_flow &&
-      !this.integration.integrations &&
-      !this.integration.iot_standards
-        ? html` <ha-svg-icon
-              id="icon-yaml"
-              .path=${mdiFileCodeOutline}
-              class="open-in-new"
-            ></ha-svg-icon>
-            <ha-tooltip for="icon-yaml" placement="left">
-              ${this.hass.localize(
-                "ui.panel.config.integrations.config_entry.yaml_only"
-              )}
-            </ha-tooltip>`
-        : html`<ha-icon-next></ha-icon-next>`}
-    </span>`;
+  protected override _renderEnd(): TemplateResult {
+    const integration = this.integration;
+    const yamlOnly =
+      !integration.result &&
+      !integration.config_flow &&
+      !integration.integrations &&
+      !integration.iot_standards;
+    return html`
+      <div part="end" class="end">
+        ${
+          this.discovered
+            ? html`<ha-label dense>
+                ${this._localize("ui.panel.config.integrations.discovered")}
+              </ha-label>`
+            : nothing
+        }
+        ${
+          integration.cloud
+            ? html`<ha-svg-icon
+                  id="icon-cloud"
+                  class="status"
+                  .path=${mdiWeb}
+                ></ha-svg-icon>
+                <ha-tooltip for="icon-cloud" placement="left">
+                  ${this._localize(
+                    "ui.panel.config.integrations.config_entry.depends_on_cloud"
+                  )}
+                </ha-tooltip>`
+            : nothing
+        }
+        ${
+          !integration.is_built_in
+            ? html`<ha-svg-icon
+                  id="icon-custom"
+                  class=${`status ${
+                    integration.overwrites_built_in ? "overwrites" : "custom"
+                  }`}
+                  .path=${mdiPackageVariant}
+                ></ha-svg-icon>
+                <ha-tooltip for="icon-custom" placement="left">
+                  ${this._localize(
+                    integration.overwrites_built_in
+                      ? "ui.panel.config.integrations.config_entry.custom_overwrites_core"
+                      : "ui.panel.config.integrations.config_entry.custom_integration"
+                  )}
+                </ha-tooltip>`
+            : nothing
+        }
+        ${
+          yamlOnly
+            ? html`<ha-label id="label-yaml" class="yaml" dense>
+                  ${this._localize(
+                    "ui.panel.config.integrations.config_entry.yaml_label"
+                  )}
+                </ha-label>
+                <ha-tooltip for="label-yaml" placement="left">
+                  ${this._localize(
+                    "ui.panel.config.integrations.config_entry.yaml_only"
+                  )}
+                </ha-tooltip>`
+            : nothing
+        }
+        ${
+          this.opensFlow && !yamlOnly
+            ? html`<ha-svg-icon
+                class="add action"
+                .path=${mdiPlus}
+              ></ha-svg-icon>`
+            : html`<ha-icon-next class="action"></ha-icon-next>`
+        }
+      </div>
+    `;
   }
 
-  static get styles(): CSSResultGroup {
-    return [
-      styles,
-      css`
-        :host {
-          --mdc-list-side-padding: 24px;
-          --mdc-list-item-graphic-size: 40px;
-        }
-        :host([graphic="avatar"]:not([twoLine])),
-        :host([graphic="icon"]:not([twoLine])) {
-          height: 48px;
-        }
-        span.material-icons:first-of-type {
-          margin-inline-start: 0px !important;
-          margin-inline-end: var(
-            --mdc-list-item-graphic-margin,
-            16px
-          ) !important;
-          direction: var(--direction);
-        }
-        span.material-icons:last-of-type {
-          margin-inline-start: auto !important;
-          margin-inline-end: 0px !important;
-          direction: var(--direction);
-        }
-        img {
-          width: 40px;
-          height: 40px;
-        }
-        .discovered-icon {
-          --mdc-icon-size: 40px;
-          color: var(--primary-color);
-        }
-        .mdc-deprecated-list-item__meta {
-          width: auto;
-          white-space: nowrap;
-        }
-        .mdc-deprecated-list-item__meta > * {
-          margin-right: 8px;
-          margin-inline-end: 8px;
-          margin-inline-start: initial;
-        }
-        .mdc-deprecated-list-item__meta > *:last-child {
-          margin-right: 0px;
-          margin-inline-end: 0px;
-          margin-inline-start: initial;
-        }
-        ha-icon-next {
-          margin-right: 8px;
-          margin-inline-end: 8px;
-          margin-inline-start: initial;
-        }
-        .open-in-new {
-          --mdc-icon-size: 22px;
-          padding: 1px;
-        }
-        .custom {
-          color: var(--warning-color);
-        }
-        .overwrites {
-          color: var(--error-color);
-        }
-      `,
-    ];
-  }
+  static styles: CSSResultGroup = [
+    HaListItemButton.styles,
+    css`
+      :host([card]) {
+        padding: 0 var(--ha-space-4) var(--ha-space-2);
+        box-sizing: border-box;
+        --ha-list-item-focus-radius: var(--ha-border-radius-lg);
+      }
+      :host([card]) .base {
+        border: 1px solid var(--ha-color-border-neutral-quiet);
+        border-radius: var(--ha-border-radius-lg);
+        overflow: hidden;
+      }
+      .start {
+        --mdc-icon-size: 32px;
+        height: 32px;
+      }
+      /* The inline image's line box pushes it off center */
+      .start ha-domain-icon {
+        display: flex;
+      }
+      .end {
+        color: var(--ha-color-text-secondary);
+        display: flex;
+        align-items: center;
+        gap: var(--ha-space-1);
+      }
+      /* Raise the icons above the row's hit area so their tooltips open */
+      .end ha-svg-icon {
+        position: relative;
+        z-index: 1;
+      }
+      .end .status {
+        --mdc-icon-size: 20px;
+      }
+      .end .action {
+        margin-inline-start: var(--ha-space-2);
+      }
+      /* Below the row's hit area */
+      .end ha-icon-next {
+        z-index: -1;
+        color: var(--ha-color-on-neutral-quiet);
+      }
+      .end ha-label {
+        border: none;
+        --ha-label-background-color: var(
+          --ha-color-fill-primary-normal-resting
+        );
+        --ha-label-text-color: var(--ha-color-on-primary-normal);
+      }
+      .end .add {
+        color: var(--primary-color);
+      }
+      .end ha-label.yaml {
+        --ha-label-background-color: var(
+          --ha-color-fill-neutral-normal-resting
+        );
+        --ha-label-text-color: var(--ha-color-on-neutral-normal);
+      }
+      .end .custom {
+        color: var(--warning-color);
+      }
+      .end .overwrites {
+        color: var(--error-color);
+      }
+    `,
+  ];
 }
 
 declare global {

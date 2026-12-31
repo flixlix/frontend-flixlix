@@ -1,6 +1,7 @@
 import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import "../../../../components/ha-dialog";
 import "../../../../components/ha-dialog-footer";
@@ -9,7 +10,8 @@ import "../../../../components/ha-form/ha-form";
 import "../../../../components/ha-button";
 import type { SchemaUnion } from "../../../../components/ha-form/types";
 import type { LovelaceResourcesMutableParams } from "../../../../data/lovelace/resource";
-import type { HomeAssistant } from "../../../../types";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import type { LovelaceResourceDetailsDialogParams } from "./show-dialog-lovelace-resource-detail";
 
 const detectResourceType = (url?: string) => {
@@ -30,8 +32,10 @@ const detectResourceType = (url?: string) => {
 };
 
 @customElement("dialog-lovelace-resource-detail")
-export class DialogLovelaceResourceDetail extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class DialogLovelaceResourceDetail extends DirtyStateProviderMixin<
+  Partial<LovelaceResourcesMutableParams>
+>()(LitElement) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _params?: LovelaceResourceDetailsDialogParams;
 
@@ -57,6 +61,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
       };
     }
     this._open = true;
+    this._initDirtyTracking({ type: "deep" }, this._data);
   }
 
   public closeDialog(): void {
@@ -76,34 +81,30 @@ export class DialogLovelaceResourceDetail extends LitElement {
 
     const dialogTitle =
       this._params.resource?.url ||
-      this.hass!.localize(
-        "ui.panel.config.lovelace.resources.detail.new_resource"
-      );
+      this._localize("ui.panel.config.lovelace.resources.detail.new_resource");
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        prevent-scrim-close
+        .preventScrimClose=${this.isDirtyState}
         header-title=${dialogTitle}
         @closed=${this._dialogClosed}
       >
         <ha-alert
           alert-type="warning"
-          .title=${this.hass!.localize(
+          .title=${this._localize(
             "ui.panel.config.lovelace.resources.detail.warning_header"
           )}
         >
-          ${this.hass!.localize(
+          ${this._localize(
             "ui.panel.config.lovelace.resources.detail.warning_text"
           )}
         </ha-alert>
 
         <ha-form
           autofocus
-          .schema=${this._schema(this._data)}
+          .schema=${this._schema(this._data, this._localize)}
           .data=${this._data}
-          .hass=${this.hass}
           .error=${this._error}
           .computeLabel=${this._computeLabel}
           @value-changed=${this._valueChanged}
@@ -115,20 +116,27 @@ export class DialogLovelaceResourceDetail extends LitElement {
             slot="secondaryAction"
             @click=${this.closeDialog}
           >
-            ${this.hass!.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._updateResource}
-            .disabled=${urlInvalid || !this._data?.res_type || this._submitting}
+            .disabled=${
+              urlInvalid ||
+              !this._data?.res_type ||
+              this._submitting ||
+              !this.isDirtyState
+            }
           >
-            ${this._params.resource
-              ? this.hass!.localize(
-                  "ui.panel.config.lovelace.resources.detail.update"
-                )
-              : this.hass!.localize(
-                  "ui.panel.config.lovelace.resources.detail.create"
-                )}
+            ${
+              this._params.resource
+                ? this._localize(
+                    "ui.panel.config.lovelace.resources.detail.update"
+                  )
+                : this._localize(
+                    "ui.panel.config.lovelace.resources.detail.create"
+                  )
+            }
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
@@ -136,7 +144,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
   }
 
   private _schema = memoizeOne(
-    (data) =>
+    (data, localize: LocalizeFunc) =>
       [
         {
           name: "url",
@@ -153,13 +161,13 @@ export class DialogLovelaceResourceDetail extends LitElement {
               options: [
                 {
                   value: "module",
-                  label: this.hass!.localize(
+                  label: localize(
                     "ui.panel.config.lovelace.resources.types.module"
                   ),
                 },
                 {
                   value: "css",
-                  label: this.hass!.localize(
+                  label: localize(
                     "ui.panel.config.lovelace.resources.types.css"
                   ),
                 },
@@ -167,7 +175,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
                   ? ([
                       {
                         value: "js",
-                        label: this.hass!.localize(
+                        label: localize(
                           "ui.panel.config.lovelace.resources.types.js"
                         ),
                       },
@@ -177,7 +185,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
                   ? ([
                       {
                         value: "html",
-                        label: this.hass!.localize(
+                        label: localize(
                           "ui.panel.config.lovelace.resources.types.html"
                         ),
                       },
@@ -193,7 +201,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
   private _computeLabel = (
     entry: SchemaUnion<ReturnType<typeof this._schema>>
   ): string =>
-    this.hass.localize(
+    this._localize(
       `ui.panel.config.lovelace.resources.detail.${
         entry.name === "res_type" ? "type" : entry.name
       }`
@@ -204,6 +212,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
     if (!this._data!.res_type) {
       const type = detectResourceType(this._data!.url);
       if (!type) {
+        this._updateDirtyState(this._data!);
         return;
       }
       this._data = {
@@ -211,6 +220,7 @@ export class DialogLovelaceResourceDetail extends LitElement {
         res_type: type,
       };
     }
+    this._updateDirtyState(this._data!);
   }
 
   private async _updateResource() {
@@ -227,7 +237,8 @@ export class DialogLovelaceResourceDetail extends LitElement {
           this._data! as LovelaceResourcesMutableParams
         );
       }
-      this._params = undefined;
+      this._markDirtyStateClean();
+      this.closeDialog();
     } catch (err: any) {
       this._error = { base: err?.message || "Unknown error" };
     } finally {

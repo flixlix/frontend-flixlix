@@ -1,7 +1,10 @@
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-alert";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog-footer";
@@ -11,10 +14,12 @@ import type {
   HaFormSchema,
   SchemaUnion,
 } from "../../../../components/ha-form/types";
+import { apiContext } from "../../../../data/context";
 import { extractApiErrorMessage } from "../../../../data/hassio/common";
 import { changeMountOptions } from "../../../../data/supervisor/mounts";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantApi } from "../../../../types";
 import type { LocalBackupLocationDialogParams } from "./show-dialog-local-backup-location";
 
 const SCHEMA = [
@@ -25,9 +30,18 @@ const SCHEMA = [
   },
 ] as const satisfies HaFormSchema[];
 
+interface LocalBackupLocationFormState {
+  default_backup_mount: string | null | undefined;
+}
+
 @customElement("dialog-local-backup-location")
-class LocalBackupLocationDialog extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class LocalBackupLocationDialog extends DirtyStateProviderMixin<LocalBackupLocationFormState>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _dialogParams?: LocalBackupLocationDialogParams;
 
@@ -44,6 +58,10 @@ class LocalBackupLocationDialog extends LitElement {
   ): Promise<void> {
     this._dialogParams = dialogParams;
     this._open = true;
+    this._initDirtyTracking(
+      { type: "shallow" },
+      { default_backup_mount: undefined }
+    );
   }
 
   public closeDialog(): void {
@@ -64,33 +82,33 @@ class LocalBackupLocationDialog extends LitElement {
     }
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           `ui.panel.config.backup.dialogs.local_backup_location.title`
         )}
-        prevent-scrim-close
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
-        ${this._error
-          ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-          : nothing}
+        ${
+          this._error
+            ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+            : nothing
+        }
 
         <p>
-          ${this.hass.localize(
+          ${this._localize(
             `ui.panel.config.backup.dialogs.local_backup_location.description`
           )}
         </p>
         <ha-form
           autofocus
-          .hass=${this.hass}
           .data=${this._data}
           .schema=${SCHEMA}
           .computeLabel=${this._computeLabelCallback}
           @value-changed=${this._valueChanged}
         ></ha-form>
         <ha-alert alert-type="info">
-          ${this.hass.localize(
+          ${this._localize(
             `ui.panel.config.backup.dialogs.local_backup_location.note`
           )}
         </ha-alert>
@@ -100,14 +118,14 @@ class LocalBackupLocationDialog extends LitElement {
             appearance="plain"
             @click=${this.closeDialog}
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-button
-            .disabled=${this._waiting || !this._data}
+            .disabled=${this._waiting || !this.isDirtyState}
             slot="primaryAction"
             @click=${this._changeMount}
           >
-            ${this.hass.localize("ui.common.save")}
+            ${this._localize("ui.common.save")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
@@ -117,7 +135,7 @@ class LocalBackupLocationDialog extends LitElement {
   private _computeLabelCallback = (
     schema: SchemaUnion<typeof SCHEMA>
   ): string =>
-    this.hass.localize(
+    this._localize(
       `ui.panel.config.backup.dialogs.local_backup_location.options.${schema.name}.name`
     ) || schema.name;
 
@@ -126,6 +144,9 @@ class LocalBackupLocationDialog extends LitElement {
     this._data = {
       default_backup_mount: newLocation === "/backup" ? null : newLocation,
     };
+    this._updateDirtyState({
+      default_backup_mount: this._data.default_backup_mount,
+    });
   }
 
   private async _changeMount() {
@@ -135,12 +156,13 @@ class LocalBackupLocationDialog extends LitElement {
     this._error = undefined;
     this._waiting = true;
     try {
-      await changeMountOptions(this.hass, this._data);
+      await changeMountOptions(this._api.callWS, this._data);
     } catch (err: any) {
-      this._error = extractApiErrorMessage(err);
+      this._error = extractApiErrorMessage(err, this._localize);
       this._waiting = false;
       return;
     }
+    this._markDirtyStateClean();
     this.closeDialog();
   }
 

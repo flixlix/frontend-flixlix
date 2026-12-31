@@ -1,22 +1,29 @@
+import type { ContextType } from "@lit/context";
 import { mdiClose, mdiDragHorizontalVariant, mdiPencil } from "@mdi/js";
+import type { HassEntityStates } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { repeat } from "lit/directives/repeat";
+import { consume } from "../../../common/decorators/consume";
+import { preserveUnchangedEntityStatesRecord } from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
-import { entityUseDeviceName } from "../../../common/entity/compute_entity_name";
-import { computeRTL } from "../../../common/util/compute_rtl";
+import { computeEntityPickerDisplay } from "../../../common/entity/compute_entity_name_display";
 import "../../../components/entity/ha-entity-picker";
 import type { HaEntityPicker } from "../../../components/entity/ha-entity-picker";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-sortable";
+import "../../../components/item/ha-list-item-base";
+import "../../../components/list/ha-list-base";
+import {
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../../data/context";
 import type { HaEntityPickerEntityFilterFunc } from "../../../data/entity/entity";
-import type { HomeAssistant } from "../../../types";
 import type { EntityConfig } from "../entity-rows/types";
 
 @customElement("hui-entity-editor")
 export class HuiEntityEditor extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public entities?: EntityConfig[];
 
   @property({ attribute: false })
@@ -27,6 +34,31 @@ export class HuiEntityEditor extends LitElement {
   @property({ type: Boolean }) public required = true;
 
   @property({ attribute: "can-edit", type: Boolean }) public canEdit?;
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: HuiEntityEditor, states) {
+      const picked: HassEntityStates = {};
+      for (const item of this.entities ?? []) {
+        if (item?.entity && states?.[item.entity]) {
+          picked[item.entity] = states[item.entity];
+        }
+      }
+      return preserveUnchangedEntityStatesRecord(this._stateObjs, picked);
+    },
+    watch: ["entities"],
+  })
+  private _stateObjs: HassEntityStates = {};
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   private _entityKeys = new WeakMap<EntityConfig, string>();
 
@@ -39,35 +71,24 @@ export class HuiEntityEditor extends LitElement {
   }
 
   private _renderItem(item: EntityConfig, index: number) {
-    const stateObj = this.hass.states[item.entity];
+    const stateObj = this._stateObjs[item.entity];
 
-    const useDeviceName =
-      stateObj && entityUseDeviceName(stateObj, this.hass.entities);
-
-    const isRTL = computeRTL(this.hass);
-
-    const primary =
-      (stateObj &&
-        this.hass.formatEntityName(
-          stateObj,
-          useDeviceName ? { type: "device" } : { type: "entity" }
-        )) ||
-      item.entity;
-
-    const secondary =
-      stateObj &&
-      this.hass.formatEntityName(
-        stateObj,
-        useDeviceName
-          ? [{ type: "area" }]
-          : [{ type: "area" }, { type: "device" }],
-        {
-          separator: isRTL ? " ◂ " : " ▸ ",
-        }
-      );
+    const { primary, secondary } = stateObj
+      ? computeEntityPickerDisplay(
+          {
+            entities: this._registries.entities,
+            devices: this._registries.devices,
+            areas: this._registries.areas,
+            floors: this._registries.floors,
+            language: this._i18n.language,
+            translationMetadata: this._i18n.translationMetadata,
+          },
+          stateObj
+        )
+      : { primary: item.entity, secondary: undefined };
 
     return html`
-      <ha-md-list-item class="item">
+      <ha-list-item-base class="item">
         <ha-svg-icon
           class="handle"
           .path=${mdiDragHorizontalVariant}
@@ -75,27 +96,29 @@ export class HuiEntityEditor extends LitElement {
         ></ha-svg-icon>
 
         <div slot="headline" class="label">${primary}</div>
-        ${secondary
-          ? html`<div slot="supporting-text" class="description">
-              ${secondary}
-            </div>`
-          : nothing}
+        ${
+          secondary
+            ? html`<div slot="supporting-text" class="description">
+                ${secondary}
+              </div>`
+            : nothing
+        }
         <ha-icon-button
           slot="end"
           .item=${item}
           .index=${index}
-          .label=${this.hass.localize("ui.common.edit")}
+          .label=${this._i18n.localize("ui.common.edit")}
           .path=${mdiPencil}
           @click=${this._editItem}
         ></ha-icon-button>
         <ha-icon-button
           slot="end"
           .index=${index}
-          .label=${this.hass.localize("ui.common.delete")}
+          .label=${this._i18n.localize("ui.common.delete")}
           .path=${mdiClose}
           @click=${this._deleteItem}
         ></ha-icon-button>
-      </ha-md-list-item>
+      </ha-list-item-base>
     `;
   }
 
@@ -125,58 +148,60 @@ export class HuiEntityEditor extends LitElement {
 
     return html`
       <h3>
-        ${this.label ||
-        `${this.hass.localize("ui.panel.lovelace.editor.card.generic.entities")}${
-          this.required
-            ? ` (${this.hass.localize("ui.panel.lovelace.editor.card.config.required")})`
-            : ""
-        }`}
+        ${
+          this.label ||
+          `${this._i18n.localize("ui.panel.lovelace.editor.card.generic.entities")}${
+            this.required
+              ? ` (${this._i18n.localize("ui.panel.lovelace.editor.card.config.required")})`
+              : ""
+          }`
+        }
       </h3>
-      ${this.canEdit
-        ? html`
-            <div class="items-container">
-              <ha-sortable
-                handle-selector=".handle"
-                draggable-selector=".item"
-                @item-moved=${this._entityMoved}
-              >
-                <ha-md-list>
-                  ${this.entities.map((item, index) =>
-                    this._renderItem(item, index)
-                  )}
-                </ha-md-list>
-              </ha-sortable>
-            </div>
-          `
-        : html`<ha-sortable
-            handle-selector=".handle"
-            @item-moved=${this._entityMoved}
-          >
-            <div class="entities">
-              ${repeat(
-                this.entities,
-                (entityConf) => this._getKey(entityConf),
-                (entityConf, index) => html`
-                  <div class="entity" data-entity-id=${entityConf.entity}>
-                    <div class="handle">
-                      <ha-svg-icon
-                        .path=${mdiDragHorizontalVariant}
-                      ></ha-svg-icon>
+      ${
+        this.canEdit
+          ? html`
+              <div class="items-container">
+                <ha-sortable
+                  handle-selector=".handle"
+                  draggable-selector=".item"
+                  @item-moved=${this._entityMoved}
+                >
+                  <ha-list-base>
+                    ${this.entities.map((item, index) =>
+                      this._renderItem(item, index)
+                    )}
+                  </ha-list-base>
+                </ha-sortable>
+              </div>
+            `
+          : html`<ha-sortable
+              handle-selector=".handle"
+              @item-moved=${this._entityMoved}
+            >
+              <div class="entities">
+                ${repeat(
+                  this.entities,
+                  (entityConf) => this._getKey(entityConf),
+                  (entityConf, index) => html`
+                    <div class="entity" data-entity-id=${entityConf.entity}>
+                      <div class="handle">
+                        <ha-svg-icon
+                          .path=${mdiDragHorizontalVariant}
+                        ></ha-svg-icon>
+                      </div>
+                      <ha-entity-picker
+                        .value=${entityConf.entity}
+                        .index=${index}
+                        .entityFilter=${this.entityFilter}
+                        @value-changed=${this._valueChanged}
+                      ></ha-entity-picker>
                     </div>
-                    <ha-entity-picker
-                      .hass=${this.hass}
-                      .value=${entityConf.entity}
-                      .index=${index}
-                      .entityFilter=${this.entityFilter}
-                      @value-changed=${this._valueChanged}
-                    ></ha-entity-picker>
-                  </div>
-                `
-              )}
-            </div>
-          </ha-sortable>`}
+                  `
+                )}
+              </div>
+            </ha-sortable>`
+      }
       <ha-entity-picker
-        .hass=${this.hass}
         .entityFilter=${this.entityFilter}
         @value-changed=${this._addEntity}
         add-button
@@ -225,9 +250,6 @@ export class HuiEntityEditor extends LitElement {
   }
 
   static styles = css`
-    ha-entity-picker {
-      margin-top: 8px;
-    }
     .entity {
       display: flex;
       align-items: center;
@@ -246,20 +268,28 @@ export class HuiEntityEditor extends LitElement {
     .entity ha-entity-picker {
       flex-grow: 1;
     }
-    ha-md-list {
-      gap: 8px;
-      padding-top: 0;
+    ha-entity-picker:is([add-button]) {
+      display: block;
+      margin-inline-start: var(--ha-space-1);
+      margin-bottom: var(--ha-space-1);
     }
-    ha-md-list-item {
+    ha-list-base {
+      --ha-list-gap: var(--ha-space-2);
+      --ha-list-padding: 0 0 var(--ha-space-2);
+    }
+    ha-list-base:has(> *) {
+      margin-bottom: var(--ha-space-2);
+    }
+    ha-list-item-base {
       border: 1px solid var(--divider-color);
-      border-radius: 8px;
-      --ha-md-list-item-gap: 0;
-      --md-list-item-top-space: 0;
-      --md-list-item-bottom-space: 0;
-      --md-list-item-leading-space: 12px;
-      --md-list-item-trailing-space: 4px;
-      --md-list-item-two-line-container-height: 48px;
-      --md-list-item-one-line-container-height: 48px;
+      border-radius: var(--ha-border-radius-md);
+      --ha-row-item-gap: 0;
+      --ha-row-item-padding-block: 0;
+      --ha-row-item-padding-inline: var(--ha-space-3) var(--ha-space-1);
+    }
+    ha-list-item-base::part(start),
+    ha-list-item-base::part(end) {
+      color: var(--ha-color-text-secondary);
     }
     .handle {
       cursor: move;
@@ -270,8 +300,8 @@ export class HuiEntityEditor extends LitElement {
       margin-bottom: 8px;
       display: block;
     }
-    ha-md-list-item .label,
-    ha-md-list-item .description {
+    ha-list-item-base .label,
+    ha-list-item-base .description {
       text-overflow: ellipsis;
       overflow: hidden;
       white-space: nowrap;

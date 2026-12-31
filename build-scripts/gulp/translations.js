@@ -1,10 +1,7 @@
-/* eslint-disable max-classes-per-file */
-
 import { deleteAsync } from "del";
 import { glob } from "glob";
 import gulp from "gulp";
 import rename from "gulp-rename";
-import merge from "lodash.merge";
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -12,7 +9,8 @@ import { PassThrough, Transform } from "node:stream";
 import { finished } from "node:stream/promises";
 import env from "../env.cjs";
 import paths from "../paths.cjs";
-import "./fetch-nightly-translations.js";
+import { mergeTranslations } from "./merge-translations.js";
+import "./fetch-nightly-translations.mts";
 
 const inFrontendDir = "translations/frontend";
 const inBackendDir = "translations/backend";
@@ -58,11 +56,12 @@ class CustomJSON extends Transform {
 class MergeJSON extends Transform {
   _objects = [];
 
-  constructor(stem, startObj = {}, reviver = null) {
+  constructor(stem, startObj = {}, reviver = null, prune = false) {
     super({ objectMode: true, allowHalfOpen: false });
     this._stem = stem;
     this._startObj = structuredClone(startObj);
     this._reviver = reviver;
+    this._prune = prune;
   }
 
   // eslint-disable-next-line @typescript-eslint/naming-convention
@@ -74,7 +73,11 @@ class MergeJSON extends Transform {
 
   // eslint-disable-next-line @typescript-eslint/naming-convention
   async _flush(callback) {
-    const mergedObj = merge(this._startObj, ...this._objects);
+    const mergedObj = mergeTranslations(
+      this._startObj,
+      this._objects,
+      this._prune
+    );
     this._outFile.contents = Buffer.from(JSON.stringify(mergedObj));
     this._outFile.stem = this._stem;
     callback(null, this._outFile);
@@ -133,6 +136,9 @@ const lokaliseTransform = (data, path, original = data) => {
 };
 
 gulp.task("clean-translations", () => deleteAsync([workDir]));
+
+// Keep translationMetadata.json, the dev server's rspack watcher imports it.
+const cleanTranslationOutput = () => deleteAsync([outDir]);
 
 const makeWorkDir = () => mkdir(workDir, { recursive: true });
 
@@ -234,9 +240,8 @@ const createTranslations = async () => {
   // translation as a failsafe for untranslated strings, and merges all parent
   // tags into one file for each specific subtag
   //
-  // TODO: This is a naive interpretation of BCP47 that should be improved.
-  //       Will be OK for now as long as we don't have anything more complicated
-  // than a base translation + region.
+  // Fallback follows the tag's prefixes, not its script, so a script subtag
+  // can fall back to a base language written in another script.
   const masterStream = gulp
     .src(`${workDir}/en.json`)
     .pipe(new PassThrough({ objectMode: true }));
@@ -259,7 +264,7 @@ const createTranslations = async () => {
     }
     const mergeStream = gulp
       .src(mergeFiles, { allowEmpty: true })
-      .pipe(new MergeJSON(locale, enMaster, emptyReviver));
+      .pipe(new MergeJSON(locale, enMaster, emptyReviver, true));
     mergesFinished.push(finished(mergeStream));
     mergeStream.pipe(hashStream, { end: false });
   }
@@ -304,7 +309,7 @@ gulp.task(
   gulp.series(
     gulp.parallel(
       "fetch-nightly-translations",
-      gulp.series("clean-translations", makeWorkDir)
+      gulp.series(cleanTranslationOutput, makeWorkDir)
     ),
     createTestTranslation,
     createMasterTranslation,

@@ -1,15 +1,16 @@
 import { mdiCheck, mdiClose } from "@mdi/js";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import "../../components/ha-button";
 import "../../components/ha-control-button";
-import "../../components/ha-dialog";
+import "../../components/ha-adaptive-dialog";
 import "../../components/ha-dialog-footer";
 import "../../components/input/ha-input";
 import type { HaInput } from "../../components/input/ha-input";
-import type { HomeAssistant } from "../../types";
 import type { HassDialog } from "../make-dialog-manager";
 import type { EnterCodeDialogParams } from "./show-enter-code-dialog";
 
@@ -33,7 +34,7 @@ export class DialogEnterCode
   extends LitElement
   implements HassDialog<EnterCodeDialogParams>
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _dialogParams?: EnterCodeDialogParams;
 
@@ -87,7 +88,7 @@ export class DialogEnterCode
 
   private _numberClick(e: MouseEvent): void {
     const val = (e.currentTarget! as any).value;
-    this._input!.value = this._input!.value + val;
+    this._input!.value = (this._input!.value ?? "") + val;
     this._showClearButton = true;
   }
 
@@ -102,8 +103,15 @@ export class DialogEnterCode
     this._showClearButton = !!val;
   }
 
+  private _handleKeyDown(ev: KeyboardEvent) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      this._submit();
+    }
+  }
+
   protected render() {
-    if (!this._dialogParams || !this.hass) {
+    if (!this._dialogParams) {
       return nothing;
     }
 
@@ -111,11 +119,12 @@ export class DialogEnterCode
 
     if (isText) {
       return html`
-        <ha-dialog
-          .hass=${this.hass}
+        <ha-adaptive-dialog
           .open=${this._open}
-          header-title=${this._dialogParams.title ??
-          this.hass.localize("ui.dialogs.enter_code.title")}
+          header-title=${
+            this._dialogParams.title ??
+            this._localize("ui.dialogs.enter_code.title")
+          }
           width="small"
           @closed=${this._dialogClosed}
         >
@@ -123,11 +132,11 @@ export class DialogEnterCode
             class="input"
             ?autofocus=${!this._narrow}
             id="code"
-            .label=${this.hass.localize("ui.dialogs.enter_code.input_label")}
+            .label=${this._localize("ui.dialogs.enter_code.input_label")}
             type="password"
-            autoValidate
-            validateOnInitialRender
+            auto-validate
             pattern=${ifDefined(this._dialogParams.codePattern)}
+            @keydown=${this._handleKeyDown}
             inputmode="text"
           ></ha-input>
           <ha-dialog-footer slot="footer">
@@ -136,21 +145,24 @@ export class DialogEnterCode
               appearance="plain"
               @click=${this._cancel}
             >
-              ${this._dialogParams.cancelText ??
-              this.hass.localize("ui.common.cancel")}
+              ${
+                this._dialogParams.cancelText ??
+                this._localize("ui.common.cancel")
+              }
             </ha-button>
             <ha-button slot="primaryAction" @click=${this._submit}>
-              ${this._dialogParams.submitText ??
-              this.hass.localize("ui.common.submit")}
+              ${
+                this._dialogParams.submitText ??
+                this._localize("ui.common.submit")
+              }
             </ha-button>
           </ha-dialog-footer>
-        </ha-dialog>
+        </ha-adaptive-dialog>
       `;
     }
 
     return html`
-      <ha-dialog
-        .hass=${this.hass}
+      <ha-adaptive-dialog
         .open=${this._open}
         header-title=${this._dialogParams.title ?? "Enter code"}
         width="small"
@@ -160,11 +172,12 @@ export class DialogEnterCode
           <ha-input
             @input=${this._inputValueChange}
             id="code"
-            .label=${this.hass.localize("ui.dialogs.enter_code.input_label")}
+            .label=${this._localize("ui.dialogs.enter_code.input_label")}
             type="password"
             inputmode="numeric"
             ?autofocus=${!this._narrow}
             password-toggle
+            @keydown=${this._handleKeyDown}
           ></ha-input>
           <div class="keypad">
             ${BUTTONS.map((value) =>
@@ -176,7 +189,7 @@ export class DialogEnterCode
                         @click=${this._clear}
                         class="clear"
                         .disabled=${!this._showClearButton}
-                        .label=${this.hass!.localize("ui.common.clear")}
+                        .label=${this._localize("ui.common.clear")}
                       >
                         <ha-svg-icon path=${mdiClose}></ha-svg-icon>
                       </ha-control-button>
@@ -186,8 +199,10 @@ export class DialogEnterCode
                         <ha-control-button
                           @click=${this._submit}
                           class="submit"
-                          .label=${this._dialogParams!.submitText ??
-                          this.hass!.localize("ui.common.submit")}
+                          .label=${
+                            this._dialogParams!.submitText ??
+                            this._localize("ui.common.submit")
+                          }
                         >
                           <ha-svg-icon path=${mdiCheck}></ha-svg-icon>
                         </ha-control-button>
@@ -204,12 +219,12 @@ export class DialogEnterCode
             )}
           </div>
         </div>
-      </ha-dialog>
+      </ha-adaptive-dialog>
     `;
   }
 
   static styles = css`
-    ha-dialog {
+    ha-adaptive-dialog {
       /* Place above other dialogs */
       --dialog-z-index: 104;
     }

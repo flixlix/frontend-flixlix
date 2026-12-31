@@ -1,16 +1,20 @@
-import "@home-assistant/webawesome/dist/components/popup/popup";
-import type WaPopup from "@home-assistant/webawesome/dist/components/popup/popup";
-import { css, html, LitElement } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { css, html, LitElement, nothing } from "lit";
 import { classMap } from "lit/directives/class-map";
+import {
+  customElement,
+  property,
+  query,
+  queryAssignedElements,
+  state,
+} from "lit/decorators";
+import { ifDefined } from "lit/directives/if-defined";
+import { styleMap } from "lit/directives/style-map";
 import { fireEvent } from "../common/dom/fire_event";
+import { popoverSupported } from "../common/feature-detect/support-popover";
 import { nextRender } from "../common/util/render-status";
 
 export type ToastCloseReason =
-  | "dismiss"
-  | "action"
-  | "timeout"
-  | "programmatic";
+  "dismiss" | "action" | "timeout" | "programmatic";
 
 export interface ToastClosedEventDetail {
   reason: ToastCloseReason;
@@ -20,13 +24,25 @@ export interface ToastClosedEventDetail {
 export class HaToast extends LitElement {
   @property({ attribute: "label-text" }) public labelText = "";
 
+  @property({ attribute: "supporting-text" }) public supportingText?: string;
+
+  @property({ attribute: "announce-text" }) public announceText?: string;
+
   @property({ type: Number, attribute: "timeout-ms" }) public timeoutMs = 4000;
 
-  @query("wa-popup")
-  private _popup?: WaPopup;
+  @property({ type: Number, attribute: "bottom-offset" }) public bottomOffset =
+    0;
+
+  @property({ type: Boolean }) public stacked = false;
 
   @query(".toast")
   private _toast?: HTMLDivElement;
+
+  @queryAssignedElements({ slot: "action", flatten: true })
+  private _actionElements?: Element[];
+
+  @queryAssignedElements({ slot: "dismiss", flatten: true })
+  private _dismissElements?: Element[];
 
   @state() private _active = false;
 
@@ -34,9 +50,29 @@ export class HaToast extends LitElement {
 
   private _dismissTimer?: ReturnType<typeof setTimeout>;
 
+  // When the running dismiss timer ends. Kept while disconnected.
+  private _dismissAt?: number;
+
   private _closeReason: ToastCloseReason = "programmatic";
 
   private _transitionId = 0;
+
+  // The last request, to continue it after a move to another parent.
+  private _shown = false;
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    if (!this._active) {
+      return;
+    }
+    if (this._shown && this._dismissAt !== undefined) {
+      this._setDismissTimer(this._dismissAt);
+    } else if (this._shown) {
+      this.show();
+    } else {
+      this.hide(this._closeReason);
+    }
+  }
 
   public disconnectedCallback(): void {
     clearTimeout(this._dismissTimer);
@@ -46,9 +82,10 @@ export class HaToast extends LitElement {
 
   public async show(): Promise<void> {
     clearTimeout(this._dismissTimer);
+    this._dismissAt = undefined;
+    this._shown = true;
 
     if (this._active && this._visible) {
-      this._popup?.reposition();
       this._setDismissTimer();
       return;
     }
@@ -62,7 +99,7 @@ export class HaToast extends LitElement {
       return;
     }
 
-    this._popup?.reposition();
+    this._showToastPopover();
     await nextRender();
 
     if (transitionId !== this._transitionId) {
@@ -82,6 +119,8 @@ export class HaToast extends LitElement {
 
   public async hide(reason: ToastCloseReason = "programmatic"): Promise<void> {
     clearTimeout(this._dismissTimer);
+    this._dismissAt = undefined;
+    this._shown = false;
     this._closeReason = reason;
 
     if (!this._active) {
@@ -102,6 +141,7 @@ export class HaToast extends LitElement {
       return;
     }
 
+    this._hideToastPopover();
     this._active = false;
     await this.updateComplete;
 
@@ -115,12 +155,51 @@ export class HaToast extends LitElement {
     this.hide(reason);
   }
 
-  private _setDismissTimer() {
+  private _setDismissTimer(dismissAt = Date.now() + this.timeoutMs) {
     if (this.timeoutMs > 0) {
+      this._dismissAt = dismissAt;
       this._dismissTimer = setTimeout(() => {
         this.hide("timeout");
-      }, this.timeoutMs);
+      }, dismissAt - Date.now());
     }
+  }
+
+  private _isPopoverOpen(): boolean {
+    if (!this._toast || !popoverSupported) {
+      return false;
+    }
+
+    try {
+      return this._toast.matches(":popover-open");
+    } catch {
+      return false;
+    }
+  }
+
+  private _showToastPopover(): void {
+    if (
+      !this._toast ||
+      this.stacked ||
+      !popoverSupported ||
+      this._isPopoverOpen()
+    ) {
+      return;
+    }
+
+    this._toast.showPopover?.();
+  }
+
+  private _hideToastPopover(): void {
+    if (
+      !this._toast ||
+      this.stacked ||
+      !popoverSupported ||
+      !this._isPopoverOpen()
+    ) {
+      return;
+    }
+
+    this._toast.hidePopover?.();
   }
 
   private async _waitForTransitionEnd(): Promise<void> {
@@ -138,74 +217,92 @@ export class HaToast extends LitElement {
   }
 
   protected render() {
+    const hasAction =
+      (this._actionElements?.length ?? 0) > 0 ||
+      (this._dismissElements?.length ?? 0) > 0;
+
     return html`
-      <wa-popup
-        placement="top"
-        .active=${this._active}
-        .distance=${16}
-        skidding="0"
-        flip
-        shift
+      <div
+        class=${classMap({
+          toast: true,
+          active: this._active,
+          stacked: this.stacked,
+          visible: this._visible,
+        })}
+        style=${styleMap({
+          "--ha-toast-bottom-offset": `${this.bottomOffset}px`,
+        })}
+        popover=${ifDefined(
+          popoverSupported && !this.stacked ? "manual" : undefined
+        )}
       >
-        <div id="toast-anchor" slot="anchor" aria-hidden="true"></div>
-        <div
-          class=${classMap({
-            toast: true,
-            visible: this._visible,
-          })}
-          role="status"
-          aria-live="polite"
-        >
-          <span class="message">${this.labelText}</span>
-          <div class="actions">
-            <slot name="action"></slot>
-            <slot name="dismiss"></slot>
-          </div>
+        <div class="text">
+          <span
+            class=${classMap({
+              message: true,
+              "has-supporting-text": !!this.supportingText,
+            })}
+            >${this.labelText}</span
+          >
+          ${
+            this.supportingText
+              ? html`<span class="supporting-text"
+                  >${this.supportingText}</span
+                >`
+              : nothing
+          }
         </div>
-      </wa-popup>
+        <div class=${classMap({ actions: true, "has-action": hasAction })}>
+          <slot name="action"></slot>
+          <slot name="dismiss"></slot>
+        </div>
+      </div>
+      <span
+        class="assistive-message"
+        role="status"
+        aria-live=${this._active ? "polite" : "off"}
+        aria-atomic="true"
+      >
+        ${
+          this.announceText ??
+          [this.labelText, this.supportingText].filter(Boolean).join(" ")
+        }
+      </span>
     `;
   }
 
   static override styles = css`
-    #toast-anchor {
-      position: fixed;
-      bottom: calc(var(--ha-space-2) + var(--safe-area-inset-bottom));
-      inset-inline-start: 50%;
-      transform: translateX(-50%);
-      width: 1px;
-      height: 1px;
-      opacity: 0;
-      pointer-events: none;
-    }
-
-    wa-popup::part(popup) {
-      padding: 0;
-      border-radius: var(--ha-border-radius-sm);
-      box-shadow: var(--wa-shadow-l);
-      overflow: hidden;
-    }
-
     .toast {
-      box-sizing: border-box;
-      min-width: min(
-        350px,
-        calc(
-          100vw - var(--ha-space-4) - var(--safe-area-inset-left) - var(
-              --safe-area-inset-right
-            )
-        )
+      position: fixed;
+      inset-block-start: auto;
+      inset-inline-end: auto;
+      inset-block-end: calc(
+        var(--safe-area-inset-bottom, 0px) + var(--ha-space-4) +
+          var(--ha-toast-bottom-offset, 0px)
       );
-      max-width: 650px;
+      inset-inline-start: 50%;
+      margin: 0;
+      width: max-content;
+      height: auto;
+      border: none;
+      overflow: hidden;
+      box-sizing: border-box;
+      min-width: min(350px, calc(var(--safe-width) - var(--ha-space-4)));
+      max-width: min(650px, var(--safe-width));
       min-height: 48px;
       display: flex;
       align-items: center;
       gap: var(--ha-space-2);
-      padding: var(--ha-space-2) var(--ha-space-3);
+      padding: var(--ha-space-3) var(--ha-space-4);
       color: var(--ha-color-on-neutral-loud);
       background-color: var(--ha-color-neutral-10);
       border-radius: var(--ha-border-radius-sm);
+      box-shadow: var(--wa-shadow-l);
       opacity: 0;
-      transform: translateY(var(--ha-space-2));
+      transform: translate(
+        calc(-50% * var(--scale-direction)),
+        var(--ha-space-2)
+      );
       transition:
         opacity var(--ha-animation-duration-fast, 150ms) ease,
         transform var(--ha-animation-duration-fast, 150ms) ease;
@@ -213,12 +310,48 @@ export class HaToast extends LitElement {
 
     .toast.visible {
       opacity: 1;
+      transform: translate(calc(-50% * var(--scale-direction)), 0);
+    }
+
+    .toast.stacked {
+      position: static;
+      transform: translateY(var(--ha-space-2));
+    }
+
+    .toast.stacked.visible {
       transform: translateY(0);
     }
 
-    .message {
+    .toast:not(.active) {
+      display: none;
+    }
+
+    .text {
+      display: flex;
+      flex-direction: column;
       flex: 1;
       min-width: 0;
+    }
+
+    .supporting-text {
+      color: var(--ha-color-neutral-70);
+      font-size: var(--ha-font-size-s);
+    }
+
+    .message.has-supporting-text {
+      font-weight: var(--ha-font-weight-medium);
+    }
+
+    .assistive-message {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
 
     .actions {
@@ -228,15 +361,18 @@ export class HaToast extends LitElement {
       color: var(--ha-color-on-neutral-loud);
     }
 
-    @media all and (max-width: 450px), all and (max-height: 500px) {
-      wa-popup::part(popup) {
-        border-radius: var(--ha-border-radius-square);
-      }
+    ::slotted(ha-icon-button) {
+      margin-inline: calc(var(--ha-space-1) * -1);
+    }
 
+    .actions:not(.has-action) {
+      display: none;
+    }
+
+    @media all and (max-width: 450px), all and (max-height: 500px) {
       .toast {
-        min-width: calc(
-          100vw - var(--safe-area-inset-left) - var(--safe-area-inset-right)
-        );
+        min-width: var(--safe-width);
+        max-width: var(--safe-width);
         border-radius: var(--ha-border-radius-square);
       }
     }

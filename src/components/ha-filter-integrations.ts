@@ -1,168 +1,230 @@
+import type { ContextType } from "@lit/context";
 import { mdiFilterVariantRemove } from "@mdi/js";
-import type { CSSResultGroup } from "lit";
+import type { CSSResultGroup, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import { repeat } from "lit/directives/repeat";
+import { createRef, ref } from "lit/directives/ref";
+import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
+import { consume } from "../common/decorators/consume";
+import {
+  FilterPanelController,
+  filterPanelStyles,
+} from "../common/controllers/filter-panel-controller";
+import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
 import { stringCompare } from "../common/string/compare";
 import type { LocalizeFunc } from "../common/translations/localize";
+import { internationalizationContext, manifestsContext } from "../data/context";
+import type { ListFilterValue } from "../data/data_table_filters";
+import {
+  hasFilterSelection,
+  listFilterCount,
+  listFilterValue,
+} from "../data/data_table_filters";
 import type { IntegrationManifest } from "../data/integration";
-import { domainToName, fetchIntegrationManifests } from "../data/integration";
-import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
-import "./ha-check-list-item";
+import { domainToName } from "../data/integration";
 import "./ha-domain-icon";
 import "./ha-expansion-panel";
-import "./ha-list";
-import "./input/ha-input-search";
-import type { HaInputSearch } from "./input/ha-input-search";
+import "./ha-badge";
+import "./ha-filter-list";
+import type { FilterListItem } from "./ha-filter-list";
+import "./ha-svg-icon";
+import "./ha-tooltip";
+
+const isListed = (manifest: IntegrationManifest) =>
+  !manifest.integration_type ||
+  !["entity", "system", "hardware"].includes(manifest.integration_type);
+
+export interface IntegrationFilterCount {
+  key: string;
+  path: string;
+  count: number;
+  label: string;
+  color?: string;
+}
 
 @customElement("ha-filter-integrations")
 export class HaFilterIntegrations extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @property({ attribute: false }) public value?: string[];
+  // A plain list of domains is sent while patterns are off
+  @property({ attribute: false }) public value?: string[] | ListFilterValue;
 
   @property({ type: Boolean }) public narrow = false;
 
   @property({ type: Boolean, reflect: true }) public expanded = false;
 
-  @state() private _manifests?: IntegrationManifest[];
+  /** Lets free text be picked too, which sends a list filter value */
+  @property({ type: Boolean, attribute: "allow-patterns" })
+  public allowPatterns = false;
 
-  @state() private _shouldRender = false;
+  /** Counts to show beside each integration, by domain. */
+  @property({ attribute: false }) public counts?: Record<
+    string,
+    IntegrationFilterCount[]
+  >;
 
-  @state() private _filter?: string;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: manifestsContext, subscribe: true })
+  @state()
+  private _manifests?: ContextType<typeof manifestsContext>;
+
+  private _manifestList = memoizeOne(
+    (manifests: ContextType<typeof manifestsContext>) =>
+      Object.values(manifests)
+  );
+
+  @state() private _search = "";
+
+  private _content = createRef<HTMLElement>();
+
+  private _panel = new FilterPanelController(this, this._content);
 
   protected render() {
+    const manifests = this._manifests
+      ? this._manifestList(this._manifests)
+      : undefined;
+
+    const count = listFilterCount(listFilterValue(this.value));
+
     return html`
       <ha-expansion-panel
         left-chevron
         .expanded=${this.expanded}
-        @expanded-will-change=${this._expandedWillChange}
         @expanded-changed=${this._expandedChanged}
       >
         <div slot="header" class="header">
-          ${this.hass.localize("ui.panel.config.integrations.caption")}
-          ${this.value?.length
-            ? html`<div class="badge">${this.value?.length}</div>
-                <ha-icon-button
-                  .path=${mdiFilterVariantRemove}
-                  @click=${this._clearFilter}
-                ></ha-icon-button>`
-            : nothing}
+          ${this._i18n.localize("ui.panel.config.integrations.caption")}
+          ${
+            count
+              ? html`<div class="badge">${count}</div>
+                  <ha-icon-button
+                    .path=${mdiFilterVariantRemove}
+                    .label=${this._i18n.localize(
+                      "ui.components.subpage-data-table.clear_filter"
+                    )}
+                    @click=${this._clearFilter}
+                  ></ha-icon-button>`
+              : nothing
+          }
         </div>
-        ${this._manifests && this._shouldRender
-          ? html`<ha-input-search
-                appearance="outlined"
-                .value=${this._filter}
-                @input=${this._handleSearchChange}
-              >
-              </ha-input-search>
-              <ha-list
-                class="ha-scrollbar"
-                @click=${this._handleItemClick}
-                multi
-              >
-                ${repeat(
-                  this._integrations(
-                    this.hass.localize,
-                    this._manifests,
-                    this._filter,
-                    this.value
-                  ),
-                  (i) => i.domain,
-                  (integration) =>
-                    html`<ha-check-list-item
-                      .value=${integration.domain}
-                      .selected=${(this.value || []).includes(
-                        integration.domain
-                      )}
-                      graphic="icon"
-                    >
-                      <ha-domain-icon
-                        slot="graphic"
-                        .hass=${this.hass}
-                        .domain=${integration.domain}
-                        brand-fallback
-                      ></ha-domain-icon>
-                      ${integration.name}
-                    </ha-check-list-item>`
-                )}
-              </ha-list> `
-          : nothing}
       </ha-expansion-panel>
+      ${
+        this._panel.showContent
+          ? html`<div class="content" ${ref(this._content)}>
+              ${
+                manifests
+                  ? html`<ha-filter-list
+                      .items=${this._integrations(
+                        this._i18n.localize,
+                        manifests,
+                        this._i18n.locale.language,
+                        this.counts
+                      )}
+                      .value=${listFilterValue(this.value)}
+                      .label=${this._i18n.localize(
+                        "ui.panel.config.integrations.caption"
+                      )}
+                      .search=${this._search}
+                      .allowPatterns=${this.allowPatterns}
+                      @filter-list-search-changed=${this._searchChanged}
+                      @filter-list-value-changed=${this._valueChanged}
+                    ></ha-filter-list>`
+                  : nothing
+              }
+            </div>`
+          : nothing
+      }
     `;
   }
 
-  protected updated(changed) {
-    if (changed.has("expanded") && this.expanded) {
-      setTimeout(() => {
-        if (!this.expanded) return;
-        this.renderRoot.querySelector("ha-list")!.style.height =
-          `${this.clientHeight - 49 - 4 - 32}px`;
-        // 49px - height of a header + 1px
-        // 4px - padding-top of the search-input
-        // 32px - height of the search input
-      }, 300);
-    }
-  }
+  private _renderCounts(
+    domain: string,
+    allCounts: Record<string, IntegrationFilterCount[]> | undefined
+  ): TemplateResult | undefined {
+    const counts = allCounts?.[domain];
 
-  private _expandedWillChange(ev) {
-    this._shouldRender = ev.detail.expanded;
+    if (!counts?.length) {
+      return undefined;
+    }
+
+    return html`<span
+      slot="supporting-text"
+      style=${styleMap({
+        display: "flex",
+        "flex-wrap": "wrap",
+        gap: "var(--ha-space-1)",
+        "margin-top": "var(--ha-space-1)",
+        "--ha-badge-size": "22px",
+        "--ha-badge-icon-size": "14px",
+        "--ha-badge-font-size": "var(--ha-font-size-xs)",
+      })}
+    >
+      ${counts.map(
+        (item) =>
+          html`<ha-badge
+              id="count-${domain}-${item.key}"
+              role="img"
+              aria-label=${item.label}
+              style=${styleMap({ "--badge-color": item.color })}
+            >
+              <ha-svg-icon slot="icon" .path=${item.path}></ha-svg-icon>
+              ${item.count}
+            </ha-badge>
+            <ha-tooltip for="count-${domain}-${item.key}">
+              ${item.label}
+            </ha-tooltip>`
+      )}
+    </span>`;
   }
 
   private _expandedChanged(ev) {
     this.expanded = ev.detail.expanded;
   }
 
-  protected async firstUpdated() {
-    this._manifests = await fetchIntegrationManifests(this.hass);
-    this.hass.loadBackendTranslation("title");
+  protected firstUpdated() {
+    this._i18n.loadBackendTranslation("title");
   }
 
   private _integrations = memoizeOne(
     (
       localize: LocalizeFunc,
       manifest: IntegrationManifest[],
-      filter: string | undefined,
-      _value
-    ) =>
+      language: string,
+      counts: Record<string, IntegrationFilterCount[]> | undefined
+    ): FilterListItem[] =>
       manifest
+        .filter(isListed)
         .map((mnfst) => ({
-          ...mnfst,
-          name: domainToName(localize, mnfst.domain, mnfst),
+          value: mnfst.domain,
+          label: domainToName(localize, mnfst.domain, mnfst),
+          keywords: [mnfst.domain],
+          icon: html`<ha-domain-icon
+            slot="start"
+            .domain=${mnfst.domain}
+            brand-fallback
+          ></ha-domain-icon>`,
+          supporting: this._renderCounts(mnfst.domain, counts),
         }))
-        .filter(
-          (mnfst) =>
-            (!mnfst.integration_type ||
-              !["entity", "system", "hardware"].includes(
-                mnfst.integration_type
-              )) &&
-            (!filter ||
-              mnfst.name.toLowerCase().includes(filter) ||
-              mnfst.domain.toLowerCase().includes(filter))
-        )
-        .sort((a, b) =>
-          stringCompare(a.name, b.name, this.hass.locale.language)
-        )
+        .sort((a, b) => stringCompare(a.label, b.label, language))
   );
 
-  private _handleItemClick(ev) {
-    const listItem = ev.target.closest("ha-check-list-item");
-    const value = listItem?.value;
-    if (!value) {
-      return;
-    }
-    if (this.value?.includes(value)) {
-      this.value = this.value?.filter((val) => val !== value);
-    } else {
-      this.value = [...(this.value || []), value];
-    }
-    listItem.selected = this.value?.includes(value);
+  private _searchChanged(ev: HASSDomEvent<{ search: string }>) {
+    this._search = ev.detail.search;
+  }
+
+  private _valueChanged(ev: HASSDomEvent<{ value: ListFilterValue }>) {
+    const value = ev.detail.value;
+    this.value = this.allowPatterns ? value : (value.ids ?? []);
 
     fireEvent(this, "data-table-filter-changed", {
-      value: this.value,
+      value: hasFilterSelection(value)
+        ? this.allowPatterns
+          ? value
+          : value.ids
+        : undefined,
       items: undefined,
     });
   }
@@ -176,26 +238,10 @@ export class HaFilterIntegrations extends LitElement {
     });
   }
 
-  private _handleSearchChange(ev: InputEvent) {
-    const target = ev.target as HaInputSearch;
-    this._filter = (target.value ?? "").toLowerCase();
-  }
-
   static get styles(): CSSResultGroup {
     return [
-      haStyleScrollbar,
+      filterPanelStyles,
       css`
-        :host {
-          border-bottom: 1px solid var(--divider-color);
-        }
-        :host([expanded]) {
-          flex: 1;
-          height: 0;
-        }
-        ha-expansion-panel {
-          --ha-card-border-radius: var(--ha-border-radius-square);
-          --expansion-panel-content-padding: 0;
-        }
         .header {
           display: flex;
           align-items: center;
@@ -203,9 +249,6 @@ export class HaFilterIntegrations extends LitElement {
         .header ha-icon-button {
           margin-inline-start: auto;
           margin-inline-end: 8px;
-        }
-        ha-check-list-item {
-          --mdc-list-item-graphic-margin: var(--ha-space-4);
         }
         .badge {
           display: inline-block;
@@ -222,10 +265,6 @@ export class HaFilterIntegrations extends LitElement {
           text-align: center;
           padding: 0px 2px;
           color: var(--text-primary-color);
-        }
-        ha-input-search {
-          display: block;
-          padding: var(--ha-space-1) var(--ha-space-2) 0;
         }
       `,
     ];

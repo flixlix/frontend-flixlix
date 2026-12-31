@@ -1,19 +1,17 @@
+import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { property, state } from "lit/decorators";
-import { computeRTLDirection } from "../../../common/util/compute_rtl";
+import { consume } from "../../../common/decorators/consume";
+import { computeRTL, emitRTLDirection } from "../../../common/util/compute_rtl";
+import { internationalizationContext } from "../../../data/context";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
-import { haStyleScrollbar } from "../../../resources/styles";
 import type { HomeAssistant } from "../../../types";
-import type {
-  LovelaceCard,
-  LovelaceCardEditor,
-  LovelaceGridOptions,
-} from "../types";
+import { createErrorCardElement } from "../create-element/create-element-base";
+import type { LovelaceCard, LovelaceCardEditor } from "../types";
 import "./hui-card";
 import type { HuiCard } from "./hui-card";
-import type { StackCardConfig } from "./types";
-import { createErrorCardElement } from "../create-element/create-element-base";
 import type { HuiErrorCard } from "./hui-error-card";
+import type { StackCardConfig } from "./types";
 
 export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
   extends LitElement
@@ -28,7 +26,19 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
     return { cards: [] };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    this._cards?.forEach((card) => {
+      card.hass = hass;
+    });
+  }
 
   @property({ type: Boolean }) public preview = false;
 
@@ -40,16 +50,19 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
 
   @property({ attribute: false }) public layout?: string;
 
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: (i18n) =>
+      i18n
+        ? computeRTL(i18n.language, i18n.translationMetadata.translations)
+        : false,
+  })
+  private _rtl = false;
+
   public getCardSize(): number | Promise<number> {
     return 1;
-  }
-
-  public getGridOptions(): LovelaceGridOptions {
-    return {
-      columns: 12,
-      rows: "auto",
-      min_columns: 3,
-    };
   }
 
   public setConfig(config: T): void {
@@ -72,25 +85,15 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
     }
   }
 
-  protected update(changedProperties) {
+  protected update(changedProperties: PropertyValues<this>) {
     super.update(changedProperties);
 
-    if (this._cards) {
-      if (changedProperties.has("hass")) {
-        this._cards.forEach((card) => {
-          card.hass = this.hass;
-        });
-        if (this._errorCard) {
-          this._errorCard.hass = this.hass;
-        }
-      }
-      if (changedProperties.has("preview")) {
-        this._cards.forEach((card) => {
-          card.preview = this.preview;
-        });
-        if (this._errorCard) {
-          this._errorCard.preview = this.preview;
-        }
+    if (this._cards && changedProperties.has("preview")) {
+      this._cards.forEach((card) => {
+        card.preview = this.preview;
+      });
+      if (this._errorCard) {
+        this._errorCard.preview = this.preview;
       }
     }
 
@@ -101,7 +104,7 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
 
   private _createCardElement(cardConfig: LovelaceCardConfig) {
     const element = document.createElement("hui-card");
-    element.hass = this.hass;
+    element.hass = this._hass;
     element.preview = this.preview;
     element.config = cardConfig;
     element.load();
@@ -114,14 +117,12 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
     }
 
     return html`
-      ${this._config.title
-        ? html`<h1 class="card-header">${this._config.title}</h1>`
-        : ""}
-      <div
-        id="root"
-        class="ha-scrollbar"
-        dir=${this.hass ? computeRTLDirection(this.hass) : "ltr"}
-      >
+      ${
+        this._config.title
+          ? html`<h1 class="card-header">${this._config.title}</h1>`
+          : ""
+      }
+      <div id="root" dir=${emitRTLDirection(this._rtl)}>
         ${this._cards}
         ${this.preview && this._errorCard ? this._errorCard : nothing}
       </div>
@@ -129,7 +130,6 @@ export abstract class HuiStackCard<T extends StackCardConfig = StackCardConfig>
   }
 
   static sharedStyles = [
-    haStyleScrollbar,
     css`
       .card-header {
         color: var(--ha-card-header-color, var(--primary-text-color));

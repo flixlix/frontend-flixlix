@@ -1,129 +1,135 @@
-import "@lit-labs/virtualizer";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { ContextType } from "@lit/context";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import memoizeOne from "memoize-one";
-import { fireEvent } from "../../../common/dom/fire_event";
-import { computeEntityNameList } from "../../../common/entity/compute_entity_name_display";
-import { computeStateName } from "../../../common/entity/compute_state_name";
-import { computeRTL } from "../../../common/util/compute_rtl";
+import { arrayWith, arrayWithout } from "../../../common/array/array-with";
+import { consume } from "../../../common/decorators/consume";
+import type { HASSDomTargetEvent } from "../../../common/dom/fire_event";
+import {
+  computeEntityPickerDisplay,
+  computeEntitySearchLabels,
+} from "../../../common/entity/compute_entity_name_display";
 import "../../../components/ha-button";
-import "../../../components/ha-check-list-item";
 import "../../../components/ha-dialog";
 import "../../../components/ha-dialog-footer";
-import "../../../components/ha-list";
 import "../../../components/ha-state-icon";
 import "../../../components/input/ha-input-search";
 import type { HaInputSearch } from "../../../components/input/ha-input-search";
+import "../../../components/item/ha-list-item-option";
+import "../../../components/list/ha-list-selectable-virtualized";
+import type { HaListVirtualizedItem } from "../../../components/list/ha-list-virtualized";
+import {
+  configContext,
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../../data/context";
 import type { ExposeEntitySettings } from "../../../data/expose";
 import { voiceAssistants } from "../../../data/expose";
-import { haStyle, haStyleScrollbar } from "../../../resources/styles";
-import { loadVirtualizer } from "../../../resources/virtualizer";
-import type { HomeAssistant } from "../../../types";
-import "./entity-voice-settings";
+import { DialogMixin } from "../../../dialogs/dialog-mixin";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
+import { haStyle } from "../../../resources/styles";
 import type { ExposeEntityDialogParams } from "./show-dialog-expose-entity";
 
-interface FilteredEntity {
-  entity: HassEntity;
-  nameList: (string | undefined)[];
+interface ExposeEntityRow extends HaListVirtualizedItem {
+  stateObj: HassEntityState;
 }
 
 @customElement("dialog-expose-entity")
-class DialogExposeEntity extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @state() private _params?: ExposeEntityDialogParams;
-
-  @state() private _open = false;
-
+class DialogExposeEntity extends DirtyStateProviderMixin<string[]>()(
+  DialogMixin<ExposeEntityDialogParams>(LitElement)
+) {
   @state() private _filter?: string;
 
   @state() private _selected: string[] = [];
 
-  public willUpdate(): void {
-    if (!this.hasUpdated) {
-      loadVirtualizer();
-    }
+  @state() private _dialogReady = false;
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    this._initDirtyTracking({ type: "deep" }, this._selected);
   }
 
-  public async showDialog(params: ExposeEntityDialogParams): Promise<void> {
-    this._params = params;
-    this._open = true;
-  }
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  protected _i18n!: ContextType<typeof internationalizationContext>;
 
-  public closeDialog(): void {
-    this._open = false;
-  }
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  protected _config!: ContextType<typeof configContext>;
 
-  private _dialogClosed(): void {
-    this._params = undefined;
-    this._selected = [];
-    this._filter = undefined;
-    fireEvent(this, "dialog-closed", { dialog: this.localName });
-  }
+  @consume({ context: statesContext, subscribe: true })
+  protected _states!: ContextType<typeof statesContext>;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  protected _registries!: ContextType<typeof registriesContext>;
 
   protected render() {
-    if (!this._params) {
+    if (!this.params) {
       return nothing;
     }
 
-    const header = this.hass.localize(
+    const header = this._i18n.localize(
       "ui.panel.config.voice_assistants.expose.expose_dialog.header"
     );
-    const subtitle = this.hass.localize(
+    const subtitle = this._i18n.localize(
       "ui.panel.config.voice_assistants.expose.expose_dialog.expose_to",
       {
-        assistants: this._params.filterAssistants
+        assistants: this.params.filterAssistants
           .map((ass) => voiceAssistants[ass].name)
           .join(", "),
       }
     );
 
     const entities = this._filterEntities(
-      this._params.exposedEntities,
+      this.params.exposedEntities,
+      this._registries,
       this._filter
     );
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
-        .open=${this._open}
+        open
         header-title=${header}
         header-subtitle=${subtitle}
-        prevent-scrim-close
-        @closed=${this._dialogClosed}
+        .preventScrimClose=${this.isDirtyState}
+        @after-show=${this._dialogShown}
       >
         <ha-input-search
           appearance="outlined"
           .value=${this._filter}
           @input=${this._filterChanged}
         ></ha-input-search>
-        <ha-list multi>
-          <lit-virtualizer
-            scroller
-            class="ha-scrollbar"
-            @click=${this._itemClicked}
-            .items=${entities}
-            .renderItem=${this._renderItem}
-          >
-          </lit-virtualizer>
-        </ha-list>
+        ${
+          this._dialogReady
+            ? html`<ha-list-selectable-virtualized
+                multi
+                aria-label=${header}
+                .rows=${entities}
+                .rowRenderer=${this._renderItem}
+                @ha-list-item-selected=${this._handleItemToggled}
+                @ha-list-item-deselected=${this._handleItemToggled}
+              ></ha-list-selectable-virtualized>`
+            : nothing
+        }
         <ha-dialog-footer slot="footer">
           <ha-button
             slot="secondaryAction"
             appearance="plain"
             @click=${this.closeDialog}
           >
-            ${this.hass!.localize("ui.common.cancel")}
+            ${this._i18n.localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._expose}
             .disabled=${this._selected.length === 0}
           >
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.voice_assistants.expose.expose_dialog.expose_entities",
               { count: this._selected.length }
             )}
@@ -133,79 +139,74 @@ class DialogExposeEntity extends LitElement {
     `;
   }
 
-  private _handleSelected = (ev) => {
-    const entityId = ev.target.value;
-    if (ev.detail.selected) {
-      if (this._selected.includes(entityId)) {
-        return;
-      }
-      this._selected = [...this._selected, entityId];
-    } else {
-      this._selected = this._selected.filter((item) => item !== entityId);
-    }
-  };
-
-  private _itemClicked(ev) {
-    const listItem = ev.target.closest("ha-check-list-item");
-    listItem.selected = !listItem.selected;
+  private _dialogShown() {
+    this._dialogReady = true;
   }
 
-  private _filterChanged(e: InputEvent) {
-    this._filter = (e.target as HaInputSearch).value;
+  private _handleItemToggled(ev: CustomEvent<number>) {
+    const entityId = this._filterEntities(
+      this.params!.exposedEntities,
+      this._registries,
+      this._filter
+    )[ev.detail]?.id;
+    if (!entityId) {
+      return;
+    }
+
+    this._selected =
+      ev.type === "ha-list-item-selected"
+        ? arrayWith(this._selected, entityId)
+        : arrayWithout(this._selected, entityId);
+    this._updateDirtyState(this._selected);
+  }
+
+  private _filterChanged(e: HASSDomTargetEvent<HaInputSearch>) {
+    this._filter = e.target.value;
   }
 
   private _filterEntities = memoizeOne(
     (
       exposedEntities: Record<string, ExposeEntitySettings>,
+      registries: ContextType<typeof registriesContext>,
       filter?: string
-    ): FilteredEntity[] => {
+    ): ExposeEntityRow[] => {
       const lowerFilter = filter?.toLowerCase();
-      const result: FilteredEntity[] = [];
+      const result: ExposeEntityRow[] = [];
 
-      for (const entity of Object.values(this.hass.states)) {
+      for (const entity of Object.values(this._states)) {
         if (
-          this._params!.filterAssistants.every(
+          this.params!.filterAssistants.every(
             (ass) => exposedEntities[entity.entity_id]?.[ass]
           )
         ) {
           continue;
         }
 
-        const nameList = computeEntityNameList(
-          entity,
-          [{ type: "entity" }, { type: "device" }, { type: "area" }],
-          this.hass.entities,
-          this.hass.devices,
-          this.hass.areas,
-          this.hass.floors
-        );
-
-        if (!lowerFilter) {
-          result.push({ entity, nameList });
+        if (
+          !lowerFilter ||
+          entity.entity_id.toLowerCase().includes(lowerFilter)
+        ) {
+          result.push({
+            id: entity.entity_id,
+            interactive: true,
+            stateObj: entity,
+          });
           continue;
         }
 
-        if (entity.entity_id.toLowerCase().includes(lowerFilter)) {
-          result.push({ entity, nameList });
-          continue;
-        }
+        const { friendlyName, deviceName, parentDeviceName, areaName } =
+          computeEntitySearchLabels(entity, registries);
 
-        const entityName = computeStateName(entity);
-        if (entityName?.toLowerCase().includes(lowerFilter)) {
-          result.push({ entity, nameList });
-          continue;
-        }
-
-        const [, deviceName, areaName] = nameList;
-
-        if (deviceName?.toLowerCase().includes(lowerFilter)) {
-          result.push({ entity, nameList });
-          continue;
-        }
-
-        if (areaName?.toLowerCase().includes(lowerFilter)) {
-          result.push({ entity, nameList });
-          continue;
+        if (
+          [friendlyName, deviceName, parentDeviceName, areaName].some((name) =>
+            name?.toLowerCase().includes(lowerFilter)
+          )
+        ) {
+          result.push({
+            id: entity.entity_id,
+            interactive: true,
+            stateObj: entity,
+          });
         }
       }
 
@@ -213,102 +214,81 @@ class DialogExposeEntity extends LitElement {
     }
   );
 
-  private _renderItem = (item: FilteredEntity) => {
-    const { entity: entityState, nameList } = item;
-    const [entityName, deviceName, areaName] = nameList;
-
-    const isRTL = computeRTL(this.hass);
-    const primary = entityName || deviceName || entityState.entity_id;
-    const context = [areaName, entityName ? deviceName : undefined]
-      .filter(Boolean)
-      .join(isRTL ? " ◂ " : " ▸ ");
-    const showEntityId = this.hass.userData?.showEntityIdPicker;
+  private _renderItem = (row: ExposeEntityRow) => {
+    const entityState = row.stateObj;
+    const { primary, secondary: context } = computeEntityPickerDisplay(
+      {
+        entities: this._registries.entities,
+        devices: this._registries.devices,
+        areas: this._registries.areas,
+        floors: this._registries.floors,
+        language: this._i18n.language,
+        translationMetadata: this._i18n.translationMetadata,
+      },
+      entityState
+    );
+    const showEntityId = this._config?.userData?.showEntityIdPicker;
 
     return html`
-      <ha-check-list-item
-        graphic="icon"
-        ?twoLine=${context}
-        ?threeLine=${showEntityId}
-        .value=${entityState.entity_id}
-        .selected=${this._selected.includes(entityState.entity_id)}
-        @request-selected=${this._handleSelected}
+      <ha-list-item-option
+        appearance="checkbox"
+        selection-position="end"
+        .value=${row.id}
+        .selected=${this._selected.includes(row.id)}
       >
         <ha-state-icon
-          title=${ifDefined(entityState?.state)}
-          slot="graphic"
-          .hass=${this.hass}
+          title=${ifDefined(entityState.state)}
+          slot="start"
           .stateObj=${entityState}
         ></ha-state-icon>
-        ${primary}
-        ${context || showEntityId
-          ? html`<span slot="secondary">
-              ${context}
-              ${showEntityId
-                ? html`<br /><span class="entity-id"
-                      >${entityState.entity_id}</span
-                    >`
-                : nothing}
-            </span>`
-          : nothing}
-      </ha-check-list-item>
+        <span slot="headline">${primary}</span>
+        ${
+          context || showEntityId
+            ? html`<span slot="supporting-text">
+                ${context}
+                ${
+                  showEntityId
+                    ? html`${context ? html`<br />` : nothing}${row.id}`
+                    : nothing
+                }
+              </span>`
+            : nothing
+        }
+      </ha-list-item-option>
     `;
   };
 
   private _expose() {
-    this._params!.exposeEntities(this._selected);
+    this.params!.exposeEntities(this._selected);
+    this._markDirtyStateClean();
     this.closeDialog();
   }
 
   static get styles(): CSSResultGroup {
     return [
       haStyle,
-      haStyleScrollbar,
       css`
         ha-dialog {
           --dialog-content-padding: 0;
         }
-        ha-list {
-          position: relative;
-        }
-        lit-virtualizer {
-          height: 500px;
-        }
         ha-input-search {
           padding: 0 var(--ha-space-3);
         }
-        lit-virtualizer {
-          width: 100%;
-          contain: size layout !important;
-        }
-        ha-check-list-item {
-          width: 100%;
-          height: 72px;
-        }
-        ha-check-list-item[threeLine] {
-          height: 88px;
-        }
-        ha-check-list-item .entity-id {
-          line-height: var(--ha-line-height-normal);
-          padding-left: var(--ha-space-1);
-          font-size: var(--ha-font-size-xs);
-        }
-        ha-check-list-item ha-state-icon {
-          margin-left: var(--ha-space-6);
-          margin-inline-start: var(--ha-space-6);
-          margin-inline-end: initial;
+        ha-list-selectable-virtualized {
+          height: 500px;
         }
         @media all and (max-height: 800px) {
-          lit-virtualizer {
+          ha-list-selectable-virtualized {
             height: 334px;
           }
         }
         @media all and (max-height: 600px) {
-          lit-virtualizer {
+          ha-list-selectable-virtualized {
             height: 238px;
           }
         }
         @media all and (max-width: 500px), all and (max-height: 500px) {
-          lit-virtualizer {
+          ha-list-selectable-virtualized {
             height: calc(
               100vh -
                 210px - var(--safe-area-inset-top, 0px) - var(
@@ -316,11 +296,6 @@ class DialogExposeEntity extends LitElement {
                   0px
                 )
             );
-          }
-          ha-check-list-item ha-state-icon {
-            margin-left: var(--ha-space-2);
-            margin-inline-start: var(--ha-space-2);
-            margin-inline-end: initial;
           }
         }
       `,

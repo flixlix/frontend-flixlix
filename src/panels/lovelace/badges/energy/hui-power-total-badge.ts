@@ -1,94 +1,92 @@
 import { mdiHomeLightningBolt } from "@mdi/js";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { PropertyValues } from "lit";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
-import { formatNumber } from "../../../../common/number/format_number";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeEntityStates } from "../../../../common/decorators/consume-context-entry";
+import { formatNumberWithUnit } from "../../../../common/number/format_number";
 import "../../../../components/ha-badge";
 import "../../../../components/ha-svg-icon";
+import { internationalizationContext } from "../../../../data/context";
 import type { EnergyData, EnergyPreferences } from "../../../../data/energy";
 import {
-  getEnergyDataCollection,
   getPowerFromState,
+  isBatterySource,
+  isGridSource,
+  isHomeSource,
+  isSolarSource,
 } from "../../../../data/energy";
-import { SubscribeMixin } from "../../../../mixins/subscribe-mixin";
-import type { HomeAssistant } from "../../../../types";
+import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
+import type { HomeAssistantInternationalization } from "../../../../types";
 import type { LovelaceBadge } from "../../types";
 import type { PowerTotalBadgeConfig } from "../types";
 
 @customElement("hui-power-total-badge")
-export class HuiPowerTotalBadge
-  extends SubscribeMixin(LitElement)
-  implements LovelaceBadge
-{
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class HuiPowerTotalBadge extends LitElement implements LovelaceBadge {
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_trackedEntityIds"] })
+  private _states?: Record<string, HassEntityState> | null;
+
+  // Read by @consumeEntityStates
+  protected get _trackedEntityIds(): string[] | undefined {
+    return this._data?.prefs.sources.flatMap((source) =>
+      source.resource === "electricity" && source.stat_rate
+        ? [source.stat_rate]
+        : []
+    );
+  }
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: HomeAssistantInternationalization;
 
   @state() private _config?: PowerTotalBadgeConfig;
 
   @state() private _data?: EnergyData;
 
-  private _entities = new Set<string>();
-
-  protected hassSubscribeRequiredHostProps = ["_config"];
+  constructor() {
+    super();
+    new EnergyCollectionController(this, {
+      config: () => this._config,
+      onData: (data) => {
+        this._data = data;
+      },
+    });
+  }
 
   public setConfig(config: PowerTotalBadgeConfig): void {
     this._config = config;
   }
 
-  public hassSubscribe(): UnsubscribeFunc[] {
-    return [
-      getEnergyDataCollection(this.hass, {
-        key: this._config?.collection_key,
-      }).subscribe((data) => {
-        this._data = data;
-      }),
-    ];
-  }
-
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    if (changedProps.has("_config") || changedProps.has("_data")) {
-      return true;
-    }
-
-    if (changedProps.has("hass")) {
-      const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-      if (!oldHass || !this._entities.size) {
-        return true;
-      }
-
-      for (const entityId of this._entities) {
-        if (oldHass.states[entityId] !== this.hass?.states[entityId]) {
-          return true;
-        }
-      }
-    }
-
-    return false;
-  }
-
   private _getCurrentPower(entityId: string): number {
-    this._entities.add(entityId);
-    return getPowerFromState(this.hass.states[entityId]) ?? 0;
+    return getPowerFromState(this._states?.[entityId]) ?? 0;
   }
 
   private _computeTotalPower(prefs: EnergyPreferences): number {
-    this._entities.clear();
-
+    const homeSource = prefs.sources.find(
+      (source) => isHomeSource(source) && source.stat_rate
+    );
+    if (homeSource?.type === "home" && homeSource.stat_rate) {
+      const home = getPowerFromState(this._states?.[homeSource.stat_rate]);
+      if (home !== undefined) {
+        return Math.max(0, home);
+      }
+    }
     let solar = 0;
     let fromGrid = 0;
     let toGrid = 0;
     let fromBattery = 0;
     let toBattery = 0;
 
-    prefs.energy_sources.forEach((source) => {
-      if (source.type === "solar" && source.stat_rate) {
+    prefs.sources.forEach((source) => {
+      if (isSolarSource(source) && source.stat_rate) {
         const value = this._getCurrentPower(source.stat_rate);
         if (value > 0) solar += value;
-      } else if (source.type === "grid" && source.stat_rate) {
+      } else if (isGridSource(source) && source.stat_rate) {
         const value = this._getCurrentPower(source.stat_rate);
         if (value > 0) fromGrid += value;
         else if (value < 0) toGrid += Math.abs(value);
-      } else if (source.type === "battery" && source.stat_rate) {
+      } else if (isBatterySource(source) && source.stat_rate) {
         const value = this._getCurrentPower(source.stat_rate);
         if (value > 0) fromBattery += value;
         else if (value < 0) toBattery += Math.abs(value);
@@ -100,26 +98,31 @@ export class HuiPowerTotalBadge
   }
 
   protected render() {
-    if (!this._config || !this._data) {
+    if (!this._config || !this._data || !this._i18n) {
       return nothing;
     }
 
     const power = this._computeTotalPower(this._data.prefs);
 
-    let displayValue = "";
+    let displayValue: string;
     if (power >= 1000) {
-      displayValue = `${formatNumber(power / 1000, this.hass.locale, {
-        maximumFractionDigits: 2,
-      })} kW`;
+      displayValue = formatNumberWithUnit(
+        power / 1000,
+        "kW",
+        this._i18n.locale,
+        {
+          maximumFractionDigits: 2,
+        }
+      );
     } else {
-      displayValue = `${formatNumber(power, this.hass.locale, {
+      displayValue = formatNumberWithUnit(power, "W", this._i18n.locale, {
         maximumFractionDigits: 0,
-      })} W`;
+      });
     }
 
     const name =
       this._config.title ||
-      this.hass.localize("ui.panel.lovelace.cards.energy.power_total_title");
+      this._i18n.localize("ui.panel.lovelace.cards.energy.power_total_title");
 
     return html`
       <ha-badge .label=${name}>

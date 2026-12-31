@@ -1,7 +1,15 @@
 import { mdiDeleteOutline, mdiMenuDown, mdiPlus, mdiWifi } from "@mdi/js";
+import type { ContextType } from "@lit/context";
 import { css, type CSSResultGroup, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { cache } from "lit/directives/cache";
+import type {
+  HASSDomCurrentTargetEvent,
+  HASSDomTargetEvent,
+} from "../../../common/dom/fire_event";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
 import "../../../components/ha-button";
 import "../../../components/ha-card";
@@ -9,17 +17,17 @@ import "../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
 import "../../../components/ha-expansion-panel";
-import "../../../components/ha-formfield";
 import "../../../components/ha-icon-button";
-import "../../../components/ha-list";
-import "../../../components/ha-list-item";
-import "../../../components/ha-radio";
-import type { HaRadio } from "../../../components/ha-radio";
-import "../../../components/ha-spinner";
+import "../../../components/radio/ha-radio-group";
+import type { HaRadioGroup } from "../../../components/radio/ha-radio-group";
+import "../../../components/radio/ha-radio-option";
 import "../../../components/ha-tab-group";
 import "../../../components/ha-tab-group-tab";
 import "../../../components/input/ha-input";
+import "../../../components/item/ha-list-item-option";
+import "../../../components/list/ha-list-selectable";
 import type { HaInput } from "../../../components/input/ha-input";
+import { apiContext } from "../../../data/context";
 import { extractApiErrorMessage } from "../../../data/hassio/common";
 import {
   type AccessPoint,
@@ -35,7 +43,6 @@ import {
   showAlertDialog,
   showConfirmationDialog,
 } from "../../../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../../../types";
 
 const IP_VERSIONS = ["ipv4", "ipv6"];
 
@@ -58,7 +65,10 @@ const PREDEFINED_DNS = {
 
 @customElement("supervisor-network")
 export class HassioNetwork extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _accessPoints: AccessPoint[] = [];
 
@@ -83,7 +93,7 @@ export class HassioNetwork extends LitElement {
   }
 
   private async _fetchNetworkInfo() {
-    const network = await fetchNetworkInfo(this.hass);
+    const network = await fetchNetworkInfo(this._api.callWS);
     this._interfaces = network.interfaces.sort((a, b) =>
       a.primary > b.primary ? -1 : 1
     );
@@ -98,24 +108,26 @@ export class HassioNetwork extends LitElement {
     return html`
       <ha-card outlined>
         <div class="card-header">
-          ${this.hass.localize("ui.panel.config.network.supervisor.title")}
-          ${this._interfaces.length > 1
-            ? html`
-                <ha-tab-group @wa-tab-show=${this._handleTabActivated}
-                  >${this._interfaces.map(
-                    (device, i) =>
-                      html`<ha-tab-group-tab
-                        slot="nav"
-                        .active=${this._curTabIndex === i}
-                        .panel=${i.toString()}
-                        .id=${device.interface}
-                      >
-                        ${device.interface}
-                      </ha-tab-group-tab>`
-                  )}
-                </ha-tab-group>
-              `
-            : nothing}
+          ${this._localize("ui.panel.config.network.supervisor.title")}
+          ${
+            this._interfaces.length > 1
+              ? html`
+                  <ha-tab-group @wa-tab-show=${this._handleTabActivated}
+                    >${this._interfaces.map(
+                      (device, i) =>
+                        html`<ha-tab-group-tab
+                          slot="nav"
+                          .active=${this._curTabIndex === i}
+                          .panel=${i.toString()}
+                          .id=${device.interface}
+                        >
+                          ${device.interface}
+                        </ha-tab-group-tab>`
+                    )}
+                  </ha-tab-group>
+                `
+              : nothing
+          }
         </div>
         ${cache(this._renderTab())}
       </ha-card>
@@ -124,144 +136,139 @@ export class HassioNetwork extends LitElement {
 
   private _renderTab() {
     return html`<div class="card-content">
-        ${this._interface?.type === "wireless"
-          ? html`
-              <ha-expansion-panel
-                .header=${this.hass.localize(
-                  "ui.panel.config.network.supervisor.wifi"
-                )}
-                outlined
-                .expanded=${!this._interface?.wifi?.ssid}
-              >
-                ${this._interface?.wifi?.ssid
-                  ? html`<p>
-                      <ha-svg-icon slot="icon" .path=${mdiWifi}></ha-svg-icon>
-                      ${this.hass.localize(
-                        "ui.panel.config.network.supervisor.connected_to",
-                        { ssid: this._interface?.wifi?.ssid }
-                      )}
-                    </p>`
-                  : nothing}
-                <ha-button
-                  appearance="plain"
-                  class="scan"
-                  @click=${this._scanForAP}
-                  .disabled=${this._scanning}
-                  .loading=${this._scanning}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.network.supervisor.scan_ap"
+        ${
+          this._interface?.type === "wireless"
+            ? html`
+                <ha-expansion-panel
+                  .header=${this._localize(
+                    "ui.panel.config.network.supervisor.wifi"
                   )}
-                  <ha-svg-icon slot="start" .path=${mdiWifi}></ha-svg-icon>
-                </ha-button>
-                ${this._accessPoints.length
-                  ? html`
-                      <ha-list>
-                        ${this._accessPoints.map(
-                          (ap) => html`
-                            <ha-list-item
-                              twoline
-                              @click=${this._selectAP}
-                              .activated=${ap.ssid ===
-                              this._wifiConfiguration?.ssid}
-                              .ap=${ap}
-                            >
-                              <span>${ap.ssid}</span>
-                              <span slot="secondary">
-                                ${ap.mac} -
-                                ${this.hass.localize(
-                                  "ui.panel.config.network.supervisor.signal_strength"
-                                )}:
-                                ${ap.signal}
-                              </span>
-                            </ha-list-item>
-                          `
-                        )}
-                      </ha-list>
-                    `
-                  : nothing}
-                ${this._wifiConfiguration
-                  ? html`
-                      <div class="radio-row">
-                        <ha-formfield
-                          .label=${this.hass.localize(
-                            "ui.panel.config.network.supervisor.open"
+                  outlined
+                  .expanded=${!this._interface?.wifi?.ssid}
+                >
+                  ${
+                    this._interface?.wifi?.ssid
+                      ? html`<p>
+                          <ha-svg-icon
+                            slot="icon"
+                            .path=${mdiWifi}
+                          ></ha-svg-icon>
+                          ${this._localize(
+                            "ui.panel.config.network.supervisor.connected_to",
+                            { ssid: this._interface?.wifi?.ssid }
                           )}
-                        >
-                          <ha-radio
-                            @change=${this._handleRadioValueChangedAp}
-                            .ap=${this._wifiConfiguration}
-                            value="open"
-                            name="auth"
-                            .checked=${this._wifiConfiguration.auth ===
-                              undefined ||
-                            this._wifiConfiguration.auth === "open"}
+                        </p>`
+                      : nothing
+                  }
+                  <ha-button
+                    appearance="plain"
+                    class="scan"
+                    @click=${this._scanForAP}
+                    .disabled=${this._scanning}
+                    .loading=${this._scanning}
+                  >
+                    ${this._localize(
+                      "ui.panel.config.network.supervisor.scan_ap"
+                    )}
+                    <ha-svg-icon slot="start" .path=${mdiWifi}></ha-svg-icon>
+                  </ha-button>
+                  ${
+                    this._accessPoints.length
+                      ? html`
+                          <ha-list-selectable
+                            aria-label=${this._localize(
+                              "ui.panel.config.network.supervisor.access_points"
+                            )}
+                            @ha-list-item-selected=${this._selectAP}
                           >
-                          </ha-radio>
-                        </ha-formfield>
-                        <ha-formfield
-                          .label=${this.hass.localize(
-                            "ui.panel.config.network.supervisor.wep"
-                          )}
-                        >
-                          <ha-radio
-                            @change=${this._handleRadioValueChangedAp}
-                            .ap=${this._wifiConfiguration}
-                            value="wep"
+                            ${this._accessPoints.map(
+                              (ap) => html`
+                                <ha-list-item-option
+                                  .headline=${ap.ssid}
+                                  .selected=${
+                                    ap.ssid === this._wifiConfiguration?.ssid
+                                  }
+                                >
+                                  <span slot="supporting-text">
+                                    ${ap.mac} -
+                                    ${this._localize(
+                                      "ui.panel.config.network.supervisor.signal_strength"
+                                    )}:
+                                    ${ap.signal}
+                                  </span>
+                                </ha-list-item-option>
+                              `
+                            )}
+                          </ha-list-selectable>
+                        `
+                      : nothing
+                  }
+                  ${
+                    this._wifiConfiguration
+                      ? html`
+                          <ha-radio-group
+                            orientation="horizontal"
+                            .value=${this._wifiConfiguration.auth || "open"}
                             name="auth"
-                            .checked=${this._wifiConfiguration.auth === "wep"}
-                          >
-                          </ha-radio>
-                        </ha-formfield>
-                        <ha-formfield
-                          .label=${this.hass.localize(
-                            "ui.panel.config.network.supervisor.wpa"
-                          )}
-                        >
-                          <ha-radio
                             @change=${this._handleRadioValueChangedAp}
-                            .ap=${this._wifiConfiguration}
-                            value="wpa-psk"
-                            name="auth"
-                            .checked=${this._wifiConfiguration.auth ===
-                            "wpa-psk"}
                           >
-                          </ha-radio>
-                        </ha-formfield>
-                      </div>
-                      ${this._wifiConfiguration.auth === "wpa-psk" ||
-                      this._wifiConfiguration.auth === "wep"
-                        ? html`
-                            <ha-input
-                              type="password"
-                              password-toggle
-                              id="psk"
-                              .label=${this.hass.localize(
-                                "ui.panel.config.network.supervisor.wifi_password"
+                            <ha-radio-option value="open">
+                              ${this._localize(
+                                "ui.panel.config.network.supervisor.open"
                               )}
-                              .version=${"wifi"}
-                              @change=${this._handleInputValueChangedWifi}
-                            >
-                            </ha-input>
-                          `
-                        : nothing}
-                    `
-                  : nothing}
-              </ha-expansion-panel>
-            `
-          : nothing}
+                            </ha-radio-option>
+                            <ha-radio-option value="wep">
+                              ${this._localize(
+                                "ui.panel.config.network.supervisor.wep"
+                              )}
+                            </ha-radio-option>
+                            <ha-radio-option value="wpa-psk">
+                              ${this._localize(
+                                "ui.panel.config.network.supervisor.wpa"
+                              )}
+                            </ha-radio-option>
+                            <ha-radio-option value="sae">
+                              ${this._localize(
+                                "ui.panel.config.network.supervisor.wpa3"
+                              )}
+                            </ha-radio-option>
+                          </ha-radio-group>
+                          ${
+                            this._wifiConfiguration.auth !== "open"
+                              ? html`
+                                  <ha-input
+                                    type="password"
+                                    password-toggle
+                                    id="psk"
+                                    .label=${this._localize(
+                                      "ui.panel.config.network.supervisor.wifi_password"
+                                    )}
+                                    .version=${"wifi"}
+                                    @change=${this._handleInputValueChangedWifi}
+                                  >
+                                  </ha-input>
+                                `
+                              : nothing
+                          }
+                        `
+                      : nothing
+                  }
+                </ha-expansion-panel>
+              `
+            : nothing
+        }
         ${IP_VERSIONS.map((version) =>
           this._interface![version]
             ? this._renderIPConfiguration(version)
             : nothing
         )}
-        ${this._dirty
-          ? html`<ha-alert alert-type="warning">
-              ${this.hass.localize(
-                "ui.panel.config.network.supervisor.warning"
-              )}
-            </ha-alert>`
-          : nothing}
+        ${
+          this._dirty
+            ? html`<ha-alert alert-type="warning">
+                ${this._localize("ui.panel.config.network.supervisor.warning")}
+              </ha-alert>`
+            : nothing
+        }
       </div>
       <div class="card-actions">
         <ha-button
@@ -269,16 +276,22 @@ export class HassioNetwork extends LitElement {
           @click=${this._updateNetwork}
           .disabled=${!this._dirty}
         >
-          ${this.hass.localize("ui.common.save")}
+          ${this._localize("ui.common.save")}
         </ha-button>
         <ha-button variant="danger" appearance="plain" @click=${this._clear}>
-          ${this.hass.localize("ui.panel.config.network.supervisor.reset")}
+          ${this._localize("ui.panel.config.network.supervisor.reset")}
         </ha-button>
       </div>`;
   }
 
-  private _selectAP(event) {
-    this._wifiConfiguration = event.currentTarget.ap;
+  private _selectAP(ev: CustomEvent<number>) {
+    const ap = this._accessPoints[ev.detail];
+    this._wifiConfiguration = {
+      mode: ap.mode,
+      ssid: ap.ssid,
+      signal: ap.signal,
+      auth: "open",
+    };
     IP_VERSIONS.forEach((version) => {
       if (this._interface![version]!.method === "disabled") {
         this._interface![version]!.method = "auto";
@@ -293,7 +306,10 @@ export class HassioNetwork extends LitElement {
     }
     this._scanning = true;
     try {
-      const aps = await accesspointScan(this.hass, this._interface.interface);
+      const aps = await accesspointScan(
+        this._api.callWS,
+        this._interface.interface
+      );
       this._accessPoints = [];
       aps.accesspoints?.forEach((ap) => {
         if (ap.ssid) {
@@ -312,7 +328,7 @@ export class HassioNetwork extends LitElement {
     } catch (err: any) {
       showAlertDialog(this, {
         title: "Failed to scan for accesspoints",
-        text: extractApiErrorMessage(err),
+        text: extractApiErrorMessage(err, this._localize),
       });
     } finally {
       this._scanning = false;
@@ -337,208 +353,193 @@ export class HassioNetwork extends LitElement {
         .header=${`IPv${version.charAt(version.length - 1)}`}
         outlined
       >
-        <div class="radio-row">
-          <ha-formfield
-            .label=${this.hass.localize(
-              "ui.panel.config.network.supervisor.auto"
-            )}
-          >
-            <ha-radio
-              @change=${this._handleRadioValueChanged}
-              .version=${version}
-              value="auto"
-              name="${version}method"
-              .checked=${this._interface![version]?.method === "auto"}
-            >
-            </ha-radio>
-          </ha-formfield>
-          <ha-formfield
-            .label=${this.hass.localize(
-              "ui.panel.config.network.supervisor.static"
-            )}
-          >
-            <ha-radio
-              @change=${this._handleRadioValueChanged}
-              .version=${version}
-              value="static"
-              name="${version}method"
-              .checked=${this._interface![version]?.method === "static"}
-            >
-            </ha-radio>
-          </ha-formfield>
-          <ha-formfield
-            .label=${this.hass.localize(
-              "ui.panel.config.network.supervisor.disabled"
-            )}
-            class="warning"
-          >
-            <ha-radio
-              @change=${this._handleRadioValueChanged}
-              .version=${version}
-              value="disabled"
-              name="${version}method"
-              .checked=${this._interface![version]?.method === "disabled"}
-            >
-            </ha-radio>
-          </ha-formfield>
-        </div>
-        ${["static", "auto"].includes(this._interface![version].method)
-          ? html`
-              ${this._interface![version].address.map(
-                (address: string, index: number) => {
-                  const { ip, mask, prefix } = parseAddress(address);
-                  return html`
-                    <div class="address-row">
-                      <ha-input
-                        id="address"
-                        .label=${this.hass.localize(
-                          "ui.panel.config.network.supervisor.ip"
-                        )}
-                        .version=${version}
-                        .value=${ip}
-                        .index=${index}
-                        @change=${this._handleInputValueChanged}
-                        .disabled=${disableInputs}
-                      >
-                      </ha-input>
-                      ${version === "ipv6"
-                        ? html`
-                            <ha-input
-                              id="prefix"
-                              .label=${this.hass.localize(
-                                "ui.panel.config.network.supervisor.prefix"
-                              )}
-                              .version=${version}
-                              .value=${prefix || ""}
-                              .index=${index}
-                              @change=${this._handleInputValueChanged}
-                              .disabled=${disableInputs}
-                            >
-                            </ha-input>
-                          `
-                        : html`
-                            <ha-input
-                              id="netmask"
-                              .label=${this.hass.localize(
-                                "ui.panel.config.network.supervisor.netmask"
-                              )}
-                              .version=${version}
-                              .value=${mask || ""}
-                              .index=${index}
-                              @change=${this._handleInputValueChanged}
-                              .disabled=${disableInputs}
-                            >
-                            </ha-input>
-                          `}
-                      ${this._interface![version].address.length > 1 &&
-                      !disableInputs
-                        ? html`
-                            <ha-icon-button
-                              .label=${this.hass.localize("ui.common.delete")}
-                              .path=${mdiDeleteOutline}
-                              .version=${version}
-                              .index=${index}
-                              @click=${this._removeAddress}
-                            ></ha-icon-button>
-                          `
-                        : nothing}
-                    </div>
-                  `;
+        <ha-radio-group
+          orientation="horizontal"
+          .version=${version}
+          .value=${this._interface![version]?.method}
+          name="${version}method"
+          @change=${this._handleRadioValueChanged}
+        >
+          <ha-radio-option value="auto">
+            ${this._localize("ui.panel.config.network.supervisor.auto")}
+          </ha-radio-option>
+          <ha-radio-option value="static">
+            ${this._localize("ui.panel.config.network.supervisor.static")}
+          </ha-radio-option>
+          <ha-radio-option value="disabled">
+            ${this._localize("ui.panel.config.network.supervisor.disabled")}
+          </ha-radio-option>
+        </ha-radio-group>
+        ${
+          ["static", "auto"].includes(this._interface![version].method)
+            ? html`
+                ${this._interface![version].address.map(
+                  (address: string, index: number) => {
+                    const { ip, mask, prefix } = parseAddress(address);
+                    return html`
+                      <div class="address-row">
+                        <ha-input
+                          id="address"
+                          .label=${this._localize(
+                            "ui.panel.config.network.supervisor.ip"
+                          )}
+                          .version=${version}
+                          .value=${ip}
+                          .index=${index}
+                          @change=${this._handleInputValueChanged}
+                          .disabled=${disableInputs}
+                        >
+                        </ha-input>
+                        ${
+                          version === "ipv6"
+                            ? html`
+                                <ha-input
+                                  id="prefix"
+                                  .label=${this._localize(
+                                    "ui.panel.config.network.supervisor.prefix"
+                                  )}
+                                  .version=${version}
+                                  .value=${prefix || ""}
+                                  .index=${index}
+                                  @change=${this._handleInputValueChanged}
+                                  .disabled=${disableInputs}
+                                >
+                                </ha-input>
+                              `
+                            : html`
+                                <ha-input
+                                  id="netmask"
+                                  .label=${this._localize(
+                                    "ui.panel.config.network.supervisor.netmask"
+                                  )}
+                                  .version=${version}
+                                  .value=${mask || ""}
+                                  .index=${index}
+                                  @change=${this._handleInputValueChanged}
+                                  .disabled=${disableInputs}
+                                >
+                                </ha-input>
+                              `
+                        }
+                        ${
+                          this._interface![version].address.length > 1 &&
+                          !disableInputs
+                            ? html`
+                                <ha-icon-button
+                                  .label=${this._localize("ui.common.delete")}
+                                  .path=${mdiDeleteOutline}
+                                  .version=${version}
+                                  .index=${index}
+                                  @click=${this._removeAddress}
+                                ></ha-icon-button>
+                              `
+                            : nothing
+                        }
+                      </div>
+                    `;
+                  }
+                )}
+                ${
+                  !disableInputs
+                    ? html`
+                        <ha-button
+                          @click=${this._addAddress}
+                          .version=${version}
+                          class="add-address"
+                          appearance="filled"
+                          size="s"
+                        >
+                          ${this._localize(
+                            "ui.panel.config.network.supervisor.add_address"
+                          )}
+                          <ha-svg-icon
+                            slot="start"
+                            .path=${mdiPlus}
+                          ></ha-svg-icon>
+                        </ha-button>
+                      `
+                    : nothing
                 }
-              )}
-              ${!disableInputs
-                ? html`
-                    <ha-button
-                      @click=${this._addAddress}
-                      .version=${version}
-                      class="add-address"
-                      appearance="filled"
-                      size="small"
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.network.supervisor.add_address"
-                      )}
-                      <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
-                    </ha-button>
-                  `
-                : nothing}
-              <ha-input
-                id="gateway"
-                .label=${this.hass.localize(
-                  "ui.panel.config.network.supervisor.gateway"
-                )}
-                .version=${version}
-                .value=${this._interface![version].gateway || ""}
-                @change=${this._handleInputValueChanged}
-                .disabled=${disableInputs}
-              >
-              </ha-input>
-              <div class="nameservers">
-                ${nameservers.map(
-                  (nameserver: string, index: number) => html`
-                    <div class="address-row">
-                      <ha-input
-                        id="nameserver"
-                        .label=${`${this.hass.localize(
-                          "ui.panel.config.network.supervisor.dns_server"
-                        )}${this._getPredefinedDnsName(nameserver, version)}`}
+                <ha-input
+                  id="gateway"
+                  .label=${this._localize(
+                    "ui.panel.config.network.supervisor.gateway"
+                  )}
+                  .version=${version}
+                  .value=${this._interface![version].gateway || ""}
+                  @change=${this._handleInputValueChanged}
+                  .disabled=${disableInputs}
+                >
+                </ha-input>
+                <div class="nameservers">
+                  ${nameservers.map(
+                    (nameserver: string, index: number) => html`
+                      <div class="address-row">
+                        <ha-input
+                          id="nameserver"
+                          .label=${`${this._localize(
+                            "ui.panel.config.network.supervisor.dns_server"
+                          )}${this._getPredefinedDnsName(nameserver, version)}`}
+                          .version=${version}
+                          .value=${nameserver}
+                          .index=${index}
+                          @change=${this._handleInputValueChanged}
+                        >
+                        </ha-input>
+                        ${
+                          this._interface![version].nameservers?.length > 1
+                            ? html`
+                                <ha-icon-button
+                                  slot="end"
+                                  .label=${this._localize("ui.common.delete")}
+                                  .path=${mdiDeleteOutline}
+                                  .version=${version}
+                                  .index=${index}
+                                  @click=${this._removeNameserver}
+                                ></ha-icon-button>
+                              `
+                            : nothing
+                        }
+                      </div>
+                    `
+                  )}
+                </div>
+                <ha-dropdown
+                  @wa-show=${this._handleDNSMenuOpened}
+                  @wa-hide=${this._handleDNSMenuClosed}
+                  .version=${version}
+                  @wa-select=${this._handleDropdownSelect}
+                  class="add-nameserver"
+                >
+                  <ha-button appearance="filled" size="s" slot="trigger">
+                    ${this._localize(
+                      "ui.panel.config.network.supervisor.add_dns_server"
+                    )}
+                    <ha-svg-icon
+                      slot="start"
+                      .path=${this._dnsMenuOpen ? mdiMenuDown : mdiPlus}
+                    ></ha-svg-icon>
+                  </ha-button>
+                  ${Object.entries(PREDEFINED_DNS[version]).map(
+                    ([name, addresses]) => html`
+                      <ha-dropdown-item
+                        value="add_predefined"
                         .version=${version}
-                        .value=${nameserver}
-                        .index=${index}
-                        @change=${this._handleInputValueChanged}
+                        .addresses=${addresses}
                       >
-                      </ha-input>
-                      ${this._interface![version].nameservers?.length > 1
-                        ? html`
-                            <ha-icon-button
-                              slot="end"
-                              .label=${this.hass.localize("ui.common.delete")}
-                              .path=${mdiDeleteOutline}
-                              .version=${version}
-                              .index=${index}
-                              @click=${this._removeNameserver}
-                            ></ha-icon-button>
-                          `
-                        : nothing}
-                    </div>
-                  `
-                )}
-              </div>
-              <ha-dropdown
-                @wa-show=${this._handleDNSMenuOpened}
-                @wa-hide=${this._handleDNSMenuClosed}
-                .version=${version}
-                @wa-select=${this._handleDropdownSelect}
-                class="add-nameserver"
-              >
-                <ha-button appearance="filled" size="small" slot="trigger">
-                  ${this.hass.localize(
-                    "ui.panel.config.network.supervisor.add_dns_server"
+                        ${name}
+                      </ha-dropdown-item>
+                    `
                   )}
-                  <ha-svg-icon
-                    slot="start"
-                    .path=${this._dnsMenuOpen ? mdiMenuDown : mdiPlus}
-                  ></ha-svg-icon>
-                </ha-button>
-                ${Object.entries(PREDEFINED_DNS[version]).map(
-                  ([name, addresses]) => html`
-                    <ha-dropdown-item
-                      value="add_predefined"
-                      .version=${version}
-                      .addresses=${addresses}
-                    >
-                      ${name}
-                    </ha-dropdown-item>
-                  `
-                )}
-                <ha-dropdown-item value="add_custom" .version=${version}>
-                  ${this.hass.localize(
-                    "ui.panel.config.network.supervisor.custom_dns"
-                  )}
-                </ha-dropdown-item>
-              </ha-dropdown>
-            `
-          : nothing}
+                  <ha-dropdown-item value="add_custom" .version=${version}>
+                    ${this._localize(
+                      "ui.panel.config.network.supervisor.custom_dns"
+                    )}
+                  </ha-dropdown-item>
+                </ha-dropdown>
+              `
+            : nothing
+        }
       </ha-expansion-panel>
     `;
   }
@@ -604,7 +605,7 @@ export class HassioNetwork extends LitElement {
 
     try {
       await updateNetworkInterface(
-        this.hass,
+        this._api.callWS,
         this._interface!.interface,
         interfaceOptions
       );
@@ -612,10 +613,10 @@ export class HassioNetwork extends LitElement {
       await this._fetchNetworkInfo();
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._localize(
           "ui.panel.config.network.supervisor.failed_to_change"
         ),
-        text: extractApiErrorMessage(err),
+        text: extractApiErrorMessage(err, this._localize),
       });
     } finally {
       this._processing = false;
@@ -639,9 +640,9 @@ export class HassioNetwork extends LitElement {
   private async _handleTabActivated(ev: CustomEvent): Promise<void> {
     if (this._dirty) {
       const confirm = await showConfirmationDialog(this, {
-        text: this.hass.localize("ui.panel.config.network.supervisor.unsaved"),
-        confirmText: this.hass.localize("ui.common.yes"),
-        dismissText: this.hass.localize("ui.common.no"),
+        text: this._localize("ui.panel.config.network.supervisor.unsaved"),
+        confirmText: this._localize("ui.common.yes"),
+        dismissText: this._localize("ui.common.no"),
       });
       if (!confirm) {
         this.requestUpdate("_interface");
@@ -652,39 +653,45 @@ export class HassioNetwork extends LitElement {
     this._interface = { ...this._interfaces[this._curTabIndex] };
   }
 
-  private _handleRadioValueChanged(ev: Event): void {
-    const source = ev.target as HaRadio;
+  private _handleRadioValueChanged(
+    ev: HASSDomCurrentTargetEvent<HaRadioGroup & { version: "ipv4" | "ipv6" }>
+  ): void {
+    const source = ev.currentTarget as HaRadioGroup;
     const value = source.value as "disabled" | "auto" | "static";
-    const version = (ev.target as any).version as "ipv4" | "ipv6";
+    const version = (source as any).version as "ipv4" | "ipv6";
 
-    if (
-      !value ||
-      !this._interface ||
-      this._interface[version]!.method === value
-    ) {
+    const iface = this._interface?.[version];
+    if (!value || !iface || iface.method === value) {
       return;
     }
     this._dirty = true;
 
-    this._interface[version]!.method = value;
+    iface.method = value;
     this.requestUpdate("_interface");
   }
 
-  private _handleRadioValueChangedAp(ev: Event): void {
-    const source = ev.target as HaRadio;
-    const value = source.value as string as "open" | "wep" | "wpa-psk";
+  private _handleRadioValueChangedAp(
+    ev: HASSDomCurrentTargetEvent<HaRadioGroup>
+  ): void {
+    const source = ev.currentTarget as HaRadioGroup;
+    const value = source.value as WifiConfiguration["auth"];
     this._wifiConfiguration!.auth = value;
     this._dirty = true;
     this.requestUpdate("_wifiConfiguration");
   }
 
-  private _handleInputValueChanged(ev: Event): void {
+  private _handleInputValueChanged(
+    ev: HASSDomTargetEvent<
+      HaInput & { version: "ipv4" | "ipv6"; index: number }
+    >
+  ): void {
     const source = ev.target as HaInput;
     const value = source.value;
     const version = (ev.target as any).version as "ipv4" | "ipv6";
     const id = source.id;
 
-    if (!value || !this._interface?.[version]) {
+    const iface = this._interface?.[version];
+    if (!value || !iface) {
       source.reportValidity();
       return;
     }
@@ -692,35 +699,30 @@ export class HassioNetwork extends LitElement {
     this._dirty = true;
     if (id === "address") {
       const index = (ev.target as any).index as number;
-      const { mask: oldMask } = parseAddress(
-        this._interface[version].address![index]
-      );
+      const { mask: oldMask } = parseAddress(iface.address![index]);
       const { mask } = parseAddress(value);
-      this._interface[version].address![index] = formatAddress(
-        value,
-        mask || oldMask || ""
-      );
+      iface.address![index] = formatAddress(value, mask || oldMask || "");
       this.requestUpdate("_interface");
     } else if (id === "netmask") {
       const index = (ev.target as any).index as number;
-      const { ip } = parseAddress(this._interface[version].address![index]);
-      this._interface[version].address![index] = formatAddress(ip, value);
+      const { ip } = parseAddress(iface.address![index]);
+      iface.address![index] = formatAddress(ip, value);
       this.requestUpdate("_interface");
     } else if (id === "prefix") {
       const index = (ev.target as any).index as number;
-      const { ip } = parseAddress(this._interface[version].address![index]);
-      this._interface[version].address![index] = `${ip}/${value}`;
+      const { ip } = parseAddress(iface.address![index]);
+      iface.address![index] = `${ip}/${value}`;
       this.requestUpdate("_interface");
     } else if (id === "nameserver") {
       const index = (ev.target as any).index as number;
-      this._interface[version].nameservers![index] = value;
+      iface.nameservers![index] = value;
       this.requestUpdate("_interface");
     } else {
-      this._interface[version][id] = value;
+      iface[id] = value;
     }
   }
 
-  private _handleInputValueChangedWifi(ev: Event): void {
+  private _handleInputValueChangedWifi(ev: HASSDomTargetEvent<HaInput>): void {
     const source = ev.target as HaInput;
     const value = source.value;
     const id = source.id;
@@ -737,7 +739,9 @@ export class HassioNetwork extends LitElement {
     this._wifiConfiguration![id] = value;
   }
 
-  private _addAddress(ev: Event): void {
+  private _addAddress(
+    ev: HASSDomTargetEvent<HTMLElement & { version: "ipv4" | "ipv6" }>
+  ): void {
     const version = (ev.target as any).version as "ipv4" | "ipv6";
     this._interface![version]!.address!.push(
       version === "ipv4" ? "0.0.0.0/24" : "::/64"
@@ -746,7 +750,11 @@ export class HassioNetwork extends LitElement {
     this.requestUpdate("_interface");
   }
 
-  private _removeAddress(ev: Event): void {
+  private _removeAddress(
+    ev: HASSDomTargetEvent<
+      HTMLElement & { index: number; version: "ipv4" | "ipv6" }
+    >
+  ): void {
     const source = ev.target as any;
     const index = source.index as number;
     const version = source.version as "ipv4" | "ipv6";
@@ -781,7 +789,11 @@ export class HassioNetwork extends LitElement {
     this.requestUpdate("_interface");
   }
 
-  private _removeNameserver(ev: Event): void {
+  private _removeNameserver(
+    ev: HASSDomTargetEvent<
+      HTMLElement & { index: number; version: "ipv4" | "ipv6" }
+    >
+  ): void {
     const source = ev.target as any;
     const index = source.index as number;
     const version = source.version as "ipv4" | "ipv6";
@@ -851,8 +863,11 @@ export class HassioNetwork extends LitElement {
         .add-nameserver {
           margin-top: 16px;
         }
-        ha-list-item {
-          --mdc-list-side-padding: 10px;
+        ha-list-selectable {
+          --ha-list-padding: var(--ha-space-2) 0;
+        }
+        ha-list-item-option {
+          --ha-row-item-padding-inline: 10px;
         }
         .card-actions {
           display: flex;

@@ -1,21 +1,30 @@
+import type { ContextType } from "@lit/context";
 import { mdiCloseCircle } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
+import type { HASSDomCurrentTargetEvent } from "../../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-select";
 import type { HaSelectSelectEvent } from "../../../../../components/ha-select";
 import "../../../../../components/ha-spinner";
-import "../../../../../components/ha-textfield";
+import "../../../../../components/input/ha-input";
+import type { HaInput } from "../../../../../components/input/ha-input";
+import { apiContext } from "../../../../../data/context";
 import {
   getZwaveNodeRawConfigParameter,
   setZwaveNodeRawConfigParameter,
 } from "../../../../../data/zwave_js";
-import type { HomeAssistant } from "../../../../../types";
 
 @customElement("zwave_js-custom-param")
 class ZWaveJSCustomParam extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @property({ attribute: false }) public deviceId!: string;
 
@@ -34,33 +43,29 @@ class ZWaveJSCustomParam extends LitElement {
   protected render() {
     return html`
       <div class="custom-config-form">
-        <ha-textfield
-          .label=${this.hass.localize(
+        <ha-input
+          .label=${this._localize(
             "ui.panel.config.zwave_js.node_config.parameter"
           )}
           .value=${this._customParamNumber ?? ""}
           @input=${this._customParamNumberChanged}
           type="number"
-        ></ha-textfield>
+        ></ha-input>
         <ha-select
-          .label=${this.hass.localize(
-            "ui.panel.config.zwave_js.node_config.size"
-          )}
+          .label=${this._localize("ui.panel.config.zwave_js.node_config.size")}
           .value=${String(this._valueSize)}
           @selected=${this._customValueSizeChanged}
           .options=${["1", "2", "4"]}
         >
         </ha-select>
-        <ha-textfield
-          .label=${this.hass.localize(
-            "ui.panel.config.zwave_js.node_config.value"
-          )}
+        <ha-input
+          .label=${this._localize("ui.panel.config.zwave_js.node_config.value")}
           .value=${this._value ?? ""}
           @input=${this._customValueChanged}
           type="number"
-        ></ha-textfield>
+        ></ha-input>
         <ha-select
-          .label=${this.hass.localize(
+          .label=${this._localize(
             "ui.panel.config.zwave_js.node_config.format"
           )}
           .value=${String(this._valueFormat)}
@@ -68,25 +73,25 @@ class ZWaveJSCustomParam extends LitElement {
           .options=${[
             {
               value: "0",
-              label: this.hass.localize(
+              label: this._localize(
                 "ui.panel.config.zwave_js.node_config.signed"
               ),
             },
             {
               value: "1",
-              label: this.hass.localize(
+              label: this._localize(
                 "ui.panel.config.zwave_js.node_config.unsigned"
               ),
             },
             {
               value: "2",
-              label: this.hass.localize(
+              label: this._localize(
                 "ui.panel.config.zwave_js.node_config.enumerated"
               ),
             },
             {
               value: "3",
-              label: this.hass.localize(
+              label: this._localize(
                 "ui.panel.config.zwave_js.node_config.bitfield"
               ),
             },
@@ -97,25 +102,23 @@ class ZWaveJSCustomParam extends LitElement {
       <div class="custom-config-buttons">
         ${this._isLoading ? html`<ha-spinner></ha-spinner>` : nothing}
         <ha-button appearance="plain" @click=${this._getCustomConfigValue}>
-          ${this.hass.localize(
-            "ui.panel.config.zwave_js.node_config.get_value"
-          )}
+          ${this._localize("ui.panel.config.zwave_js.node_config.get_value")}
         </ha-button>
         <ha-button appearance="plain" @click=${this._setCustomConfigValue}>
-          ${this.hass.localize(
-            "ui.panel.config.zwave_js.node_config.set_value"
-          )}
+          ${this._localize("ui.panel.config.zwave_js.node_config.set_value")}
         </ha-button>
       </div>
       <div class="error">
-        ${this._error
-          ? html`<ha-svg-icon
-                .path=${mdiCloseCircle}
-                class="error-icon"
-                slot="item-icon"
-              ></ha-svg-icon
-              ><em>${this._error}</em>`
-          : nothing}
+        ${
+          this._error
+            ? html`<ha-svg-icon
+                  .path=${mdiCloseCircle}
+                  class="error-icon"
+                  slot="item-icon"
+                ></ha-svg-icon
+                ><em>${this._error}</em>`
+            : nothing
+        }
       </div>
     `;
   }
@@ -127,9 +130,9 @@ class ZWaveJSCustomParam extends LitElement {
     return parsed;
   }
 
-  private _customParamNumberChanged(ev: Event) {
+  private _customParamNumberChanged(ev: HASSDomCurrentTargetEvent<HaInput>) {
     this._customParamNumber = this._tryParseNumber(
-      (ev.target as HTMLInputElement).value
+      ev.currentTarget.value ?? ""
     );
   }
 
@@ -137,8 +140,8 @@ class ZWaveJSCustomParam extends LitElement {
     this._valueSize = this._tryParseNumber(ev.detail.value) ?? 1;
   }
 
-  private _customValueChanged(ev: Event) {
-    this._value = this._tryParseNumber((ev.target as HTMLInputElement).value);
+  private _customValueChanged(ev: HASSDomCurrentTargetEvent<HaInput>) {
+    this._value = this._tryParseNumber(ev.currentTarget.value ?? "");
   }
 
   private _customValueFormatChanged(ev: HaSelectSelectEvent) {
@@ -147,10 +150,10 @@ class ZWaveJSCustomParam extends LitElement {
 
   private async _getCustomConfigValue() {
     if (this._customParamNumber === undefined) {
-      this._error = this.hass.localize(
+      this._error = this._localize(
         "ui.panel.config.zwave_js.node_config.error_required",
         {
-          entity: this.hass.localize(
+          entity: this._localize(
             "ui.panel.config.zwave_js.node_config.parameter"
           ),
         }
@@ -161,7 +164,7 @@ class ZWaveJSCustomParam extends LitElement {
     this._isLoading = true;
     try {
       const value = await getZwaveNodeRawConfigParameter(
-        this.hass,
+        this._api.callWS,
         this.deviceId,
         this._customParamNumber
       );
@@ -179,10 +182,10 @@ class ZWaveJSCustomParam extends LitElement {
 
   private async _setCustomConfigValue() {
     if (this._customParamNumber === undefined) {
-      this._error = this.hass.localize(
+      this._error = this._localize(
         "ui.panel.config.zwave_js.node_config.error_required",
         {
-          entity: this.hass.localize(
+          entity: this._localize(
             "ui.panel.config.zwave_js.node_config.parameter"
           ),
         }
@@ -190,12 +193,10 @@ class ZWaveJSCustomParam extends LitElement {
       return;
     }
     if (this._value === undefined) {
-      this._error = this.hass.localize(
+      this._error = this._localize(
         "ui.panel.config.zwave_js.node_config.error_required",
         {
-          entity: this.hass.localize(
-            "ui.panel.config.zwave_js.node_config.value"
-          ),
+          entity: this._localize("ui.panel.config.zwave_js.node_config.value"),
         }
       );
       return;
@@ -204,7 +205,7 @@ class ZWaveJSCustomParam extends LitElement {
     this._isLoading = true;
     try {
       await setZwaveNodeRawConfigParameter(
-        this.hass,
+        this._api.callWS,
         this.deviceId,
         this._customParamNumber,
         this._value,
@@ -230,7 +231,7 @@ class ZWaveJSCustomParam extends LitElement {
       margin-bottom: 8px;
     }
 
-    ha-textfield,
+    ha-input,
     ha-select {
       flex-grow: 1;
       flex-basis: calc(50% - 8px);
@@ -242,7 +243,7 @@ class ZWaveJSCustomParam extends LitElement {
         flex-wrap: nowrap;
       }
 
-      ha-textfield,
+      ha-input,
       ha-select {
         flex-basis: 0;
       }

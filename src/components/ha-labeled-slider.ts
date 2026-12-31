@@ -7,8 +7,6 @@ import "./ha-slider";
 
 @customElement("ha-labeled-slider")
 class HaLabeledSlider extends LitElement {
-  @property({ type: Boolean }) public labeled = false;
-
   @property() public caption?: string;
 
   @property({ type: Boolean }) public disabled = false;
@@ -41,18 +39,17 @@ class HaLabeledSlider extends LitElement {
             .min=${this.min}
             .max=${this.max}
             .step=${this.step}
-            .labeled=${this.labeled}
             .disabled=${this.disabled}
             .value=${this.value}
             @change=${this._inputChanged}
           ></ha-slider>
         </div>
       </div>
-      ${this.helper
-        ? html`<ha-input-helper-text .disabled=${this.disabled}>
-            ${this.helper}
-          </ha-input-helper-text>`
-        : nothing}
+      ${
+        this.helper
+          ? html`<ha-input-helper-text> ${this.helper} </ha-input-helper-text>`
+          : nothing
+      }
     `;
   }
 

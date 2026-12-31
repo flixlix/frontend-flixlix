@@ -5,13 +5,14 @@ import {
   mdiChatQuestion,
   mdiExportVariant,
 } from "@mdi/js";
+import { isComponentLoaded } from "../../../../../../common/config/is_component_loaded";
 import { navigate } from "../../../../../../common/navigate";
 import type { DeviceRegistryEntry } from "../../../../../../data/device/device_registry";
 import {
   NetworkType,
   getMatterNodeDiagnostics,
 } from "../../../../../../data/matter";
-import { getMatterLockInfo } from "../../../../../../data/matter-lock";
+import type { LocalizeFunc } from "../../../../../../common/translations/localize";
 import type { HomeAssistant } from "../../../../../../types";
 import { showMatterManageFabricsDialog } from "../../../../integrations/integration-panels/matter/show-dialog-matter-manage-fabrics";
 import { showMatterOpenCommissioningWindowDialog } from "../../../../integrations/integration-panels/matter/show-dialog-matter-open-commissioning-window";
@@ -22,7 +23,7 @@ import type { DeviceAction } from "../../../ha-config-device-page";
 
 export const getMatterDeviceDefaultActions = (
   el: HTMLElement,
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
   device: DeviceRegistryEntry
 ): DeviceAction[] => {
   if (device.via_device_id !== null) {
@@ -33,7 +34,7 @@ export const getMatterDeviceDefaultActions = (
   const actions: DeviceAction[] = [];
 
   actions.push({
-    label: hass.localize("ui.panel.config.matter.device_actions.ping_device"),
+    label: localize("ui.panel.config.matter.device_actions.ping_device"),
     icon: mdiChatQuestion,
     action: () =>
       showMatterPingNodeDialog(el, {
@@ -46,7 +47,10 @@ export const getMatterDeviceDefaultActions = (
 
 export const getMatterDeviceActions = async (
   el: HTMLElement,
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
+  localize: LocalizeFunc,
+  hassConfig: HomeAssistant["config"],
+  entities: HomeAssistant["entities"],
   device: DeviceRegistryEntry
 ): Promise<DeviceAction[]> => {
   if (device.via_device_id !== null) {
@@ -54,14 +58,14 @@ export const getMatterDeviceActions = async (
     return [];
   }
 
-  const nodeDiagnostics = await getMatterNodeDiagnostics(hass, device.id);
+  const nodeDiagnostics = await getMatterNodeDiagnostics(callWS, device.id);
 
   const actions: DeviceAction[] = [];
 
   if (nodeDiagnostics.available) {
     // actions that can only be performed if the device is alive
     actions.push({
-      label: hass.localize(
+      label: localize(
         "ui.panel.config.matter.device_actions.open_commissioning_window"
       ),
       icon: mdiExportVariant,
@@ -71,9 +75,7 @@ export const getMatterDeviceActions = async (
         }),
     });
     actions.push({
-      label: hass.localize(
-        "ui.panel.config.matter.device_actions.manage_fabrics"
-      ),
+      label: localize("ui.panel.config.matter.device_actions.manage_fabrics"),
       icon: mdiExportVariant,
       action: () =>
         showMatterManageFabricsDialog(el, {
@@ -81,7 +83,7 @@ export const getMatterDeviceActions = async (
         }),
     });
     actions.push({
-      label: hass.localize(
+      label: localize(
         "ui.panel.config.matter.device_actions.reinterview_device"
       ),
       icon: mdiChatProcessing,
@@ -92,9 +94,12 @@ export const getMatterDeviceActions = async (
     });
   }
 
-  if (nodeDiagnostics.network_type === NetworkType.THREAD) {
+  if (
+    nodeDiagnostics.network_type === NetworkType.THREAD &&
+    isComponentLoaded(hassConfig, "thread")
+  ) {
     actions.push({
-      label: hass.localize(
+      label: localize(
         "ui.panel.config.matter.device_actions.view_thread_network"
       ),
       icon: mdiAccessPoint,
@@ -103,29 +108,20 @@ export const getMatterDeviceActions = async (
   }
 
   // Check if this device has a lock entity and supports user management
-  const lockEntity = Object.values(hass.entities).find(
+  const lockEntity = Object.values(entities).find(
     (entity) =>
       entity.device_id === device.id && entity.entity_id.startsWith("lock.")
   );
 
   if (lockEntity) {
-    try {
-      const lockInfo = await getMatterLockInfo(hass, lockEntity.entity_id);
-      if (lockInfo.supports_user_management) {
-        actions.push({
-          label: hass.localize(
-            "ui.panel.config.matter.device_actions.manage_lock"
-          ),
-          icon: mdiAccountLock,
-          action: () =>
-            showMatterLockManageDialog(el, {
-              entity_id: lockEntity.entity_id,
-            }),
-        });
-      }
-    } catch {
-      // Lock info not available, skip lock management action
-    }
+    actions.push({
+      label: localize("ui.panel.config.matter.device_actions.manage_lock"),
+      icon: mdiAccountLock,
+      action: () =>
+        showMatterLockManageDialog(el, {
+          entity_id: lockEntity.entity_id,
+        }),
+    });
   }
 
   return actions;

@@ -1,125 +1,74 @@
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
-import { fireEvent } from "../../common/dom/fire_event";
-import "../../components/ha-bottom-sheet";
+import { customElement } from "lit/decorators";
+import "../../components/ha-adaptive-dialog";
 import "../../components/ha-icon";
-import "../../components/ha-md-list";
-import "../../components/ha-md-list-item";
+import "../../components/ha-icon-next";
 import "../../components/ha-svg-icon";
-import "../../components/ha-dialog";
-import type { HomeAssistant } from "../../types";
-import type { HassDialog } from "../make-dialog-manager";
-import type { ListItemsDialogParams } from "./show-list-items-dialog";
+import "../../components/item/ha-list-item-button";
+import "../../components/list/ha-list-base";
+import { DialogMixin } from "../dialog-mixin";
+import type { ListItem, ListItemsDialogParams } from "./show-list-items-dialog";
 
 @customElement("dialog-list-items")
-export class ListItemsDialog
-  extends LitElement
-  implements HassDialog<ListItemsDialogParams>
-{
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
-  @state() private _params?: ListItemsDialogParams;
-
-  @state() private _open = false;
-
-  public async showDialog(params: ListItemsDialogParams): Promise<void> {
-    this._params = params;
-    this._open = true;
-  }
-
-  public closeDialog(_historyState?: any): boolean {
-    this._open = false;
-    return true;
-  }
-
-  private _dialogClosed(): void {
-    this._params = undefined;
-    fireEvent(this, "dialog-closed", { dialog: this.localName });
-  }
-
-  private _itemClicked(ev: CustomEvent): void {
-    const item = (ev.currentTarget as any).item;
-    if (!item) return;
+export class ListItemsDialog extends DialogMixin<ListItemsDialogParams>(
+  LitElement
+) {
+  private async _itemClicked(ev: CustomEvent): Promise<void> {
+    const item = (ev.currentTarget as HTMLElement & { item?: ListItem }).item;
+    if (!item) {
+      return;
+    }
+    await this.closeDialog();
     item.action();
-    this.closeDialog();
   }
 
   protected render() {
-    if (!this._params || !this.hass) {
+    if (!this.params) {
       return nothing;
     }
 
-    const content = html`
-      <div class="container">
-        <ha-md-list>
-          ${this._params.items.map(
+    return html`
+      <ha-adaptive-dialog open header-title=${this.params.title ?? " "}>
+        <ha-list-base>
+          ${this.params.items.map(
             (item) => html`
-              <ha-md-list-item
-                type="button"
-                @click=${this._itemClicked}
+              <ha-list-item-button
                 .item=${item}
+                .headline=${item.label}
+                .supportingText=${item.description}
+                @click=${this._itemClicked}
               >
-                ${item.iconPath
-                  ? html`
-                      <ha-svg-icon
-                        .path=${item.iconPath}
-                        slot="start"
-                        class="item-icon"
-                      ></ha-svg-icon>
-                    `
-                  : item.icon
+                ${
+                  item.iconPath
                     ? html`
-                        <ha-icon
-                          icon=${item.icon}
+                        <ha-svg-icon
+                          .path=${item.iconPath}
                           slot="start"
-                          class="item-icon"
-                        ></ha-icon>
+                        ></ha-svg-icon>
                       `
-                    : nothing}
-                <span class="headline">${item.label}</span>
-                ${item.description
-                  ? html`
-                      <span class="supporting-text">${item.description}</span>
-                    `
-                  : nothing}
-              </ha-md-list-item>
+                    : item.icon
+                      ? html`
+                          <ha-icon icon=${item.icon} slot="start"></ha-icon>
+                        `
+                      : nothing
+                }
+                ${
+                  item.next
+                    ? html`<ha-icon-next slot="end"></ha-icon-next>`
+                    : nothing
+                }
+              </ha-list-item-button>
             `
           )}
-        </ha-md-list>
-      </div>
-    `;
-
-    if (this._params.mode === "bottom-sheet") {
-      return html`
-        <ha-bottom-sheet
-          placement="bottom"
-          .open=${this._open}
-          @closed=${this._dialogClosed}
-        >
-          ${content}
-        </ha-bottom-sheet>
-      `;
-    }
-
-    return html`
-      <ha-dialog
-        .hass=${this.hass}
-        .open=${this._open}
-        header-title=${this._params.title ?? " "}
-        @closed=${this._dialogClosed}
-      >
-        ${content}
-      </ha-dialog>
+        </ha-list-base>
+      </ha-adaptive-dialog>
     `;
   }
 
   static styles = css`
-    ha-dialog {
-      /* Place above other dialogs */
-      --dialog-z-index: 104;
-      --dialog-content-padding: 0;
-      --md-list-item-leading-space: 24px;
-      --md-list-item-trailing-space: 24px;
+    ha-adaptive-dialog {
+      --dialog-content-padding: 0 0 var(--ha-space-4);
+      --ha-row-item-padding-inline: var(--ha-space-6);
     }
   `;
 }

@@ -1,84 +1,90 @@
 import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-select";
 import "../../../../../components/input/ha-input";
 import type { HaInput } from "../../../../../components/input/ha-input";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/list/ha-list-base";
 import type { SupervisorUpdateConfig } from "../../../../../data/supervisor/update";
-import type { HomeAssistant, ValueChangedEvent } from "../../../../../types";
+import type { ValueChangedEvent } from "../../../../../types";
 
 const MIN_RETENTION_VALUE = 1;
 
 @customElement("ha-backup-config-addon")
 class HaBackupConfigAddon extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false })
   public supervisorUpdateConfig?: SupervisorUpdateConfig;
 
   protected render() {
     return html`
-      <ha-md-list>
-        <ha-md-list-item>
+      <ha-list-base>
+        <ha-list-item-base wrap-headline wrap-supporting-text>
           <span slot="headline">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.panel.config.backup.schedule.update_preference.label`
             )}
           </span>
           <span slot="supporting-text">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.panel.config.backup.schedule.update_preference.supporting_text`
             )}
           </span>
           <ha-select
             slot="end"
             @selected=${this._updatePreferenceChanged}
-            .value=${this.supervisorUpdateConfig?.add_on_backup_before_update?.toString() ||
-            "false"}
+            .value=${
+              this.supervisorUpdateConfig?.add_on_backup_before_update?.toString() ||
+              "false"
+            }
             .options=${[
               {
                 value: "false",
-                label: this.hass.localize(
+                label: this._localize(
                   "ui.panel.config.backup.schedule.update_preference.skip_backups"
                 ),
               },
               {
                 value: "true",
-                label: this.hass.localize(
+                label: this._localize(
                   "ui.panel.config.backup.schedule.update_preference.backup_before_update"
                 ),
               },
             ]}
           ></ha-select>
-        </ha-md-list-item>
-        <ha-md-list-item>
+        </ha-list-item-base>
+        <ha-list-item-base wrap-headline wrap-supporting-text>
           <span slot="headline">
-            ${this.hass.localize(`ui.panel.config.backup.schedule.retention`)}
+            ${this._localize(`ui.panel.config.backup.schedule.retention`)}
           </span>
           <span slot="supporting-text">
-            ${this.hass.localize(
+            ${this._localize(
               `ui.panel.config.backup.settings.app_update_backup.retention_description`
             )}
           </span>
           <ha-input
             slot="end"
             @change=${this._backupRetentionChanged}
-            .value=${this.supervisorUpdateConfig?.add_on_backup_retain_copies?.toString() ||
-            "1"}
+            .value=${
+              this.supervisorUpdateConfig?.add_on_backup_retain_copies?.toString() ||
+              "1"
+            }
             type="number"
             min=${MIN_RETENTION_VALUE.toString()}
             step="1"
           >
             <span slot="end">
-              ${this.hass.localize(
+              ${this._localize(
                 "ui.panel.config.backup.schedule.retention_units.copies"
               )}
             </span>
           </ha-input>
-        </ha-md-list-item>
-      </ha-md-list>
+        </ha-list-item-base>
+      </ha-list-base>
     `;
   }
 
@@ -106,13 +112,8 @@ class HaBackupConfigAddon extends LitElement {
   }
 
   static styles = css`
-    ha-md-list {
-      background: none;
-      --md-list-item-leading-space: 0;
-      --md-list-item-trailing-space: 0;
-    }
-    ha-md-list-item {
-      --md-item-overflow: visible;
+    ha-list-base {
+      --ha-row-item-padding-inline: 0;
     }
     ha-select {
       min-width: 210px;

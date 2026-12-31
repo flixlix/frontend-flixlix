@@ -1,22 +1,25 @@
 import { mdiCalendarSync, mdiGestureTap, mdiPuzzle } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { isComponentLoaded } from "../../../../../common/config/is_component_loaded";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-card";
 import "../../../../../components/ha-icon-next";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
+import "../../../../../components/item/ha-list-item-button";
+import "../../../../../components/list/ha-list-nav";
 import type { BackupContent, BackupType } from "../../../../../data/backup";
 import {
   computeBackupSize,
   computeBackupType,
   getBackupTypes,
 } from "../../../../../data/backup";
+import { configContext } from "../../../../../data/context";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
 import { bytesToString } from "../../../../../util/bytes-to-string";
 
 interface BackupStats {
@@ -42,7 +45,15 @@ const computeBackupStats = (backups: BackupContent[]): BackupStats =>
 
 @customElement("ha-backup-overview-backups")
 class HaBackupOverviewBackups extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => isComponentLoaded(config, "hassio"),
+  })
+  private _isHassio!: boolean;
 
   @property({ attribute: false }) public backups: BackupContent[] = [];
 
@@ -60,47 +71,43 @@ class HaBackupOverviewBackups extends LitElement {
   );
 
   render() {
-    const isHassio = isComponentLoaded(this.hass, "hassio");
-    const stats = this._stats(this.backups, isHassio);
+    const stats = this._stats(this.backups, this._isHassio);
 
     return html`
       <ha-card class="my-backups">
         <div class="card-header">
-          ${this.hass.localize("ui.panel.config.backup.overview.backups.title")}
+          ${this._localize("ui.panel.config.backup.overview.backups.title")}
         </div>
         <div class="card-content">
-          <ha-md-list>
+          <ha-list-nav>
             ${stats.map(
               ([type, { count, size }]) => html`
-                <ha-md-list-item
-                  type="link"
-                  href="/config/backup/backups?type=${type}"
-                >
+                <ha-list-item-button href="/config/backup/backups?type=${type}">
                   <ha-svg-icon
                     slot="start"
                     .path=${TYPE_ICONS[type]}
                   ></ha-svg-icon>
                   <div slot="headline">
-                    ${this.hass.localize(
+                    ${this._localize(
                       `ui.panel.config.backup.overview.backups.${type}`,
                       { count }
                     )}
                   </div>
                   <div slot="supporting-text">
-                    ${this.hass.localize(
+                    ${this._localize(
                       "ui.panel.config.backup.overview.backups.total_size",
                       { size: bytesToString(size) }
                     )}
                   </div>
                   <ha-icon-next slot="end"></ha-icon-next>
-                </ha-md-list-item>
+                </ha-list-item-button>
               `
             )}
-          </ha-md-list>
+          </ha-list-nav>
         </div>
         <div class="card-actions">
           <ha-button appearance="filled" href="/config/backup/backups?type=all">
-            ${this.hass.localize(
+            ${this._localize(
               "ui.panel.config.backup.overview.backups.show_all"
             )}
           </ha-button>
@@ -114,8 +121,8 @@ class HaBackupOverviewBackups extends LitElement {
       haStyle,
       css`
         .content {
-          padding: 28px 20px 0;
-          max-width: 690px;
+          padding: 28px var(--ha-content-gutter) 0;
+          max-width: var(--ha-content-width-narrow);
           margin: 0 auto;
           gap: var(--ha-space-6);
           display: flex;
@@ -133,6 +140,9 @@ class HaBackupOverviewBackups extends LitElement {
           padding-left: 0;
           padding-right: 0;
           padding-bottom: 0;
+        }
+        ha-list-item-button::part(start) {
+          color: var(--ha-color-text-secondary);
         }
       `,
     ];

@@ -1,27 +1,33 @@
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
 import "../../../components/ha-card";
 import "../../../components/ha-button";
 import "../../../components/ha-expansion-panel";
 import "../../../components/ha-icon-button";
-import "../../../components/ha-radio";
 import "../../../components/ha-settings-row";
-import "../../../components/ha-textfield";
+import "../../../components/input/ha-input";
+import { apiContext } from "../../../data/context";
 import { extractApiErrorMessage } from "../../../data/hassio/common";
 import {
   changeHostOptions,
   fetchHassioHostInfo,
 } from "../../../data/hassio/host";
 import { showAlertDialog } from "../../../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../../../types";
 
 @customElement("supervisor-hostname")
 export class HassioHostname extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _processing = false;
 
@@ -32,8 +38,8 @@ export class HassioHostname extends LitElement {
   }
 
   private async _fetchHostInfo() {
-    const hostInfo = await fetchHassioHostInfo(this.hass);
-    this._hostname = hostInfo.hostname;
+    const hostInfo = await fetchHassioHostInfo(this._api.callWS);
+    this._hostname = hostInfo.hostname ?? undefined;
   }
 
   protected render() {
@@ -45,23 +51,23 @@ export class HassioHostname extends LitElement {
       <ha-card
         class="no-padding"
         outlined
-        .header=${this.hass.localize(
+        .header=${this._localize(
           "ui.panel.config.network.supervisor.hostname.title"
         )}
       >
         <div class="card-content">
           <p>
-            ${this.hass.localize(
+            ${this._localize(
               "ui.panel.config.network.supervisor.hostname.description"
             )}
           </p>
-          <ha-textfield
+          <ha-input
             .disabled=${this._processing}
             .value=${this._hostname}
             @change=${this._handleChange}
             placeholder="homeassistant"
           >
-          </ha-textfield>
+          </ha-input>
         </div>
         <div class="card-actions">
           <ha-button
@@ -69,27 +75,27 @@ export class HassioHostname extends LitElement {
             @click=${this._save}
             .disabled=${this._processing}
           >
-            ${this.hass.localize("ui.common.save")}
+            ${this._localize("ui.common.save")}
           </ha-button>
         </div>
       </ha-card>
     `;
   }
 
-  private _handleChange(ev) {
-    this._hostname = ev.target.value;
+  private _handleChange(ev: InputEvent) {
+    this._hostname = (ev.target as HTMLInputElement).value;
   }
 
   private async _save() {
     this._processing = true;
     try {
-      await changeHostOptions(this.hass, { hostname: this._hostname });
+      await changeHostOptions(this._api.callWS, { hostname: this._hostname });
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._localize(
           "ui.panel.config.network.supervisor.hostname.failed_to_set_hostname"
         ),
-        text: extractApiErrorMessage(err),
+        text: extractApiErrorMessage(err, this._localize),
       });
     } finally {
       this._processing = false;
@@ -97,7 +103,7 @@ export class HassioHostname extends LitElement {
   }
 
   static styles: CSSResultGroup = css`
-    ha-textfield {
+    ha-input {
       width: 100%;
     }
     .card-actions {

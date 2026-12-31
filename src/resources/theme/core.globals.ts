@@ -19,6 +19,8 @@ export const coreStyles = css`
     --ha-border-radius-pill: 9999px;
     --ha-border-radius-circle: 50%;
     --ha-border-radius-square: 0;
+    --ha-picture-border-radius: var(--ha-border-radius-lg);
+    --ha-picture-border-radius-sm: var(--ha-border-radius-sm);
 
     /* Spacing */
     --ha-space-1: 4px;
@@ -42,18 +44,10 @@ export const coreStyles = css`
     --ha-space-19: 76px;
     --ha-space-20: 80px;
 
-    --ha-shadow-offset-x-sm: 0;
-    --ha-shadow-offset-x-md: 0;
-    --ha-shadow-offset-x-lg: 0;
-    --ha-shadow-offset-y-sm: 2px;
-    --ha-shadow-offset-y-md: 4px;
-    --ha-shadow-offset-y-lg: 8px;
-    --ha-shadow-blur-sm: 4px;
-    --ha-shadow-blur-md: 8px;
-    --ha-shadow-blur-lg: 12px;
-    --ha-shadow-spread-sm: 0;
-    --ha-shadow-spread-md: 0;
-    --ha-shadow-spread-lg: 0;
+    /* Content layout */
+    --ha-content-width-narrow: 720px;
+    --ha-content-width-wide: 1280px;
+    --ha-content-gutter: var(--ha-space-4);
 
     --ha-animation-duration-none: 1ms;
     --ha-animation-duration-instant: 75ms;

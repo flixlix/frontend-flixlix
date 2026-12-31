@@ -1,24 +1,36 @@
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { computeDeviceNameDisplay } from "../../../../common/entity/compute_device_name";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
+import "../../../../components/ha-adaptive-dialog";
 import "../../../../components/ha-alert";
 import "../../../../components/ha-area-picker";
-import "../../../../components/ha-adaptive-dialog";
-import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-button";
+import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-labels-picker";
 import type { HaSwitch } from "../../../../components/ha-switch";
-import "../../../../components/ha-textfield";
+import "../../../../components/input/ha-input";
+import type { HaInput } from "../../../../components/input/ha-input";
 import type { DeviceRegistryEntry } from "../../../../data/device/device_registry";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
 import type { DeviceRegistryDetailDialogParams } from "./show-dialog-device-registry-detail";
 
+interface DeviceFormState {
+  nameByUser: string;
+  areaId: string;
+  labels: string[];
+  disabledBy: DeviceRegistryEntry["disabled_by"];
+}
+
 @customElement("dialog-device-registry-detail")
-class DialogDeviceRegistryDetail extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogDeviceRegistryDetail extends DirtyStateProviderMixin<DeviceFormState>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _open = false;
 
@@ -46,7 +58,17 @@ class DialogDeviceRegistryDetail extends LitElement {
     this._labels = this._params.device.labels || [];
     this._disabledBy = this._params.device.disabled_by;
     this._open = true;
+    this._initDirtyTracking({ type: "deep" }, this._currentState());
     await this.updateComplete;
+  }
+
+  private _currentState(): DeviceFormState {
+    return {
+      nameByUser: this._nameByUser,
+      areaId: this._areaId,
+      labels: this._labels,
+      disabledBy: this._disabledBy,
+    };
   }
 
   public closeDialog(): void {
@@ -66,50 +88,48 @@ class DialogDeviceRegistryDetail extends LitElement {
     const device = this._params.device;
     return html`
       <ha-adaptive-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${computeDeviceNameDisplay(device, this.hass)}
-        prevent-scrim-close
+        header-title=${computeDeviceNameDisplay(device, this._localize)}
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
         <div>
-          ${this._error
-            ? html`<ha-alert alert-type="error">${this._error}</ha-alert> `
-            : ""}
+          ${
+            this._error
+              ? html`<ha-alert alert-type="error">${this._error}</ha-alert> `
+              : ""
+          }
           <div class="form">
-            <ha-textfield
+            <ha-input
               autofocus
               .value=${this._nameByUser}
               @input=${this._nameChanged}
-              .label=${this.hass.localize(
-                "ui.dialogs.device-registry-detail.name"
-              )}
+              .label=${this._localize("ui.dialogs.device-registry-detail.name")}
               .placeholder=${device.name || ""}
               .disabled=${this._submitting}
-            ></ha-textfield>
+            ></ha-input>
             <ha-area-picker
-              .hass=${this.hass}
               .value=${this._areaId}
               @value-changed=${this._areaPicked}
             ></ha-area-picker>
             <ha-labels-picker
-              .hass=${this.hass}
               .value=${this._labels}
               @value-changed=${this._labelsChanged}
             ></ha-labels-picker>
             <div class="row">
               <ha-switch
                 .checked=${!this._disabledBy}
-                .disabled=${this._params.device.disabled_by === "config_entry"}
+                .disabled=${
+                  this._params.device.disabled_by === "config_entry" ||
+                  this._params.device.disabled_by === "device"
+                }
                 @change=${this._disabledByChanged}
               >
-              </ha-switch>
-              <div>
                 <div>
-                  ${this.hass.localize(
+                  ${this._localize(
                     "ui.dialogs.device-registry-detail.enabled_label",
                     {
-                      type: this.hass.localize(
+                      type: this._localize(
                         `ui.dialogs.device-registry-detail.type.${
                           device.entry_type || "device"
                         }`
@@ -118,26 +138,28 @@ class DialogDeviceRegistryDetail extends LitElement {
                   )}
                 </div>
                 <div class="secondary">
-                  ${this._disabledBy && this._disabledBy !== "user"
-                    ? this.hass.localize(
-                        "ui.dialogs.device-registry-detail.enabled_cause",
-                        {
-                          type: this.hass.localize(
-                            `ui.dialogs.device-registry-detail.type.${
-                              device.entry_type || "device"
-                            }`
-                          ),
-                          cause: this.hass.localize(
-                            `config_entry.disabled_by.${this._disabledBy}`
-                          ),
-                        }
-                      )
-                    : ""}
-                  ${this.hass.localize(
+                  ${
+                    this._disabledBy && this._disabledBy !== "user"
+                      ? this._localize(
+                          "ui.dialogs.device-registry-detail.enabled_cause",
+                          {
+                            type: this._localize(
+                              `ui.dialogs.device-registry-detail.type.${
+                                device.entry_type || "device"
+                              }`
+                            ),
+                            cause: this._localize(
+                              `config_entry.disabled_by.${this._disabledBy}`
+                            ),
+                          }
+                        )
+                      : ""
+                  }
+                  ${this._localize(
                     "ui.dialogs.device-registry-detail.enabled_description"
                   )}
                 </div>
-              </div>
+              </ha-switch>
             </div>
           </div>
         </div>
@@ -149,35 +171,39 @@ class DialogDeviceRegistryDetail extends LitElement {
             .disabled=${this._submitting}
             appearance="plain"
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._updateEntry}
-            .disabled=${this._submitting}
+            .disabled=${this._submitting || !this.isDirtyState}
           >
-            ${this.hass.localize("ui.dialogs.device-registry-detail.update")}
+            ${this._localize("ui.dialogs.device-registry-detail.update")}
           </ha-button>
         </ha-dialog-footer>
       </ha-adaptive-dialog>
     `;
   }
 
-  private _nameChanged(ev): void {
+  private _nameChanged(ev: InputEvent): void {
     this._error = undefined;
-    this._nameByUser = ev.target.value;
+    this._nameByUser = (ev.target as HaInput).value ?? "";
+    this._updateDirtyState(this._currentState());
   }
 
   private _areaPicked(event: CustomEvent): void {
     this._areaId = event.detail.value;
+    this._updateDirtyState(this._currentState());
   }
 
   private _labelsChanged(event: CustomEvent): void {
     this._labels = event.detail.value;
+    this._updateDirtyState(this._currentState());
   }
 
   private _disabledByChanged(ev: Event): void {
     this._disabledBy = (ev.target as HaSwitch).checked ? null : "user";
+    this._updateDirtyState(this._currentState());
   }
 
   private async _updateEntry(): Promise<void> {
@@ -189,11 +215,12 @@ class DialogDeviceRegistryDetail extends LitElement {
         labels: this._labels || null,
         disabled_by: this._disabledBy || null,
       });
+      this._markDirtyStateClean();
       this.closeDialog();
     } catch (err: any) {
       this._error =
         err.message ||
-        this.hass.localize("ui.dialogs.device-registry-detail.unknown_error");
+        this._localize("ui.dialogs.device-registry-detail.unknown_error");
     } finally {
       this._submitting = false;
     }
@@ -209,17 +236,19 @@ class DialogDeviceRegistryDetail extends LitElement {
           margin-inline-end: auto;
           margin-inline-start: initial;
         }
-        ha-textfield,
+        ha-input,
         ha-labels-picker,
         ha-area-picker {
           display: block;
-          margin-bottom: 16px;
+          margin-bottom: var(--ha-space-4);
+          --ha-input-padding-bottom: 0;
         }
         ha-switch {
-          margin-right: 16px;
-          margin-inline-end: 16px;
-          margin-inline-start: initial;
           direction: var(--direction);
+        }
+        ha-switch::part(label) {
+          margin-inline-start: var(--ha-space-4);
+          line-height: var(--ha-line-height-normal);
         }
         .row {
           margin-top: 8px;

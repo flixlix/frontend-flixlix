@@ -1,6 +1,5 @@
 import "@home-assistant/webawesome/dist/components/divider/divider";
 import {
-  mdiAppleKeyboardCommand,
   mdiCog,
   mdiContentSave,
   mdiDebugStepOver,
@@ -27,21 +26,23 @@ import { customElement, property, query } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { UndoRedoController } from "../../../common/controllers/undo-redo-controller";
 import { fireEvent } from "../../../common/dom/fire_event";
+import { isNavigationClick } from "../../../common/dom/is-navigation-click";
 import { goBack, navigate } from "../../../common/navigate";
 import { promiseTimeout } from "../../../common/util/promise-timeout";
 import "../../../components/ha-button";
 import "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
-import "../../../components/ha-fab";
 import "../../../components/ha-icon";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-svg-icon";
 import "../../../components/ha-yaml-editor";
+import type { HaYamlEditor } from "../../../components/ha-yaml-editor";
 import type {
   AutomationConfig,
   AutomationEntity,
   BlueprintAutomationConfig,
   Condition,
+  SidebarConfig,
   Trigger,
 } from "../../../data/automation";
 import {
@@ -55,7 +56,6 @@ import {
   triggerAutomationActions,
 } from "../../../data/automation";
 import { substituteBlueprint } from "../../../data/blueprint";
-import { validateConfig } from "../../../data/config";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import {
   type EntityRegistryEntry,
@@ -70,13 +70,14 @@ import "../../../layouts/hass-subpage";
 import { KeyboardShortcutMixin } from "../../../mixins/keyboard-shortcut-mixin";
 import { PreventUnsavedMixin } from "../../../mixins/prevent-unsaved-mixin";
 import { haStyle } from "../../../resources/styles";
-import type { Entries, ValueChangedEvent } from "../../../types";
+import type { ValueChangedEvent } from "../../../types";
 import { isMac } from "../../../util/is_mac";
-import { showToast } from "../../../util/toast";
+import { showEditorToast } from "./editor-toast";
 import { showAssignCategoryDialog } from "../category/show-dialog-assign-category";
 import { showAutomationModeDialog } from "./automation-mode-dialog/show-dialog-automation-mode";
 import { showAutomationSaveDialog } from "./automation-save-dialog/show-dialog-automation-save";
 import { showAutomationSaveTimeoutDialog } from "./automation-save-timeout-dialog/show-dialog-automation-save-timeout";
+import { ADD_AUTOMATION_ELEMENT_QUERY_PARAM } from "./show-add-automation-element-dialog";
 import "./blueprint-automation-editor";
 import type { EditorDomainHooks } from "./ha-automation-script-editor-mixin";
 import {
@@ -86,6 +87,9 @@ import {
 import "./manual-automation-editor";
 import type { HaManualAutomationEditor } from "./manual-automation-editor";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
+
+import { AutomationTriggerController } from "./trigger/automation-trigger-controller";
+import { renderCtrlOrCmd } from "../../../common/keyboard/ctrl-or-cmd";
 
 declare global {
   interface HTMLElementTagNameMap {
@@ -104,7 +108,13 @@ declare global {
     "insert-after": {
       value: Trigger | Condition | Action | Trigger[] | Condition[] | Action[];
     };
+    "replace-item": {
+      value: Trigger | Condition | Action;
+    };
     "save-automation": undefined;
+    paste: {
+      item: Trigger | Condition | Action;
+    };
   }
 }
 
@@ -119,6 +129,8 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
   @query("manual-automation-editor")
   private _manualEditor?: HaManualAutomationEditor;
 
+  @query("ha-yaml-editor") private _yamlEditor?: HaYamlEditor;
+
   private _configSubscriptions: Record<
     string,
     (config?: AutomationConfig) => void
@@ -126,13 +138,43 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
   private _configSubscriptionsId = 1;
 
+  private _triggerController = new AutomationTriggerController(this, {
+    getConfig: () => this.config,
+    canEdit: () => !this.readOnly && !this.saving,
+    commit: (config) => {
+      this._manualEditor?.resetPastedConfig();
+      this._updateConfig(config);
+    },
+    fetchBlueprintTriggers: async ({ path, input }) => {
+      const result = await substituteBlueprint(
+        this.api.callWS,
+        "automation",
+        path,
+        input || {}
+      );
+      return normalizeAutomationConfig(result.substituted_config).triggers;
+    },
+  });
+
   private _newAutomationId?: string;
 
   protected domainHooks: EditorDomainHooks<AutomationConfig> = {
     domain: "automation",
     fetchFileConfig: fetchAutomationFileConfig,
-    normalizeConfig: normalizeAutomationConfig,
-    checkValidation: () => this._checkValidation(),
+    // The YAML editor hides the id and puts it back first, so load it first
+    // too. Otherwise the key order check marks unchanged YAML as dirty.
+    normalizeConfig: (config, report) => {
+      const { id, ...rest } = normalizeAutomationConfig(config, report);
+      return { id, ...rest };
+    },
+    validationSections: (config) =>
+      "use_blueprint" in config
+        ? {}
+        : {
+            triggers: config.triggers,
+            conditions: config.conditions,
+            actions: config.actions,
+          },
   };
 
   private _undoRedoController = new UndoRedoController<AutomationConfig>(this, {
@@ -140,7 +182,11 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     currentConfig: () => this.config!,
   });
 
-  protected willUpdate(changedProps) {
+  public override get isDirtyState(): boolean {
+    return super.isDirtyState || !!this.yamlErrors;
+  }
+
+  protected willUpdate(changedProps: PropertyValues<this>) {
     super.willUpdate(changedProps);
 
     if (
@@ -148,7 +194,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
       this._newAutomationId &&
       changedProps.has("entityRegistry")
     ) {
-      const automation = this.entityRegistry.find(
+      const automation = this.entityRegistry?.find(
         (entity: EntityRegistryEntry) =>
           entity.platform === "automation" &&
           entity.unique_id === this._newAutomationId
@@ -160,116 +206,150 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     }
   }
 
+  private _renderDeprecatedMigratedAlert(): TemplateResult | typeof nothing {
+    if (!this.deprecatedConfigMigrated || this.readOnly) {
+      return nothing;
+    }
+    return html`<ha-alert
+      alert-type="warning"
+      .title=${this.i18n.localize(
+        "ui.panel.config.automation.editor.deprecated_migrated.title"
+      )}
+    >
+      ${this.i18n.localize(
+        "ui.panel.config.automation.editor.deprecated_migrated.description"
+      )}
+      <ha-button
+        appearance="filled"
+        size="s"
+        variant="warning"
+        slot="action"
+        .disabled=${this.saving}
+        @click=${this._handleSaveAutomation}
+      >
+        ${this.i18n.localize("ui.common.save")}
+      </ha-button>
+    </ha-alert>`;
+  }
+
   protected render(): TemplateResult | typeof nothing {
     if (!this.config) {
       return this.renderLoading();
     }
 
-    const stateObj = this.currentEntityId
-      ? this.hass.states[this.currentEntityId]
-      : undefined;
+    const stateObj = this.currentStateObj;
 
     const useBlueprint = "use_blueprint" in this.config;
-    const shortcutIcon = isMac
-      ? html`<ha-svg-icon .path=${mdiAppleKeyboardCommand}></ha-svg-icon>`
-      : this.hass.localize("ui.panel.config.automation.editor.ctrl");
+    const shortcutIcon = renderCtrlOrCmd(this.i18n.localize);
 
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
         .backCallback=${this.backTapped}
-        .header=${this.config.alias ||
-        this.hass.localize("ui.panel.config.automation.editor.default_name")}
+        .header=${
+          this.config.alias ||
+          this.i18n.localize("ui.panel.config.automation.editor.default_name")
+        }
       >
-        ${this.mode === "gui" && !this.narrow
-          ? html`<ha-icon-button
-                slot="toolbar-icon"
-                .label=${this.hass.localize("ui.common.undo")}
-                .path=${mdiUndo}
-                @click=${this._undo}
-                .disabled=${!this._undoRedoController.canUndo}
-                id="button-undo"
-              >
-              </ha-icon-button>
-              <ha-tooltip placement="bottom" for="button-undo">
-                ${this.hass.localize("ui.common.undo")}
-                <span class="shortcut"
-                  >(
-                  <span>${shortcutIcon}</span>
-                  <span>+</span>
-                  <span>Z</span>)
-                </span>
-              </ha-tooltip>
-              <ha-icon-button
-                slot="toolbar-icon"
-                .label=${this.hass.localize("ui.common.redo")}
-                .path=${mdiRedo}
-                @click=${this._redo}
-                .disabled=${!this._undoRedoController.canRedo}
-                id="button-redo"
-              >
-              </ha-icon-button>
-              <ha-tooltip placement="bottom" for="button-redo">
-                ${this.hass.localize("ui.common.redo")}
-                <span class="shortcut">
-                  (
-                  ${isMac
-                    ? html`<span>${shortcutIcon}</span>
-                        <span>+</span>
-                        <span>Shift</span>
-                        <span>+</span>
-                        <span>Z</span>`
-                    : html`<span>${shortcutIcon}</span>
-                        <span>+</span>
-                        <span>Y</span>`})
-                </span>
-              </ha-tooltip>`
-          : nothing}
-        ${this.config?.id && !this.narrow
-          ? html`
-              <ha-button
-                appearance="plain"
-                size="small"
-                @click=${this._showTrace}
-                slot="toolbar-icon"
-              >
-                ${this.hass.localize(
-                  "ui.panel.config.automation.editor.show_trace"
-                )}
-              </ha-button>
-            `
-          : ""}
+        ${
+          this.mode === "gui" && !this.narrow
+            ? html`<ha-icon-button
+                  slot="toolbar-icon"
+                  .label=${this.i18n.localize("ui.common.undo")}
+                  .path=${mdiUndo}
+                  @click=${this._undo}
+                  .disabled=${!this._undoRedoController.canUndo}
+                  id="button-undo"
+                >
+                </ha-icon-button>
+                <ha-tooltip placement="bottom" for="button-undo">
+                  ${this.i18n.localize("ui.common.undo")}
+                  <span class="shortcut"
+                    >(
+                    <span>${shortcutIcon}</span>
+                    <span>+</span>
+                    <span>Z</span>)
+                  </span>
+                </ha-tooltip>
+                <ha-icon-button
+                  slot="toolbar-icon"
+                  .label=${this.i18n.localize("ui.common.redo")}
+                  .path=${mdiRedo}
+                  @click=${this._redo}
+                  .disabled=${!this._undoRedoController.canRedo}
+                  id="button-redo"
+                >
+                </ha-icon-button>
+                <ha-tooltip placement="bottom" for="button-redo">
+                  ${this.i18n.localize("ui.common.redo")}
+                  <span class="shortcut">
+                    (
+                    ${
+                      isMac
+                        ? html`<span>${shortcutIcon}</span>
+                            <span>+</span>
+                            <span>Shift</span>
+                            <span>+</span>
+                            <span>Z</span>`
+                        : html`<span>${shortcutIcon}</span>
+                            <span>+</span>
+                            <span>Y</span>`
+                    })
+                  </span>
+                </ha-tooltip>`
+            : nothing
+        }
+        ${
+          this.config?.id && !this.narrow
+            ? html`
+                <ha-button
+                  appearance="plain"
+                  size="s"
+                  href="/config/automation/trace/${encodeURIComponent(
+                    this.config.id
+                  )}"
+                  @click=${this._traceClicked}
+                  slot="toolbar-icon"
+                >
+                  ${this.i18n.localize(
+                    "ui.panel.config.automation.editor.show_trace"
+                  )}
+                </ha-button>
+              `
+            : ""
+        }
         <ha-dropdown
           slot="toolbar-icon"
           @wa-select=${this._handleDropdownSelect}
         >
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this.i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
 
-          ${this.mode === "gui" && this.narrow
-            ? html`<ha-dropdown-item
-                  value="undo"
-                  .disabled=${!this._undoRedoController.canUndo}
-                >
-                  ${this.hass.localize("ui.common.undo")}
-                  <ha-svg-icon slot="icon" .path=${mdiUndo}></ha-svg-icon>
-                </ha-dropdown-item>
-                <ha-dropdown-item
-                  value="redo"
-                  .disabled=${!this._undoRedoController.canRedo}
-                >
-                  ${this.hass.localize("ui.common.redo")}
-                  <ha-svg-icon slot="icon" .path=${mdiRedo}></ha-svg-icon>
-                </ha-dropdown-item>`
-            : nothing}
+          ${
+            this.mode === "gui" && this.narrow
+              ? html`<ha-dropdown-item
+                    value="undo"
+                    .disabled=${!this._undoRedoController.canUndo}
+                  >
+                    ${this.i18n.localize("ui.common.undo")}
+                    <ha-svg-icon slot="icon" .path=${mdiUndo}></ha-svg-icon>
+                  </ha-dropdown-item>
+                  <ha-dropdown-item
+                    value="redo"
+                    .disabled=${!this._undoRedoController.canRedo}
+                  >
+                    ${this.i18n.localize("ui.common.redo")}
+                    <ha-svg-icon slot="icon" .path=${mdiRedo}></ha-svg-icon>
+                  </ha-dropdown-item>`
+              : nothing
+          }
 
           <ha-dropdown-item .disabled=${!stateObj} value="info">
-            ${this.hass.localize("ui.panel.config.automation.editor.show_info")}
+            ${this.i18n.localize("ui.panel.config.automation.editor.show_info")}
             <ha-svg-icon
               slot="icon"
               .path=${mdiInformationOutline}
@@ -277,68 +357,73 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!stateObj} value="settings">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               "ui.panel.config.automation.picker.show_settings"
             )}
             <ha-svg-icon slot="icon" .path=${mdiCog}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!stateObj} value="category">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               `ui.panel.config.scene.picker.${this.registryEntry?.categories?.automation ? "edit_category" : "assign_category"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiTag}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!stateObj} value="run">
-            ${this.hass.localize("ui.panel.config.automation.editor.run")}
+            ${this.i18n.localize("ui.panel.config.automation.editor.run")}
             <ha-svg-icon slot="icon" .path=${mdiPlay}></ha-svg-icon>
           </ha-dropdown-item>
 
-          ${stateObj && this.narrow
-            ? html`<ha-dropdown-item value="trace">
-                ${this.hass.localize(
-                  "ui.panel.config.automation.editor.show_trace"
-                )}
-                <ha-svg-icon
-                  slot="icon"
-                  .path=${mdiTransitConnection}
-                ></ha-svg-icon>
-              </ha-dropdown-item>`
-            : nothing}
-
-          <ha-dropdown-item
-            value="rename"
-            .disabled=${this.readOnly ||
-            !this.automationId ||
-            this.mode === "yaml"}
-          >
-            ${this.hass.localize("ui.panel.config.automation.editor.rename")}
-            <ha-svg-icon slot="icon" .path=${mdiRenameBox}></ha-svg-icon>
-          </ha-dropdown-item>
-          ${!useBlueprint
-            ? html`
-                <ha-dropdown-item
-                  @click=${this._promptAutomationMode}
-                  .disabled=${this.readOnly || this.mode === "yaml"}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.automation.editor.change_mode"
+          ${
+            stateObj && this.narrow
+              ? html`<ha-dropdown-item value="trace">
+                  ${this.i18n.localize(
+                    "ui.panel.config.automation.editor.show_trace"
                   )}
                   <ha-svg-icon
                     slot="icon"
-                    .path=${mdiDebugStepOver}
+                    .path=${mdiTransitConnection}
                   ></ha-svg-icon>
-                </ha-dropdown-item>
-              `
-            : nothing}
+                </ha-dropdown-item>`
+              : nothing
+          }
 
           <ha-dropdown-item
-            .disabled=${!!this.blueprintConfig ||
-            (!this.readOnly && !this.automationId)}
+            value="rename"
+            .disabled=${
+              this.readOnly || !this.automationId || this.mode === "yaml"
+            }
+          >
+            ${this.i18n.localize("ui.panel.config.automation.editor.rename")}
+            <ha-svg-icon slot="icon" .path=${mdiRenameBox}></ha-svg-icon>
+          </ha-dropdown-item>
+          ${
+            !useBlueprint
+              ? html`
+                  <ha-dropdown-item
+                    @click=${this._promptAutomationMode}
+                    .disabled=${this.readOnly || this.mode === "yaml"}
+                  >
+                    ${this.i18n.localize(
+                      "ui.panel.config.automation.editor.change_mode"
+                    )}
+                    <ha-svg-icon
+                      slot="icon"
+                      .path=${mdiDebugStepOver}
+                    ></ha-svg-icon>
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
+
+          <ha-dropdown-item
+            .disabled=${
+              !!this.blueprintConfig || (!this.readOnly && !this.automationId)
+            }
             value="duplicate"
           >
-            ${this.hass.localize(
+            ${this.i18n.localize(
               this.readOnly
                 ? "ui.panel.config.automation.editor.migrate"
                 : "ui.panel.config.automation.editor.duplicate"
@@ -349,22 +434,24 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
             ></ha-svg-icon>
           </ha-dropdown-item>
 
-          ${useBlueprint
-            ? html`
-                <ha-dropdown-item
-                  value="take_control"
-                  .disabled=${this.readOnly}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.automation.editor.take_control"
-                  )}
-                  <ha-svg-icon slot="icon" .path=${mdiFileEdit}></ha-svg-icon>
-                </ha-dropdown-item>
-              `
-            : nothing}
+          ${
+            useBlueprint
+              ? html`
+                  <ha-dropdown-item
+                    value="take_control"
+                    .disabled=${this.readOnly}
+                  >
+                    ${this.i18n.localize(
+                      "ui.panel.config.automation.editor.take_control"
+                    )}
+                    <ha-svg-icon slot="icon" .path=${mdiFileEdit}></ha-svg-icon>
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
 
           <ha-dropdown-item value="toggle_yaml_mode">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               `ui.panel.config.automation.editor.edit_${this.mode === "gui" ? "yaml" : "ui"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiPlaylistEdit}></ha-svg-icon>
@@ -373,14 +460,20 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
           <wa-divider></wa-divider>
 
           <ha-dropdown-item .disabled=${!stateObj} value="disable">
-            ${stateObj?.state === "off"
-              ? this.hass.localize("ui.panel.config.automation.editor.enable")
-              : this.hass.localize("ui.panel.config.automation.editor.disable")}
+            ${
+              stateObj?.state === "off"
+                ? this.i18n.localize("ui.panel.config.automation.editor.enable")
+                : this.i18n.localize(
+                    "ui.panel.config.automation.editor.disable"
+                  )
+            }
             <ha-svg-icon
               slot="icon"
-              .path=${stateObj?.state === "off"
-                ? mdiPlayCircleOutline
-                : mdiStopCircleOutline}
+              .path=${
+                stateObj?.state === "off"
+                  ? mdiPlayCircleOutline
+                  : mdiStopCircleOutline
+              }
             ></ha-svg-icon>
           </ha-dropdown-item>
 
@@ -389,7 +482,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
             .variant=${this.automationId ? "danger" : "default"}
             value="delete"
           >
-            ${this.hass.localize("ui.panel.config.automation.picker.delete")}
+            ${this.i18n.localize("ui.panel.config.automation.picker.delete")}
             <ha-svg-icon
               class=${classMap({ warning: Boolean(this.automationId) })}
               slot="icon"
@@ -402,165 +495,176 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
           class=${this.mode === "yaml" ? "yaml-mode" : ""}
           @subscribe-automation-config=${this._subscribeAutomationConfig}
         >
-          ${this.mode === "gui"
-            ? html`
-                <div>
-                  ${useBlueprint
-                    ? html`
-                        <blueprint-automation-editor
-                          .hass=${this.hass}
-                          .narrow=${this.narrow}
-                          .isWide=${this.isWide}
-                          .stateObj=${stateObj}
-                          .config=${this.config}
-                          .disabled=${this.readOnly}
-                          .saving=${this.saving}
-                          .dirty=${this.dirty}
-                          @value-changed=${this._valueChanged}
-                          @save-automation=${this._handleSaveAutomation}
-                        ></blueprint-automation-editor>
-                      `
-                    : html`
-                        <manual-automation-editor
-                          .hass=${this.hass}
-                          .narrow=${this.narrow}
-                          .isWide=${this.isWide}
-                          .stateObj=${stateObj}
-                          .config=${this.config}
-                          .disabled=${this.readOnly}
-                          .dirty=${this.dirty}
-                          .saving=${this.saving}
-                          @value-changed=${this._valueChanged}
-                          @save-automation=${this._handleSaveAutomation}
-                          @editor-save=${this._handleSaveAutomation}
-                        >
-                          <div class="alert-wrapper" slot="alerts">
-                            ${this.errors || stateObj?.state === UNAVAILABLE
-                              ? html`<ha-alert
-                                  alert-type="error"
-                                  .title=${stateObj?.state === UNAVAILABLE
-                                    ? this.hass.localize(
-                                        "ui.panel.config.automation.editor.unavailable"
-                                      )
-                                    : undefined}
-                                >
-                                  ${this.errors || this.validationErrors}
-                                  ${stateObj?.state === UNAVAILABLE
-                                    ? html`<ha-svg-icon
-                                        slot="icon"
-                                        .path=${mdiRobotConfused}
-                                      ></ha-svg-icon>`
-                                    : nothing}
-                                </ha-alert>`
-                              : nothing}
-                            ${this.blueprintConfig
-                              ? html`<ha-alert alert-type="info">
-                                  ${this.hass.localize(
-                                    "ui.panel.config.automation.editor.confirm_take_control"
-                                  )}
-                                  <div slot="action" style="display: flex;">
-                                    <ha-button
-                                      appearance="plain"
-                                      @click=${this.takeControlSave}
-                                      >${this.hass.localize(
-                                        "ui.common.yes"
-                                      )}</ha-button
-                                    >
-                                    <ha-button
-                                      appearance="plain"
-                                      @click=${this.revertBlueprint}
-                                      >${this.hass.localize(
-                                        "ui.common.no"
-                                      )}</ha-button
-                                    >
-                                  </div>
-                                </ha-alert>`
-                              : this.readOnly
-                                ? html`<ha-alert
-                                    alert-type="warning"
-                                    dismissable
-                                    >${this.hass.localize(
-                                      "ui.panel.config.automation.editor.read_only"
-                                    )}
-                                    <ha-button
-                                      appearance="filled"
-                                      size="small"
-                                      variant="warning"
-                                      slot="action"
-                                      @click=${this._duplicate}
-                                    >
-                                      ${this.hass.localize(
-                                        "ui.panel.config.automation.editor.migrate"
-                                      )}
-                                    </ha-button>
-                                  </ha-alert>`
-                                : nothing}
-                            ${stateObj?.state === "off"
-                              ? html`
-                                  <ha-alert alert-type="info">
-                                    ${this.hass.localize(
-                                      "ui.panel.config.automation.editor.disabled"
-                                    )}
-                                    <ha-button
-                                      size="small"
-                                      slot="action"
-                                      @click=${this._toggle}
-                                    >
-                                      ${this.hass.localize(
-                                        "ui.panel.config.automation.editor.enable"
-                                      )}
-                                    </ha-button>
-                                  </ha-alert>
-                                `
-                              : nothing}
-                          </div>
-                        </manual-automation-editor>
-                      `}
-                </div>
-              `
-            : this.mode === "yaml"
-              ? html`${stateObj?.state === "off"
-                    ? html`
-                        <ha-alert alert-type="info">
-                          ${this.hass.localize(
-                            "ui.panel.config.automation.editor.disabled"
-                          )}
-                          <ha-button
-                            appearance="filled"
-                            size="small"
-                            slot="action"
-                            @click=${this._toggle}
-                          >
-                            ${this.hass.localize(
-                              "ui.panel.config.automation.editor.enable"
-                            )}
-                          </ha-button>
-                        </ha-alert>
-                      `
-                    : nothing}
-                  <ha-yaml-editor
-                    .hass=${this.hass}
-                    .defaultValue=${this._preprocessYaml()}
-                    .readOnly=${this.readOnly}
-                    @value-changed=${this._yamlChanged}
-                    @editor-save=${this._handleSaveAutomation}
-                    .showErrors=${false}
-                    disable-fullscreen
-                  ></ha-yaml-editor>
-                  <ha-fab
-                    slot="fab"
-                    class=${this.dirty ? "dirty" : ""}
-                    .label=${this.hass.localize("ui.common.save")}
-                    .disabled=${this.saving}
-                    extended
-                    @click=${this._handleSaveAutomation}
-                  >
-                    <ha-svg-icon
-                      slot="icon"
-                      .path=${mdiContentSave}
-                    ></ha-svg-icon>
-                  </ha-fab>`
-              : nothing}
+          ${
+            this.mode === "gui"
+              ? html`
+                  <div>
+                    ${
+                      useBlueprint
+                        ? html`
+                            <blueprint-automation-editor
+                              .narrow=${this.narrow}
+                              .isWide=${this.isWide}
+                              .stateObj=${stateObj}
+                              .config=${this.config}
+                              .disabled=${this.readOnly}
+                              .saving=${this.saving}
+                              .configErrors=${this.configErrors}
+                              @value-changed=${this._valueChanged}
+                              @save-automation=${this._handleSaveAutomation}
+                            ></blueprint-automation-editor>
+                          `
+                        : html`
+                            <manual-automation-editor
+                              .narrow=${this.narrow}
+                              .isWide=${this.isWide}
+                              .stateObj=${stateObj}
+                              .config=${this.config}
+                              .disabled=${this.readOnly}
+                              .saving=${this.saving}
+                              .configErrors=${this.configErrors}
+                              @value-changed=${this._valueChanged}
+                              @save-automation=${this._handleSaveAutomation}
+                              @editor-save=${this._handleSaveAutomation}
+                              @sidebar-config-changed=${this._sidebarConfigChanged}
+                            >
+                              <div class="alert-wrapper" slot="alerts">
+                                ${this._renderDeprecatedMigratedAlert()}
+                                ${
+                                  stateObj?.state === UNAVAILABLE
+                                    ? html`<ha-alert
+                                        alert-type="error"
+                                        .title=${this.i18n.localize(
+                                          "ui.panel.config.automation.editor.unavailable"
+                                        )}
+                                      >
+                                        <ha-svg-icon
+                                          slot="icon"
+                                          .path=${mdiRobotConfused}
+                                        ></ha-svg-icon>
+                                      </ha-alert>`
+                                    : nothing
+                                }
+                                ${
+                                  this.blueprintConfig
+                                    ? html`<ha-alert alert-type="info">
+                                        ${this.i18n.localize(
+                                          "ui.panel.config.automation.editor.confirm_take_control"
+                                        )}
+                                        <div
+                                          slot="action"
+                                          style="display: flex;"
+                                        >
+                                          <ha-button
+                                            appearance="plain"
+                                            @click=${this.takeControlSave}
+                                            >${this.i18n.localize(
+                                              "ui.common.yes"
+                                            )}</ha-button
+                                          >
+                                          <ha-button
+                                            appearance="plain"
+                                            @click=${this.revertBlueprint}
+                                            >${this.i18n.localize(
+                                              "ui.common.no"
+                                            )}</ha-button
+                                          >
+                                        </div>
+                                      </ha-alert>`
+                                    : this.readOnly
+                                      ? html`<ha-alert
+                                          alert-type="warning"
+                                          dismissable
+                                          >${this.i18n.localize(
+                                            "ui.panel.config.automation.editor.read_only"
+                                          )}
+                                          <ha-button
+                                            appearance="filled"
+                                            size="s"
+                                            variant="warning"
+                                            slot="action"
+                                            @click=${this._duplicate}
+                                          >
+                                            ${this.i18n.localize(
+                                              "ui.panel.config.automation.editor.migrate"
+                                            )}
+                                          </ha-button>
+                                        </ha-alert>`
+                                      : nothing
+                                }
+                                ${
+                                  stateObj?.state === "off"
+                                    ? html`
+                                        <ha-alert alert-type="info">
+                                          ${this.i18n.localize(
+                                            "ui.panel.config.automation.editor.disabled"
+                                          )}
+                                          <ha-button
+                                            size="s"
+                                            slot="action"
+                                            @click=${this._toggle}
+                                          >
+                                            ${this.i18n.localize(
+                                              "ui.panel.config.automation.editor.enable"
+                                            )}
+                                          </ha-button>
+                                        </ha-alert>
+                                      `
+                                    : nothing
+                                }
+                              </div>
+                            </manual-automation-editor>
+                          `
+                    }
+                  </div>
+                `
+              : this.mode === "yaml"
+                ? html`${this._renderDeprecatedMigratedAlert()}
+                    ${this.renderConfigErrorsAlert()}
+                    ${
+                      stateObj?.state === "off"
+                        ? html`
+                            <ha-alert alert-type="info">
+                              ${this.i18n.localize(
+                                "ui.panel.config.automation.editor.disabled"
+                              )}
+                              <ha-button
+                                appearance="filled"
+                                size="s"
+                                slot="action"
+                                @click=${this._toggle}
+                              >
+                                ${this.i18n.localize(
+                                  "ui.panel.config.automation.editor.enable"
+                                )}
+                              </ha-button>
+                            </ha-alert>
+                          `
+                        : nothing
+                    }
+                    <ha-yaml-editor
+                      .defaultValue=${this._preprocessYaml()}
+                      .readOnly=${this.readOnly}
+                      @value-changed=${this._yamlChanged}
+                      @editor-save=${this._handleSaveAutomation}
+                      disable-fullscreen
+                      require-mapping
+                    ></ha-yaml-editor>
+                    <ha-button
+                      slot="fab"
+                      size="l"
+                      class=${this.isDirtyState ? "dirty" : ""}
+                      .disabled=${this.saving}
+                      @click=${this._handleSaveAutomation}
+                    >
+                      <ha-svg-icon
+                        slot="start"
+                        .path=${mdiContentSave}
+                      ></ha-svg-icon>
+                      ${this.i18n.localize("ui.common.save")}
+                    </ha-button>`
+                : nothing
+          }
         </div>
       </hass-subpage>
     `;
@@ -569,11 +673,17 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
   protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
 
+    const shouldResetNewAutomationConfigFromQuery =
+      changedProps.has("route") &&
+      this.route?.path === "/new" &&
+      new URLSearchParams(window.location.search).has(
+        ADD_AUTOMATION_ELEMENT_QUERY_PARAM
+      );
+
     const oldAutomationId = changedProps.get("automationId");
     if (
       changedProps.has("automationId") &&
       this.automationId &&
-      this.hass &&
       // Only refresh config if we picked a new automation. If same ID, don't fetch it.
       oldAutomationId !== this.automationId
     ) {
@@ -582,13 +692,12 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     }
 
     if (
-      changedProps.has("automationId") &&
+      (changedProps.has("automationId") ||
+        shouldResetNewAutomationConfigFromQuery) &&
       !this.automationId &&
-      !this.entityId &&
-      this.hass
+      !this.entityId
     ) {
       const initData = getAutomationEditorInitData();
-      this.dirty = !!initData;
       let baseConfig: Partial<AutomationConfig> = { description: "" };
       if (!initData || !("use_blueprint" in initData)) {
         baseConfig = {
@@ -603,17 +712,34 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         ...baseConfig,
         ...(initData ? normalizeAutomationConfig(initData) : initData),
       } as AutomationConfig;
+      this._initDirtyTracking(
+        { type: "deep", compareKeyOrder: true },
+        {
+          config: baseConfig as AutomationConfig,
+          entityRegistryUpdate: this.entityRegistryUpdate,
+        }
+      );
+      this._updateDirtyState({
+        config: this.config,
+        entityRegistryUpdate: this.entityRegistryUpdate,
+      });
       this.currentEntityId = undefined;
       this.readOnly = false;
     }
 
     if (changedProps.has("entityId") && this.entityId) {
-      getAutomationStateConfig(this.hass, this.entityId).then((c) => {
+      getAutomationStateConfig(this.api.callWS, this.entityId).then((c) => {
         this.config = normalizeAutomationConfig(c.config);
-        this._checkValidation();
+        this._initDirtyTracking(
+          { type: "deep", compareKeyOrder: true },
+          {
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          }
+        );
+        this.checkValidation();
       });
       this.currentEntityId = this.entityId;
-      this.dirty = false;
       this.readOnly = true;
     }
 
@@ -639,49 +765,39 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     this.currentEntityId = automation?.entity_id;
   }
 
-  private async _checkValidation() {
-    this.validationErrors = undefined;
-    if (!this.currentEntityId || !this.config) {
-      return;
-    }
-    const stateObj = this.hass.states[this.currentEntityId];
-    if (stateObj?.state !== UNAVAILABLE) {
-      return;
-    }
-    const validation = await validateConfig(this.hass, {
-      triggers: this.config.triggers,
-      conditions: this.config.conditions,
-      actions: this.config.actions,
-    });
-    this.validationErrors = (
-      Object.entries(validation) as Entries<typeof validation>
-    ).map(([key, value]) =>
-      value.valid
-        ? ""
-        : html`${this.hass.localize(
-              `ui.panel.config.automation.editor.${key}.name`
-            )}:
-            ${value.error}<br />`
+  private _valueChanged(ev: ValueChangedEvent<AutomationConfig>) {
+    ev.stopPropagation();
+    const config = ev.detail.value;
+    this._updateConfig(
+      "use_blueprint" in config
+        ? config
+        : this._triggerController.cleanupRemovedIds(config)
     );
   }
 
-  private _valueChanged(ev: ValueChangedEvent<AutomationConfig>) {
-    ev.stopPropagation();
+  private _sidebarConfigChanged = (
+    ev: CustomEvent<{ value: SidebarConfig | undefined }>
+  ) => {
+    this._triggerController.checkShowIndices(ev.detail.value);
+  };
 
+  private _updateConfig(config: AutomationConfig) {
     if (this.config) {
       this._undoRedoController.commit(this.config);
     }
 
-    this.config = ev.detail.value;
+    this.config = config;
     if (this.readOnly) {
       return;
     }
-    this.dirty = true;
-    this.errors = undefined;
+    this._updateDirtyState({
+      config: this.config,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
   private _showInfo() {
-    if (!this.hass || !this.currentEntityId) {
+    if (!this.currentEntityId) {
       return;
     }
     fireEvent(this, "hass-more-info", { entityId: this.currentEntityId });
@@ -690,10 +806,10 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
   private _editCategory() {
     if (!this.registryEntry) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this.i18n.localize(
           "ui.panel.config.scene.picker.no_category_support"
         ),
-        text: this.hass.localize(
+        text: this.i18n.localize(
           "ui.panel.config.scene.picker.no_category_entity_reg"
         ),
       });
@@ -703,6 +819,12 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
       scope: "automation",
       entityReg: this.registryEntry,
     });
+  }
+
+  private async _traceClicked(ev: MouseEvent) {
+    if (isNavigationClick(ev)) {
+      await this._showTrace();
+    }
   }
 
   private async _showTrace() {
@@ -717,22 +839,22 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
   }
 
   private _runActions() {
-    if (!this.hass || !this.currentEntityId) {
+    if (!this.currentStateObj) {
       return;
     }
     triggerAutomationActions(
-      this.hass,
-      this.hass.states[this.currentEntityId].entity_id
+      this.api.callService,
+      this.currentStateObj.entity_id
     );
   }
 
   private async _toggle(): Promise<void> {
-    if (!this.hass || !this.currentEntityId) {
+    const stateObj = this.currentStateObj;
+    if (!stateObj) {
       return;
     }
-    const stateObj = this.hass.states[this.currentEntityId];
     const service = stateObj.state === "off" ? "turn_on" : "turn_off";
-    await this.hass.callService("automation", service, {
+    await this.api.callService("automation", service, {
       entity_id: stateObj.entity_id,
     });
   }
@@ -748,7 +870,6 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
   private _yamlChanged(ev: CustomEvent) {
     ev.stopPropagation();
-    this.dirty = true;
     if (!ev.detail.isValid) {
       this.yamlErrors = ev.detail.errorMsg;
       return;
@@ -756,24 +877,31 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     this.yamlErrors = undefined;
     this.config = {
       id: this.config?.id,
-      ...normalizeAutomationConfig(ev.detail.value),
+      ...normalizeAutomationConfig(ev.detail.value ?? {}),
     };
-    this.errors = undefined;
+    this._updateDirtyState({
+      config: this.config!,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
-  protected async confirmUnsavedChanged(): Promise<boolean> {
-    if (!this.dirty) {
+  protected async confirmUnsavedChanged(addHistory = true): Promise<boolean> {
+    if (!this.isDirtyState) {
       return true;
     }
 
     return new Promise<boolean>((resolve) => {
       showAutomationSaveDialog(this, {
+        addHistory,
         config: this.config!,
         domain: "automation",
         updateConfig: async (config, entityRegistryUpdate) => {
           this.config = config;
           this.entityRegistryUpdate = entityRegistryUpdate;
-          this.dirty = true;
+          this._updateDirtyState({
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
 
           const id = this.automationId || String(Date.now());
@@ -785,18 +913,23 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
             return;
           }
 
+          this.yamlErrors = undefined;
           resolve(true);
         },
         onClose: () => resolve(false),
-        onDiscard: () => resolve(true),
+        onDiscard: () => {
+          this.yamlErrors = undefined;
+          this._markDirtyStateClean();
+          resolve(true);
+        },
         entityRegistryUpdate: this.entityRegistryUpdate,
         entityRegistryEntry: this.registryEntry,
-        title: this.hass.localize(
+        title: this.i18n.localize(
           this.automationId
             ? "ui.panel.config.automation.editor.leave.unsaved_confirm_title"
             : "ui.panel.config.automation.editor.leave.unsaved_new_title"
         ),
-        description: this.hass.localize(
+        description: this.i18n.localize(
           this.automationId
             ? "ui.panel.config.automation.editor.leave.unsaved_confirm_text"
             : "ui.panel.config.automation.editor.leave.unsaved_new_text"
@@ -811,7 +944,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
     try {
       const result = await substituteBlueprint(
-        this.hass,
+        this.api.callWS,
         "automation",
         config.use_blueprint.path,
         config.use_blueprint.input || {}
@@ -827,22 +960,21 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
       this.blueprintConfig = config;
       this.config = newConfig;
       if (this.mode === "yaml") {
-        this.renderRoot.querySelector("ha-yaml-editor")?.setValue(this.config);
+        this._yamlEditor?.setValue(this.config);
       }
       this.readOnly = true;
-      this.errors = undefined;
     } catch (err: any) {
-      this.errors = err.message;
+      showEditorToast(this, { message: err.message });
     }
   }
 
   private async _duplicate() {
     const result = this.readOnly
       ? await showConfirmationDialog(this, {
-          title: this.hass.localize(
+          title: this.i18n.localize(
             "ui.panel.config.automation.picker.migrate_automation"
           ),
-          text: this.hass.localize(
+          text: this.i18n.localize(
             "ui.panel.config.automation.picker.migrate_automation_description"
           ),
         })
@@ -858,24 +990,24 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
   private async _deleteConfirm() {
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this.i18n.localize(
         "ui.panel.config.automation.picker.delete_confirm_title"
       ),
-      text: this.hass.localize(
+      text: this.i18n.localize(
         "ui.panel.config.automation.picker.delete_confirm_text",
         { name: this.config?.alias }
       ),
-      confirmText: this.hass!.localize("ui.common.delete"),
+      confirmText: this.i18n.localize("ui.common.delete"),
       destructive: true,
-      dismissText: this.hass!.localize("ui.common.cancel"),
+      dismissText: this.i18n.localize("ui.common.cancel"),
       confirm: () => this._delete(),
     });
   }
 
   private async _delete() {
     if (this.automationId) {
-      await deleteAutomation(this.hass, this.automationId);
-      goBack("/config");
+      await deleteAutomation(this.api.callApi, this.automationId);
+      goBack(this.dashboardPath);
     }
   }
 
@@ -887,7 +1019,10 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         updateConfig: async (config, entityRegistryUpdate) => {
           this.config = config;
           this.entityRegistryUpdate = entityRegistryUpdate;
-          this.dirty = true;
+          this._updateDirtyState({
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
           resolve(true);
         },
@@ -904,7 +1039,10 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         config: this.config!,
         updateConfig: (config) => {
           this.config = config;
-          this.dirty = true;
+          this._updateDirtyState({
+            config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
           resolve();
         },
@@ -915,7 +1053,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
   private async _handleSaveAutomation(): Promise<void> {
     if (this.yamlErrors) {
-      showToast(this, {
+      showEditorToast(this, {
         message: this.yamlErrors,
       });
       return;
@@ -924,7 +1062,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     this._manualEditor?.resetPastedConfig();
 
     const id = this.automationId || String(Date.now());
-    if (!this.automationId) {
+    if (!this.automationId && !this.config?.alias) {
       const saved = await this._promptAutomationAlias();
       if (!saved) {
         return;
@@ -939,7 +1077,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
 
   private async _saveAutomation(id): Promise<void> {
     this.saving = true;
-    this.validationErrors = undefined;
+    const config = this.config!;
 
     let entityRegPromise: Promise<EntityRegistryEntry> | undefined;
     if (this.entityRegistryUpdate !== undefined && !this.currentEntityId) {
@@ -950,7 +1088,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     }
 
     try {
-      await saveAutomationConfig(this.hass, id, this.config!);
+      await saveAutomationConfig(this.api.callApi, id, config);
 
       if (this.entityRegistryUpdate !== undefined) {
         let entityId = this.currentEntityId;
@@ -985,7 +1123,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         }
 
         if (entityId) {
-          await updateEntityRegistryEntry(this.hass, entityId, {
+          await updateEntityRegistryEntry(this.api.callWS, entityId, {
             categories: {
               automation: this.entityRegistryUpdate.category || null,
             },
@@ -995,12 +1133,11 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         }
       }
 
-      this.dirty = false;
-    } catch (errors: any) {
-      this.errors = errors.body?.message || errors.error || errors.body;
-      showToast(this, {
-        message: errors.body?.message || errors.error || errors.body,
-      });
+      this._markDirtyStateClean();
+      this.deprecatedConfigMigrated = false;
+      this.clearConfigErrors();
+    } catch (errors: unknown) {
+      this.showSaveErrors(errors, config);
       throw errors;
     } finally {
       this.saving = false;
@@ -1029,6 +1166,36 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
     };
   }
 
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    if (this._manualEditor?.sidebarOpen) {
+      return this._manualEditor.canToggleSidebarYamlMode
+        ? { Y: () => this._manualEditor?.toggleSidebarYamlMode() }
+        : {};
+    }
+    return {
+      Y: () => this._toggleYamlMode(),
+    };
+  }
+
+  private async _toggleYamlMode() {
+    if (this.mode === "gui") {
+      this.switchYamlMode();
+      await this.updateComplete;
+      this._yamlEditor?.focus();
+    } else {
+      this.switchUiMode();
+    }
+  }
+
+  protected supportedSingleKeyShortcuts(): SupportedShortcuts {
+    if (!this._manualEditor?.sidebarOpen) {
+      return {};
+    }
+    return {
+      Escape: () => this._manualEditor?.triggerCloseSidebar(),
+    };
+  }
+
   // @ts-ignore
   private _collapseAll() {
     this._manualEditor?.collapseAll();
@@ -1054,7 +1221,10 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
   private _applyUndoRedo(config: AutomationConfig) {
     this._manualEditor?.triggerCloseSidebar();
     this.config = config;
-    this.dirty = true;
+    this._updateDirtyState({
+      config: this.config,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
   private _undo() {
@@ -1104,11 +1274,7 @@ export class HaAutomationEditor extends AutomationScriptEditorMixin<AutomationCo
         this._takeControl();
         break;
       case "toggle_yaml_mode":
-        if (this.mode === "gui") {
-          this.switchYamlMode();
-          break;
-        }
-        this.switchUiMode();
+        this._toggleYamlMode();
         break;
       case "disable":
         this._toggle();

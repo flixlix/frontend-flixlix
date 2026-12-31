@@ -15,7 +15,9 @@ import {
   mdiPlaylistMusic,
   mdiPlayPause,
   mdiPodcast,
-  mdiPower,
+  mdiPowerStandby,
+  mdiPowerOff,
+  mdiPowerOn,
   mdiRepeat,
   mdiRepeatOff,
   mdiRepeatOnce,
@@ -29,24 +31,31 @@ import {
   mdiWeb,
 } from "@mdi/js";
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 import { stateActive } from "../common/entity/state_active";
 import { supportsFeature } from "../common/entity/supports-feature";
 import type { MediaPlayerItemId } from "../components/media-player/ha-media-player-browse";
 import type { HomeAssistant, TranslationDict } from "../types";
-import { isUnavailableState } from "./entity/entity";
+import { UNAVAILABLE } from "./entity/entity";
 import { isTTSMediaSource } from "./tts";
+import { MediaPlayerEntityFeature } from "./feature/media-player_entity_feature";
 
-interface MediaPlayerEntityAttributes extends HassEntityAttributeBase {
+export { MediaPlayerEntityFeature };
+
+interface MediaPlayerEntityAttributes extends HassEntityStateAttributeBase {
   media_content_id?: string;
   media_content_type?: string;
   media_artist?: string;
+  media_album_name?: string;
+  media_album_artist?: string;
+  media_track?: number;
   media_playlist?: string;
   media_series_title?: string;
   media_season?: any;
   media_episode?: any;
+  app_id?: string;
   app_name?: string;
   media_position_updated_at?: string | number | Date;
   media_duration?: number;
@@ -66,7 +75,7 @@ interface MediaPlayerEntityAttributes extends HassEntityAttributeBase {
   group_members?: string[];
 }
 
-export interface MediaPlayerEntity extends HassEntityBase {
+export interface MediaPlayerEntity extends HassEntityStateBase {
   attributes: MediaPlayerEntityAttributes;
   state:
     | "playing"
@@ -78,29 +87,6 @@ export interface MediaPlayerEntity extends HassEntityBase {
     | "unknown"
     | "standby"
     | "buffering";
-}
-
-export const enum MediaPlayerEntityFeature {
-  PAUSE = 1,
-  SEEK = 2,
-  VOLUME_SET = 4,
-  VOLUME_MUTE = 8,
-  PREVIOUS_TRACK = 16,
-  NEXT_TRACK = 32,
-
-  TURN_ON = 128,
-  TURN_OFF = 256,
-  PLAY_MEDIA = 512,
-  VOLUME_STEP = 1024,
-  SELECT_SOURCE = 2048,
-  STOP = 4096,
-  CLEAR_PLAYLIST = 8192,
-  PLAY = 16384,
-  SHUFFLE_SET = 32768,
-  SELECT_SOUND_MODE = 65536,
-  BROWSE_MEDIA = 131072,
-  REPEAT_SET = 262144,
-  GROUPING = 524288,
 }
 
 export type MediaPlayerBrowseAction = "pick" | "play";
@@ -178,6 +164,29 @@ export const MediaClassBrowserSettings: Record<
   video: { icon: mdiVideo, layout: "grid", show_list_images: true },
 };
 
+/**
+ * The browser settings of a media class. Integrations can send classes the
+ * frontend doesn't know, like `audiobook`, which are shown as a directory.
+ */
+export const getMediaClassBrowserSetting = (
+  mediaClass?: string | null
+): MediaClassBrowserSetting =>
+  mediaClass &&
+  Object.prototype.hasOwnProperty.call(MediaClassBrowserSettings, mediaClass)
+    ? MediaClassBrowserSettings[mediaClass]
+    : MediaClassBrowserSettings.directory;
+
+/** The icon of a media item, a directory uses the class of its children. */
+export const getMediaItemIcon = (item: {
+  media_class: string;
+  children_media_class?: string | null;
+}): string =>
+  getMediaClassBrowserSetting(
+    item.media_class === "directory"
+      ? item.children_media_class || item.media_class
+      : item.media_class
+  ).icon;
+
 export interface MediaPickedEvent {
   item: MediaPlayerItem;
   navigateIds: MediaPlayerItemId[];
@@ -192,6 +201,7 @@ export interface ControlButton {
   icon: string;
   // Used as key for action as well as tooltip and aria-label translation key
   action: keyof TranslationDict["ui"]["card"]["media_player"];
+  disabled?: boolean;
 }
 
 export interface MediaPlayerItem {
@@ -203,6 +213,9 @@ export interface MediaPlayerItem {
   can_play: boolean;
   can_expand: boolean;
   can_search: boolean;
+  search_media_classes?:
+    | (keyof TranslationDict["ui"]["components"]["media-browser"]["class"])[]
+    | null;
   thumbnail?: string;
   iconPath?: string;
   children?: MediaPlayerItem[];
@@ -210,16 +223,39 @@ export interface MediaPlayerItem {
 }
 
 export const browseMediaPlayer = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entityId: string,
   mediaContentId?: string,
   mediaContentType?: string
 ): Promise<MediaPlayerItem> =>
-  hass.callWS<MediaPlayerItem>({
+  callWS<MediaPlayerItem>({
     type: "media_player/browse_media",
     entity_id: entityId,
     media_content_id: mediaContentId,
     media_content_type: mediaContentType,
+  });
+
+export interface SearchMediaResult {
+  result: MediaPlayerItem[];
+}
+
+export const searchMediaPlayer = (
+  callWS: HomeAssistant["callWS"],
+  entityId: string,
+  searchQuery: string,
+  mediaContentId?: string,
+  mediaContentType?: string,
+  mediaFilterClasses?: string[]
+): Promise<SearchMediaResult> =>
+  callWS<SearchMediaResult>({
+    type: "media_player/search_media",
+    entity_id: entityId,
+    search_query: searchQuery,
+    // the backend requires these two to be passed together, and JSON
+    // serialization drops them both when the current item is the root
+    media_content_id: mediaContentId,
+    media_content_type: mediaContentType,
+    media_filter_classes: mediaFilterClasses,
   });
 
 export const getCurrentProgress = (stateObj: MediaPlayerEntity): number => {
@@ -282,15 +318,18 @@ export const computeMediaControls = (
 
   const state = stateObj.state;
 
-  if (isUnavailableState(state)) {
+  // We only filter out `unavailable`, not `unknown`
+  if (state === UNAVAILABLE) {
     return undefined;
   }
 
-  if (!stateActive(stateObj)) {
+  const assumedState = stateObj.attributes.assumed_state === true;
+
+  if (!stateActive(stateObj) && !assumedState) {
     return supportsFeature(stateObj, MediaPlayerEntityFeature.TURN_ON)
       ? [
           {
-            icon: mdiPower,
+            icon: mdiPowerStandby,
             action: "turn_on",
           },
         ]
@@ -299,14 +338,23 @@ export const computeMediaControls = (
 
   const buttons: ControlButton[] = [];
 
+  if (
+    assumedState &&
+    supportsFeature(stateObj, MediaPlayerEntityFeature.TURN_ON)
+  ) {
+    buttons.push({
+      icon: mdiPowerOn,
+      action: "turn_on",
+    });
+  }
+
   if (supportsFeature(stateObj, MediaPlayerEntityFeature.TURN_OFF)) {
     buttons.push({
-      icon: mdiPower,
+      icon: assumedState ? mdiPowerOff : mdiPowerStandby,
       action: "turn_off",
     });
   }
 
-  const assumedState = stateObj.attributes.assumed_state === true;
   const stateAttr = stateObj.attributes;
 
   if (
@@ -332,35 +380,18 @@ export const computeMediaControls = (
 
   if (
     !assumedState &&
-    ((state === "playing" &&
-      (supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE) ||
-        supportsFeature(stateObj, MediaPlayerEntityFeature.STOP))) ||
-      ((state === "paused" || state === "idle") &&
-        supportsFeature(stateObj, MediaPlayerEntityFeature.PLAY)) ||
-      (state === "on" &&
-        (supportsFeature(stateObj, MediaPlayerEntityFeature.PLAY) ||
-          supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE))))
+    state === "on" &&
+    (supportsFeature(stateObj, MediaPlayerEntityFeature.PLAY) ||
+      supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE))
   ) {
     buttons.push({
-      icon:
-        state === "on"
-          ? mdiPlayPause
-          : state !== "playing"
-            ? mdiPlay
-            : supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE)
-              ? mdiPause
-              : mdiStop,
-      action:
-        state !== "playing"
-          ? "media_play"
-          : supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE)
-            ? "media_pause"
-            : "media_stop",
+      icon: mdiPlayPause,
+      action: "media_play",
     });
   }
 
   if (
-    assumedState &&
+    (assumedState || state === "paused" || state === "idle") &&
     supportsFeature(stateObj, MediaPlayerEntityFeature.PLAY)
   ) {
     buttons.push({
@@ -370,7 +401,7 @@ export const computeMediaControls = (
   }
 
   if (
-    assumedState &&
+    (assumedState || state === "playing") &&
     supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE)
   ) {
     buttons.push({
@@ -380,7 +411,7 @@ export const computeMediaControls = (
   }
 
   if (
-    assumedState &&
+    (assumedState || state === "playing" || state === "paused") &&
     supportsFeature(stateObj, MediaPlayerEntityFeature.STOP)
   ) {
     buttons.push({
@@ -418,6 +449,27 @@ export const computeMediaControls = (
   return buttons.length > 0 ? buttons : undefined;
 };
 
+/**
+ * Removes stop when play or pause is available, as stop is then only shown as
+ * a secondary control in the more-info dialog. Assumed state players keep
+ * play, pause and stop together as main controls.
+ */
+export const removeSecondaryStopControl = (
+  stateObj: MediaPlayerEntity,
+  controls: ControlButton[] | undefined
+): ControlButton[] | undefined => {
+  if (
+    !controls ||
+    stateObj.attributes.assumed_state === true ||
+    !controls.some(
+      (c) => c.action === "media_play" || c.action === "media_pause"
+    )
+  ) {
+    return controls;
+  }
+  return controls.filter((c) => c.action !== "media_stop");
+};
+
 export const formatMediaTime = (seconds: number | undefined): string => {
   if (seconds === undefined || seconds === Infinity) {
     return "";
@@ -453,24 +505,23 @@ export const cleanupMediaTitle = (title?: string): string | undefined => {
 
 /**
  * Set volume of a media player entity.
- * @param hass Home Assistant object
+ * @param callService Home Assistant callService function
  * @param entity_id entity ID of media player
  * @param volume_level number between 0..1
  * @returns
  */
 export const setMediaPlayerVolume = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   volume_level: number
-) =>
-  hass.callService("media_player", "volume_set", { entity_id, volume_level });
+) => callService("media_player", "volume_set", { entity_id, volume_level });
 
 export const handleMediaControlClick = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   stateObj: MediaPlayerEntity,
   action: string
 ) =>
-  hass!.callService(
+  callService(
     "media_player",
     action,
     action === "shuffle_set"
@@ -494,7 +545,7 @@ export const handleMediaControlClick = (
   );
 
 export const mediaPlayerPlayMedia = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   media_content_id: string,
   media_content_type: string,
@@ -511,7 +562,7 @@ export const mediaPlayerPlayMedia = (
   ) {
     extra.announce = true;
   }
-  return hass.callService("media_player", "play_media", {
+  return callService("media_player", "play_media", {
     entity_id,
     media_content_id,
     media_content_type,
@@ -520,10 +571,12 @@ export const mediaPlayerPlayMedia = (
 };
 
 export const mediaPlayerJoin = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   group_members: string[]
-) => hass.callService("media_player", "join", { group_members }, { entity_id });
+) => callService("media_player", "join", { group_members }, { entity_id });
 
-export const mediaPlayerUnjoin = (hass: HomeAssistant, entity_id: string) =>
-  hass.callService("media_player", "unjoin", {}, { entity_id });
+export const mediaPlayerUnjoin = (
+  callService: HomeAssistant["callService"],
+  entity_id: string
+) => callService("media_player", "unjoin", {}, { entity_id });

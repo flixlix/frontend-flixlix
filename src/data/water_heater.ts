@@ -1,12 +1,13 @@
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 
-export const enum WaterHeaterEntityFeature {
+export enum WaterHeaterEntityFeature {
   TARGET_TEMPERATURE = 1,
   OPERATION_MODE = 2,
   AWAY_MODE = 4,
+  ON_OFF = 8,
 }
 
 export const OPERATION_MODES = [
@@ -21,15 +22,17 @@ export const OPERATION_MODES = [
 
 export type OperationMode = (typeof OPERATION_MODES)[number];
 
-export type WaterHeaterEntity = HassEntityBase & {
-  attributes: HassEntityAttributeBase & {
+export type WaterHeaterEntity = HassEntityStateBase & {
+  attributes: HassEntityStateAttributeBase & {
     target_temp_step?: number;
     min_temp: number;
     max_temp: number;
     current_temperature?: number;
     temperature?: number;
-    operation_mode: OperationMode;
-    operation_list: OperationMode[];
+    target_temp_high?: number;
+    target_temp_low?: number;
+    operation_mode?: OperationMode;
+    operation_list?: OperationMode[];
     away_mode?: "on" | "off";
   };
 };

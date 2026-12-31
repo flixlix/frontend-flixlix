@@ -1,7 +1,6 @@
 /* eslint-disable lit/prefer-static-styles */
 import { html } from "lit";
-import { customElement, property } from "lit/decorators";
-import type { LocalizeFunc } from "../common/translations/localize";
+import { customElement } from "lit/decorators";
 import { HaForm } from "../components/ha-form/ha-form";
 import "./ha-auth-form-string";
 
@@ -9,11 +8,9 @@ const localizeBaseKey = "ui.panel.page-authorize.form";
 
 @customElement("ha-auth-form")
 export class HaAuthForm extends HaForm {
-  @property({ attribute: false }) public localize?: LocalizeFunc;
-
   protected getFormProperties(): Record<string, any> {
     return {
-      localize: this.localize,
+      localize: this._localize,
       localizeBaseKey,
     };
   }

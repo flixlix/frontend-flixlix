@@ -1,7 +1,8 @@
 import type {
-  HassEntity,
-  HassEntityAttributeBase,
+  HassEntityState,
+  HassEntityStateAttributeBase,
 } from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property } from "lit/decorators";
 import memoizeOne from "memoize-one";
@@ -51,6 +52,7 @@ const SENSOR_DEVICE_CLASSES = [
   "sulphur_dioxide",
   "temperature",
   "timestamp",
+  "uptime",
   "volatile_organic_compounds",
   "volatile_organic_compounds_parts",
   "voltage",
@@ -92,7 +94,7 @@ const BINARY_SENSOR_DEVICE_CLASSES = [
   "window",
 ];
 
-const ENTITIES: HassEntity[] = [
+const ENTITIES: HassEntityState[] = [
   // Alarm control panel
   createEntity("alarm_control_panel.disarmed", "disarmed"),
   createEntity("alarm_control_panel.armed_home", "armed_home"),
@@ -303,8 +305,8 @@ function createEntity(
   entity_id: string,
   state: string,
   device_class?: string,
-  attributes?: HassEntityAttributeBase | HassEntity["attributes"]
-): HassEntity {
+  attributes?: HassEntityStateAttributeBase | HassEntityState["attributes"]
+): HassEntityState {
   return {
     entity_id,
     state,
@@ -323,14 +325,14 @@ function createEntity(
 }
 
 interface EntityRowData {
-  stateObj: HassEntity;
+  stateObj: HassEntityState;
   entity_id: string;
   state: string;
   device_class?: string;
   domain: string;
 }
 
-function createRowData(stateObj: HassEntity): EntityRowData {
+function createRowData(stateObj: HassEntityState): EntityRowData {
   return {
     stateObj,
     entity_id: stateObj.entity_id,
@@ -351,7 +353,6 @@ export class DemoEntityState extends LitElement {
           title: "Icon",
           template: (entry) => html`
             <state-badge
-              .hass=${hass}
               .stateObj=${entry.stateObj}
               .stateColor=${true}
             ></state-badge>
@@ -370,7 +371,6 @@ export class DemoEntityState extends LitElement {
               hass.localize,
               entry.stateObj,
               hass.locale,
-              [], // numericDeviceClasses
               hass.config,
               hass.entities
             )}`,
@@ -397,7 +397,7 @@ export class DemoEntityState extends LitElement {
     ENTITIES.map(createRowData)
   );
 
-  protected firstUpdated(changedProps) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     const hass = provideHass(this);
     mockIcons(hass);
@@ -422,7 +422,6 @@ export class DemoEntityState extends LitElement {
 
     return html`
       <ha-data-table
-        .hass=${this.hass}
         .columns=${this._columns(this.hass)}
         .data=${this._rows()}
         auto-height

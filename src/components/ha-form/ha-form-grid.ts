@@ -2,6 +2,7 @@ import type { PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, queryAll } from "lit/decorators";
 import type { HomeAssistant } from "../../types";
+import { getHiddenSchemaFields } from "./conditions";
 import "./ha-form";
 import type { HaForm } from "./ha-form";
 import type {
@@ -13,7 +14,19 @@ import type {
 
 @customElement("ha-form-grid")
 export class HaFormGrid extends LitElement implements HaFormElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    this._forms?.forEach((form) => {
+      form.hass = hass;
+    });
+  }
 
   @property({ attribute: false }) public data!: HaFormDataContainer;
 
@@ -34,6 +47,8 @@ export class HaFormGrid extends LitElement implements HaFormElement {
     key: string
   ) => string;
 
+  @property({ attribute: false }) public context?: Record<string, any>;
+
   @queryAll("ha-form", true) private _forms?: HaForm[];
 
   static shadowRootOptions = {
@@ -52,7 +67,7 @@ export class HaFormGrid extends LitElement implements HaFormElement {
     return valid;
   }
 
-  protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues<this>): void {
     super.updated(changedProps);
     if (changedProps.has("schema")) {
       if (this.schema.column_min_width) {
@@ -67,20 +82,25 @@ export class HaFormGrid extends LitElement implements HaFormElement {
   }
 
   protected render(): TemplateResult {
+    const hiddenFields = getHiddenSchemaFields(this.schema.schema, this.data);
+
     return html`
-      ${this.schema.schema.map(
-        (item) => html`
-          <ha-form
-            .hass=${this.hass}
-            .data=${this.data}
-            .schema=${[item]}
-            .disabled=${this.disabled}
-            .computeLabel=${this.computeLabel}
-            .computeHelper=${this.computeHelper}
-            .localizeValue=${this.localizeValue}
-          ></ha-form>
-        `
-      )}
+      ${this.schema.schema
+        .filter((item) => !hiddenFields.has(item.name))
+        .map(
+          (item) => html`
+            <ha-form
+              .hass=${this._hass}
+              .data=${this.data}
+              .schema=${[item]}
+              .disabled=${this.disabled}
+              .computeLabel=${this.computeLabel}
+              .computeHelper=${this.computeHelper}
+              .localizeValue=${this.localizeValue}
+              .context=${this.context}
+            ></ha-form>
+          `
+        )}
     `;
   }
 

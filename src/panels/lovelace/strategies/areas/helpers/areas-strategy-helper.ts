@@ -1,8 +1,9 @@
 import { computeDomain } from "../../../../../common/entity/compute_domain";
-import { computeStateName } from "../../../../../common/entity/compute_state_name";
-import type { EntityFilterFunc } from "../../../../../common/entity/entity_filter";
+import type {
+  EntityFilter,
+  EntityFilterFunc,
+} from "../../../../../common/entity/entity_filter";
 import { generateEntityFilter } from "../../../../../common/entity/entity_filter";
-import { stripPrefixFromEntityName } from "../../../../../common/entity/strip_prefix_from_entity_name";
 import { orderCompare } from "../../../../../common/string/compare";
 import type { AreaRegistryEntry } from "../../../../../data/area/area_registry";
 import type { FloorRegistryEntry } from "../../../../../data/floor_registry";
@@ -55,26 +56,32 @@ type AreaGroupsDisplayOptions = Record<string, DisplayOptions>;
 
 export const getAreaGroupedEntities = (
   area: string,
-  hass: HomeAssistant,
+  states: HomeAssistant["states"],
+  entities: HomeAssistant["entities"],
+  devices: HomeAssistant["devices"],
+  areas: HomeAssistant["areas"],
+  floors: HomeAssistant["floors"],
   displayOptions?: AreaGroupsDisplayOptions
 ): AreaEntitiesByGroup => {
-  const allEntities = Object.keys(hass.states);
+  const allEntities = Object.keys(states);
+  const areaFilter = (filter: EntityFilter) =>
+    generateEntityFilter(states, entities, devices, areas, floors, filter);
 
   const groupedFilters: AreaFilteredByGroup = {
     lights: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "light",
         area: area,
         entity_category: "none",
       }),
     ],
     covers: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "cover",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "binary_sensor",
         area: area,
         device_class: ["door", "garage_door", "window"],
@@ -82,85 +89,85 @@ export const getAreaGroupedEntities = (
       }),
     ],
     climate: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "climate",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "humidifier",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "water_heater",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "fan",
         area: area,
         entity_category: "none",
       }),
     ],
     media_players: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "media_player",
         area: area,
         entity_category: "none",
       }),
     ],
     security: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "alarm_control_panel",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "lock",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "camera",
         area: area,
         entity_category: "none",
       }),
     ],
     actions: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: ["script", "scene"],
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: ["automation"],
         area: area,
         entity_category: "none",
       }),
     ],
     others: [
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "vacuum",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "lawn_mower",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: "valve",
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: ["switch", "button", "input_boolean", "input_button"],
         area: area,
         entity_category: "none",
       }),
-      generateEntityFilter(hass, {
+      areaFilter({
         domain: [
           "select",
           "number",
@@ -168,6 +175,7 @@ export const getAreaGroupedEntities = (
           "input_number",
           "counter",
           "timer",
+          "timer_list",
         ],
         area: area,
         entity_category: "none",
@@ -177,7 +185,7 @@ export const getAreaGroupedEntities = (
 
   return Object.fromEntries(
     Object.entries(groupedFilters).map(([group, filters]) => {
-      const entities = filters.reduce<string[]>(
+      const groupEntities = filters.reduce<string[]>(
         (acc, filter) => [
           ...acc,
           ...allEntities.filter((entity) => filter(entity)),
@@ -191,9 +199,9 @@ export const getAreaGroupedEntities = (
 
       const order = displayOptions?.[group]?.order;
 
-      let filteredEntities = entities;
+      let filteredEntities = groupEntities;
       if (hidden) {
-        filteredEntities = entities.filter(
+        filteredEntities = groupEntities.filter(
           (entity: string) => !hidden.has(entity)
         );
       }
@@ -206,10 +214,8 @@ export const getAreaGroupedEntities = (
 };
 
 export const computeAreaTileCardConfig =
-  (hass: HomeAssistant, prefix: string, includeFeature?: boolean) =>
+  (hass: HomeAssistant, includeFeature?: boolean) =>
   (entity: string): LovelaceCardConfig => {
-    const stateObj = hass.states[entity];
-
     const context: LovelaceCardFeatureContext = {
       entity_id: entity,
     };
@@ -264,13 +270,9 @@ export const computeAreaTileCardConfig =
       additionalCardConfig.features = [feature];
     }
 
-    const name = computeStateName(stateObj);
-    const stripedName = stripPrefixFromEntityName(name, prefix.toLowerCase());
-
     return {
       type: "tile",
       entity: entity,
-      name: stripedName,
       ...additionalCardConfig,
     };
   };

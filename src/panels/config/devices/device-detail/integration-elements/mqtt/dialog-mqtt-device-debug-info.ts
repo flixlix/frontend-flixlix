@@ -1,27 +1,36 @@
-import type { CSSResultGroup, TemplateResult } from "lit";
+import type { ContextType } from "@lit/context";
+import type { HassEntityStates } from "home-assistant-js-websocket";
+import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, state } from "lit/decorators";
+import { consume } from "../../../../../../common/decorators/consume";
+import {
+  consumeLocalize,
+  preserveUnchangedEntityStatesRecord,
+} from "../../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../../common/translations/localize";
 import { computeDeviceNameDisplay } from "../../../../../../common/entity/compute_device_name";
-import { computeStateName } from "../../../../../../common/entity/compute_state_name";
 import { fireEvent } from "../../../../../../common/dom/fire_event";
 import "../../../../../../components/ha-dialog-footer";
-import "../../../../../../components/ha-formfield";
 import "../../../../../../components/ha-switch";
 import "../../../../../../components/ha-dialog";
 import "../../../../../../components/ha-button";
 import type { HaSwitch } from "../../../../../../components/ha-switch";
+import {
+  apiContext,
+  formattersContext,
+  statesContext,
+} from "../../../../../../data/context";
 import type { MQTTDeviceDebugInfo } from "../../../../../../data/mqtt";
 import { fetchMQTTDebugInfo } from "../../../../../../data/mqtt";
 import { haStyleDialog } from "../../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../../types";
+import type { HomeAssistantFormatters } from "../../../../../../types";
 import "./mqtt-discovery-payload";
 import "./mqtt-messages";
 import type { MQTTDeviceDebugInfoDialogParams } from "./show-dialog-mqtt-device-debug-info";
 
 @customElement("dialog-mqtt-device-debug-info")
 class DialogMQTTDeviceDebugInfo extends LitElement {
-  public hass!: HomeAssistant;
-
   @state() private _params?: MQTTDeviceDebugInfoDialogParams;
 
   @state() private _debugInfo?: MQTTDeviceDebugInfo;
@@ -32,14 +41,60 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
 
   @state() private _showDeserialized = true;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: DialogMQTTDeviceDebugInfo, states) {
+      const picked: HassEntityStates = {};
+      if (states && this._debugInfo) {
+        for (const { entity_id } of this._debugInfo.entities) {
+          if (states[entity_id]) {
+            picked[entity_id] = states[entity_id];
+          }
+        }
+      }
+      return preserveUnchangedEntityStatesRecord(this._states, picked);
+    },
+    watch: ["_debugInfo"],
+  })
+  private _states: HassEntityStates = {};
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
   public async showDialog(
     params: MQTTDeviceDebugInfoDialogParams
   ): Promise<void> {
     this._params = params;
     this._open = true;
-    fetchMQTTDebugInfo(this.hass, params.device.id).then((results) => {
-      this._debugInfo = results;
-    });
+  }
+
+  public disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this._reset();
+  }
+
+  protected willUpdate(changedProps: PropertyValues) {
+    super.willUpdate(changedProps);
+    if (changedProps.has("_params") && this._params) {
+      const params = this._params;
+      fetchMQTTDebugInfo(this._api.callWS, params.device.id).then((results) => {
+        if (this._params === params) {
+          this._debugInfo = results;
+        }
+      });
+    }
   }
 
   protected render() {
@@ -49,74 +104,68 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         width="large"
-        header-title=${this.hass!.localize(
+        header-title=${this._localize(
           "ui.dialogs.mqtt_device_debug_info.title",
-          { device: computeDeviceNameDisplay(this._params.device, this.hass) }
+          {
+            device: computeDeviceNameDisplay(
+              this._params.device,
+              this._localize
+            ),
+          }
         )}
         @closed=${this._dialogClosed}
       >
         <h4>
-          ${this.hass!.localize(
-            "ui.dialogs.mqtt_device_debug_info.payload_display"
-          )}
+          ${this._localize("ui.dialogs.mqtt_device_debug_info.payload_display")}
         </h4>
         <div>
-          <ha-formfield
-            .label=${this.hass!.localize(
+          <ha-switch
+            .checked=${this._showDeserialized}
+            @change=${this._showDeserializedChanged}
+            autofocus
+            >${this._localize(
               "ui.dialogs.mqtt_device_debug_info.deserialize"
-            )}
+            )}</ha-switch
           >
-            <ha-switch
-              .checked=${this._showDeserialized}
-              @change=${this._showDeserializedChanged}
-              autofocus
-            >
-            </ha-switch>
-          </ha-formfield>
         </div>
         <div>
-          <ha-formfield
-            .label=${this.hass!.localize(
+          <ha-switch
+            .checked=${this._showAsYaml}
+            @change=${this._showAsYamlChanged}
+            >${this._localize(
               "ui.dialogs.mqtt_device_debug_info.show_as_yaml"
-            )}
+            )}</ha-switch
           >
-            <ha-switch
-              .checked=${this._showAsYaml}
-              @change=${this._showAsYamlChanged}
-            >
-            </ha-switch>
-          </ha-formfield>
         </div>
-        <h4>
-          ${this.hass!.localize("ui.dialogs.mqtt_device_debug_info.entities")}
-        </h4>
+        <h4>${this._localize("ui.dialogs.mqtt_device_debug_info.entities")}</h4>
         <ul class="entitylist">
-          ${this._debugInfo.entities.length
-            ? this._renderEntities()
-            : html`
-                ${this.hass!.localize(
-                  "ui.dialogs.mqtt_device_debug_info.no_entity_debug_info"
-                )}
-              `}
+          ${
+            this._debugInfo.entities.length
+              ? this._renderEntities()
+              : html`
+                  ${this._localize(
+                    "ui.dialogs.mqtt_device_debug_info.no_entity_debug_info"
+                  )}
+                `
+          }
         </ul>
-        <h4>
-          ${this.hass!.localize("ui.dialogs.mqtt_device_debug_info.triggers")}
-        </h4>
+        <h4>${this._localize("ui.dialogs.mqtt_device_debug_info.triggers")}</h4>
         <ul class="triggerlist">
-          ${this._debugInfo.triggers.length
-            ? this._renderTriggers()
-            : html`
-                ${this.hass!.localize(
-                  "ui.dialogs.mqtt_device_debug_info.no_trigger_debug_info"
-                )}
-              `}
+          ${
+            this._debugInfo.triggers.length
+              ? this._renderTriggers()
+              : html`
+                  ${this._localize(
+                    "ui.dialogs.mqtt_device_debug_info.no_trigger_debug_info"
+                  )}
+                `
+          }
         </ul>
         <ha-dialog-footer slot="footer">
           <ha-button slot="primaryAction" @click=${this._close}>
-            ${this.hass!.localize("ui.common.close")}
+            ${this._localize("ui.common.close")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
@@ -128,9 +177,14 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
   }
 
   private _dialogClosed(): void {
+    this._reset();
+    fireEvent(this, "dialog-closed", { dialog: this.localName });
+  }
+
+  private _reset(): void {
+    this._open = false;
     this._params = undefined;
     this._debugInfo = undefined;
-    fireEvent(this, "dialog-closed", { dialog: this.localName });
   }
 
   private _showAsYamlChanged(ev: Event): void {
@@ -146,7 +200,9 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
       ${this._debugInfo!.entities.map(
         (entity) => html`
           <li class="entitylistitem">
-            ${computeStateName(this.hass.states[entity.entity_id])}
+            ${this._formatEntityName(this._states[entity.entity_id], {
+              type: "entity",
+            })}
             (<code>${entity.entity_id}</code>)
             <br />MQTT discovery data:
             <ul class="discoverydata">
@@ -156,7 +212,6 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
               </li>
               <li>
                 <mqtt-discovery-payload
-                  .hass=${this.hass}
                   .payload=${entity.discovery_data.payload}
                   .showAsYaml=${this._showAsYaml}
                   .summary=${"Payload"}
@@ -171,13 +226,12 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
                   <li>
                     <code>${topic.topic}</code>
                     <mqtt-messages
-                      .hass=${this.hass}
                       direction="Received"
                       .messages=${topic.messages}
                       .showDeserialized=${this._showDeserialized}
                       .showAsYaml=${this._showAsYaml}
                       .subscribedTopic=${topic.topic}
-                      .summary=${this.hass!.localize(
+                      .summary=${this._localize(
                         "ui.dialogs.mqtt_device_debug_info.recent_messages",
                         { n: topic.messages.length }
                       )}
@@ -194,13 +248,12 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
                   <li>
                     <code>${topic.topic}</code>
                     <mqtt-messages
-                      .hass=${this.hass}
                       direction="Transmitted"
                       .messages=${topic.messages}
                       .showDeserialized=${this._showDeserialized}
                       .showAsYaml=${this._showAsYaml}
                       .subscribedTopic=${topic.topic}
-                      .summary=${this.hass!.localize(
+                      .summary=${this._localize(
                         "ui.dialogs.mqtt_device_debug_info.recent_tx_messages",
                         { n: topic.messages.length }
                       )}
@@ -225,12 +278,11 @@ class DialogMQTTDeviceDebugInfo extends LitElement {
             <ul class="discoverydata">
               <li>
                 Topic:
-                <code>${trigger.discovery_data.topic}</code>
+                <code>${trigger.discovery_data?.topic}</code>
               </li>
               <li>
                 <mqtt-discovery-payload
-                  .hass=${this.hass}
-                  .payload=${trigger.discovery_data.payload}
+                  .payload=${trigger.discovery_data?.payload ?? ""}
                   .showAsYaml=${this._showAsYaml}
                   .summary=${"Payload"}
                 >

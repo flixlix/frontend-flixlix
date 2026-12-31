@@ -1,16 +1,25 @@
-import { mdiDevices } from "@mdi/js";
+import type { ContextType } from "@lit/context";
+import { mdiCommentProcessingOutline, mdiDevices } from "@mdi/js";
 import Fuse from "fuse.js";
-import type { CSSResultGroup } from "lit";
+import type {
+  HassEntityStates,
+  HassServices,
+} from "home-assistant-js-websocket";
+import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
+import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
+import { consume } from "../../common/decorators/consume";
 import type { NavigationFilterOptions } from "../../common/config/filter_navigation_pages";
 import { isComponentLoaded } from "../../common/config/is_component_loaded";
 import { fireEvent } from "../../common/dom/fire_event";
+import { ctrlOrCmdLabel } from "../../common/keyboard/ctrl-or-cmd";
 import { navigate } from "../../common/navigate";
 import { caseInsensitiveStringCompare } from "../../common/string/compare";
 import "../../components/entity/state-badge";
 import "../../components/ha-adaptive-dialog";
+import "../../components/ha-app-icon";
 import "../../components/ha-combo-box-item";
 import "../../components/ha-domain-icon";
 import "../../components/ha-icon";
@@ -47,23 +56,85 @@ import {
   type ActionCommandComboBoxItem,
   type NavigationComboBoxItem,
 } from "../../data/quick_bar";
-import type { RelatedResult } from "../../data/search";
+import type { RelatedIdSets } from "../../common/search/related-context";
+import { sortRelatedFirst } from "../../common/search/related-context";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+  registriesContext,
+  relatedContext,
+  servicesContext,
+  statesContext,
+  uiContext,
+} from "../../data/context";
 import {
   multiTermSortedSearch,
   type FuseWeightedKey,
 } from "../../resources/fuseMultiTerm";
 import { buttonLinkStyle } from "../../resources/styles";
-import type { HomeAssistant } from "../../types";
-import { isMac } from "../../util/is_mac";
+import type {
+  HomeAssistantConfig,
+  HomeAssistantInternationalization,
+  HomeAssistantRegistries,
+  HomeAssistantUI,
+} from "../../types";
+import { isIosApp } from "../../util/is_ios";
 import { showConfirmationDialog } from "../generic/show-dialog-box";
+import "../restart/automation-restart-status";
 import { showShortcutsDialog } from "../shortcuts/show-shortcuts-dialog";
-import type { QuickBarParams, QuickBarSection } from "./show-dialog-quick-bar";
+import { showVoiceCommandDialog } from "../voice-command-dialog/show-ha-voice-command-dialog";
+import {
+  effectiveQuickBarMode,
+  type QuickBarParams,
+  type QuickBarSection,
+} from "./show-dialog-quick-bar";
 
 const SEPARATOR = "________";
 
+interface AssistComboBoxItem extends PickerComboBoxItem {
+  action: "assist";
+  assistPrompt: string;
+}
+
+type QuickBarComboBoxItem =
+  | NavigationComboBoxItem
+  | ActionCommandComboBoxItem
+  | EntityComboBoxItem
+  | DevicePickerItem
+  | AssistComboBoxItem;
+
 @customElement("ha-quick-bar")
 export class QuickBar extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: relatedContext, subscribe: true })
+  private _relatedIdSets?: RelatedIdSets;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  // Only read while building the items, which happens while the bar is open
+  @consume({ context: statesContext, subscribe: true })
+  private _states!: HassEntityStates;
+
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: HomeAssistantRegistries;
+
+  @consume({ context: servicesContext, subscribe: true })
+  private _services!: HassServices;
+
+  @consume({ context: uiContext, subscribe: true })
+  private _ui!: HomeAssistantUI;
+
+  @state() private _params?: QuickBarParams;
 
   @state() private _open = false;
 
@@ -75,12 +146,10 @@ export class QuickBar extends LitElement {
 
   @state() private _opened = false;
 
-  @state() private _relatedResult?: RelatedResult;
-
   @query("ha-picker-combo-box") private _comboBox?: HaPickerComboBox;
 
   private get _showEntityId() {
-    return this.hass.userData?.showEntityIdPicker;
+    return this._hassConfig?.userData?.showEntityIdPicker;
   }
 
   private _configEntryLookup: Record<string, ConfigEntry> = {};
@@ -93,28 +162,38 @@ export class QuickBar extends LitElement {
 
   private _itemSelected = false;
 
+  // Command that is being run after it was picked, shown with a spinner.
+  @state() private _runningCommandId?: string;
+
   // #region lifecycle
   public async showDialog(params: QuickBarParams) {
-    if (!this._translationsLoaded) {
-      this._fetchTranslations();
-      this._translationsLoaded = true;
-    }
-    this._initialize();
-    this._selectedSection = params.mode;
+    this._params = params;
     this._showHint = params.showHint ?? false;
-
-    this._relatedResult = params.contextItem ? params.related : undefined;
 
     this._open = true;
   }
 
-  private async _fetchTranslations() {
-    await this.hass.loadBackendTranslation("title");
+  // The first showDialog() runs before the dialog is connected, so before
+  // the contexts are there
+  protected willUpdate(changedProps: PropertyValues) {
+    super.willUpdate(changedProps);
+    if (!changedProps.has("_params") || !this._params) {
+      return;
+    }
+    if (!this._translationsLoaded) {
+      this._i18n.loadBackendTranslation("title");
+      this._translationsLoaded = true;
+    }
+    this._initialize();
+    this._selectedSection = effectiveQuickBarMode(
+      this._hassConfig?.user,
+      this._params.mode
+    );
   }
 
   private async _initialize() {
     try {
-      const configEntries = await getConfigEntries(this.hass);
+      const configEntries = await getConfigEntries(this._api);
       this._configEntryLookup = Object.fromEntries(
         configEntries.map((entry) => [entry.entry_id, entry])
       );
@@ -129,9 +208,12 @@ export class QuickBar extends LitElement {
       console.error("Error fetching config entries for quick bar", err);
     }
 
-    if (this.hass.user?.is_admin && isComponentLoaded(this.hass, "hassio")) {
+    if (
+      this._hassConfig.user?.is_admin &&
+      isComponentLoaded(this._hassConfig.config, "hassio")
+    ) {
       try {
-        const hassioAddonsInfo = await fetchHassioAddonsInfo(this.hass);
+        const hassioAddonsInfo = await fetchHassioAddonsInfo(this._api.callWS);
         this._addons = hassioAddonsInfo.addons;
       } catch (err) {
         // eslint-disable-next-line no-console
@@ -142,19 +224,26 @@ export class QuickBar extends LitElement {
     this._loading = false;
   }
 
+  protected updated(changedProps: PropertyValues) {
+    if (changedProps.has("_loading") && !this._loading && this._opened) {
+      requestAnimationFrame(() => {
+        this._comboBox?.focus();
+      });
+    }
+  }
+
   private _dialogOpened = async () => {
     this._opened = true;
     requestAnimationFrame(() => {
-      // disabled till iOS app fix the "focus_element" implementation
-      // if (this.hass && isIosApp(this.hass.auth.external)) {
-      //   this.hass.auth.external!.fireMessage({
-      //     type: "focus_element",
-      //     payload: {
-      //       element_id: "combo-box",
-      //     },
-      //   });
-      //   return;
-      // }
+      if (isIosApp(this._hassConfig?.auth.external)) {
+        this._hassConfig.auth.external!.fireMessage({
+          type: "focus_element",
+          payload: {
+            element_id: "combo-box",
+          },
+        });
+        return;
+      }
       this._comboBox?.focus();
     });
   };
@@ -170,10 +259,12 @@ export class QuickBar extends LitElement {
   }
 
   private _dialogClosed = () => {
+    this._params = undefined;
     this._selectedSection = undefined;
     this._opened = false;
     this._open = false;
     this._itemSelected = false;
+    this._runningCommandId = undefined;
     fireEvent(this, "dialog-closed", { dialog: this.localName });
   };
 
@@ -189,33 +280,33 @@ export class QuickBar extends LitElement {
     const sections = [
       {
         id: "navigate",
-        label: this.hass.localize("ui.dialogs.quick-bar.navigate_title"),
+        label: this._i18n.localize("ui.dialogs.quick-bar.navigate_title"),
       },
-      ...(this.hass.user?.is_admin
+      ...(this._hassConfig.user?.is_admin
         ? [
             "separator" as const,
             {
               id: "command",
-              label: this.hass.localize("ui.dialogs.quick-bar.commands_title"),
+              label: this._i18n.localize("ui.dialogs.quick-bar.commands_title"),
             },
           ]
         : []),
       "separator" as const,
       {
         id: "entity",
-        label: this.hass.localize("ui.components.target-picker.type.entities"),
+        label: this._i18n.localize("ui.components.target-picker.type.entities"),
       },
-      ...(this.hass.user?.is_admin
+      ...(this._hassConfig.user?.is_admin
         ? [
             {
               id: "device",
-              label: this.hass.localize(
+              label: this._i18n.localize(
                 "ui.components.target-picker.type.devices"
               ),
             },
             {
               id: "area",
-              label: this.hass.localize(
+              label: this._i18n.localize(
                 "ui.components.target-picker.type.areas"
               ),
             },
@@ -226,202 +317,198 @@ export class QuickBar extends LitElement {
     return html`
       <ha-adaptive-dialog
         without-header
-        allow-mode-change
         flexcontent
-        .hass=${this.hass}
-        aria-label=${this.hass.localize("ui.dialogs.quick-bar.title")}
+        .accessibleLabel=${this._i18n.localize("ui.dialogs.quick-bar.title")}
         .open=${this._open}
         hideActions
         @wa-show=${this._showTriggered}
         @wa-after-show=${this._dialogOpened}
         @closed=${this._dialogClosed}
       >
-        ${!this._loading && this._opened
-          ? html`<ha-picker-combo-box
-              id="combo-box"
-              .hass=${this.hass}
-              @index-selected=${this._handleItemSelected}
-              .notFoundLabel=${this.hass.localize(
-                "ui.dialogs.quick-bar.nothing_found"
-              )}
-              .label=${this.hass.localize("ui.dialogs.quick-bar.title")}
-              .getItems=${this._getItems}
-              .rowRenderer=${this._renderRow}
-              mode="dialog"
-              .sections=${sections}
-              .selectedSection=${this._selectedSection}
-              .sectionTitleFunction=${this._sectionTitleFunction}
-              clearable
-            ></ha-picker-combo-box>`
-          : nothing}
-        ${this._showHint
-          ? html`<ha-tip slot="footer" .hass=${this.hass}
-              >${this.hass.localize("ui.tips.key_shortcut_quick_search", {
-                keyboard_shortcut: html`<button
-                  class="link"
-                  @click=${this._openShortcutDialog}
-                >
-                  ${this.hass.localize("ui.tips.keyboard_shortcut")}
-                </button>`,
-                modifier: isMac ? "⌘" : "Ctrl",
-              })}</ha-tip
-            >`
-          : nothing}
+        ${
+          !this._loading && this._opened
+            ? html`<ha-picker-combo-box
+                id="combo-box"
+                @index-selected=${this._handleItemSelected}
+                .notFoundLabel=${this._i18n.localize(
+                  "ui.dialogs.quick-bar.nothing_found"
+                )}
+                .label=${this._i18n.localize("ui.dialogs.quick-bar.title")}
+                .getItems=${this._getItems}
+                .isSearchResult=${this._isSearchResult}
+                .rowRenderer=${this._getRowRenderer(this._runningCommandId)}
+                mode="dialog"
+                .sections=${sections}
+                .selectedSection=${this._selectedSection}
+                clearable
+              ></ha-picker-combo-box>`
+            : nothing
+        }
+        ${
+          this._showHint
+            ? html`<ha-tip slot="footer"
+                >${this._i18n.localize("ui.tips.key_shortcut_quick_search", {
+                  keyboard_shortcut: html`<button
+                    class="link"
+                    @click=${this._openShortcutDialog}
+                  >
+                    ${this._i18n.localize("ui.tips.keyboard_shortcut")}
+                  </button>`,
+                  modifier: ctrlOrCmdLabel(this._i18n.localize),
+                })}</ha-tip
+              >`
+            : nothing
+        }
       </ha-adaptive-dialog>
     `;
   }
 
-  private _renderRow = (
-    item:
-      | NavigationComboBoxItem
-      | ActionCommandComboBoxItem
-      | EntityComboBoxItem
-      | DevicePickerItem
-  ) => {
+  private _getRowRenderer = memoizeOne(
+    (runningCommandId?: string) => (item: QuickBarComboBoxItem) =>
+      this._renderRow(item, item?.id === runningCommandId)
+  );
+
+  private _renderRow(item: QuickBarComboBoxItem, running: boolean) {
     if (!item) {
       return nothing;
     }
 
     const iconPath = item.icon_path || mdiDevices;
+    const iconColor = "iconColor" in item ? item.iconColor : undefined;
 
     return html`
       <ha-combo-box-item
-        tabindex="-1"
-        type="button"
-        style="--mdc-icon-size: 24px;"
+        style=${styleMap({
+          "--mdc-icon-size": "24px",
+          backgroundColor: running
+            ? "var(--ha-color-fill-primary-normal-resting)"
+            : undefined,
+        })}
       >
-        ${"stateObj" in item && item.stateObj
-          ? html`
-              <state-badge
-                slot="start"
-                .stateObj=${(item as EntityComboBoxItem).stateObj}
-                .hass=${this.hass}
-              ></state-badge>
-            `
-          : "domain" in item && item.domain
+        ${
+          "stateObj" in item && item.stateObj
             ? html`
-                <ha-domain-icon
+                <state-badge
                   slot="start"
-                  style="margin: var(--ha-space-1);"
-                  .hass=${this.hass}
-                  .domain=${item.domain}
-                  brand-fallback
-                ></ha-domain-icon>
+                  .stateObj=${(item as EntityComboBoxItem).stateObj}
+                ></state-badge>
               `
-            : "image" in item && item.image
+            : "domain" in item && item.domain
               ? html`
-                  <img
+                  <ha-domain-icon
                     slot="start"
-                    alt=${item.primary ?? "Unknown"}
-                    .src=${item.image}
-                    style=${"iconColor" in item && item.iconColor
-                      ? `background-color: ${item.iconColor}; padding: 4px; border-radius: var(--ha-border-radius-circle); width: 24px; height: 24px`
-                      : ""}
-                  />
-                `
-              : item.icon
-                ? html`<ha-icon
                     style="margin: var(--ha-space-1);"
-                    slot="start"
-                    .icon=${item.icon}
-                  ></ha-icon>`
-                : "iconColor" in item && item.iconColor
+                    .domain=${item.domain}
+                    brand-fallback
+                  ></ha-domain-icon>
+                `
+              : "app" in item && item.app
+                ? html`
+                    <ha-app-icon
+                      slot="start"
+                      .slug=${item.app.slug}
+                      .hasIcon=${item.app.icon}
+                      .alt=${item.primary ?? "Unknown"}
+                      class=${iconColor ? "colored" : nothing}
+                      style=${
+                        iconColor
+                          ? `--app-icon-background-color: ${iconColor}`
+                          : nothing
+                      }
+                    >
+                      ${
+                        item.icon
+                          ? html`<ha-icon .icon=${item.icon}></ha-icon>`
+                          : html`<ha-svg-icon .path=${iconPath}></ha-svg-icon>`
+                      }
+                    </ha-app-icon>
+                  `
+                : "image" in item && item.image
                   ? html`
-                      <div
+                      <img
                         slot="start"
-                        style=${`padding: 4px; border-radius: var(--ha-border-radius-circle); background-color: ${item.iconColor};`}
-                      >
-                        <ha-svg-icon
-                          style="color: var(--white-color); --mdc-icon-size: 24px;"
-                          .path=${iconPath}
-                        ></ha-svg-icon>
-                      </div>
+                        alt=${item.primary ?? "Unknown"}
+                        .src=${item.image}
+                        style=${
+                          "iconColor" in item && item.iconColor
+                            ? `background-color: ${item.iconColor}; padding: 4px; border-radius: var(--ha-border-radius-circle); width: 24px; height: 24px`
+                            : ""
+                        }
+                      />
                     `
-                  : html`
-                      <ha-svg-icon
+                  : item.icon
+                    ? html`<ha-icon
                         style="margin: var(--ha-space-1);"
                         slot="start"
-                        .path=${iconPath}
-                      ></ha-svg-icon>
-                    `}
+                        .icon=${item.icon}
+                      ></ha-icon>`
+                    : "iconColor" in item && item.iconColor
+                      ? html`
+                          <div
+                            slot="start"
+                            style=${`padding: 4px; border-radius: var(--ha-border-radius-circle); background-color: ${item.iconColor};`}
+                          >
+                            <ha-svg-icon
+                              style="color: var(--white-color); --mdc-icon-size: 24px;"
+                              .path=${iconPath}
+                            ></ha-svg-icon>
+                          </div>
+                        `
+                      : html`
+                          <ha-svg-icon
+                            style="margin: var(--ha-space-1);"
+                            slot="start"
+                            .path=${iconPath}
+                          ></ha-svg-icon>
+                        `
+        }
         <span slot="headline">${item.primary}</span>
-        ${item.secondary
-          ? html`<span slot="supporting-text">${item.secondary}</span>`
-          : nothing}
-        ${"stateObj" in item && !!this._showEntityId
-          ? html`
-              <span slot="supporting-text" class="code">
-                ${item.stateObj?.entity_id}
-              </span>
-            `
-          : nothing}
-        ${"domain_name" in item &&
-        (!("stateObj" in item) || !this._showEntityId)
-          ? html`
-              <div slot="trailing-supporting-text" class="domain">
-                ${(item as EntityComboBoxItem).domain_name}
-              </div>
-            `
-          : nothing}
+        ${
+          item.secondary
+            ? html`<span slot="supporting-text">${item.secondary}</span>`
+            : nothing
+        }
+        ${
+          "stateObj" in item && !!this._showEntityId
+            ? html`
+                <span slot="supporting-text" class="code">
+                  ${item.stateObj?.entity_id}
+                </span>
+              `
+            : nothing
+        }
+        ${
+          "domain_name" in item &&
+          (!("stateObj" in item) || !this._showEntityId)
+            ? html`
+                <div slot="trailing-supporting-text" class="domain">
+                  ${(item as EntityComboBoxItem).domain_name}
+                </div>
+              `
+            : nothing
+        }
+        ${
+          running
+            ? html`<ha-spinner slot="end" size="small"></ha-spinner>`
+            : nothing
+        }
       </ha-combo-box-item>
     `;
-  };
-
-  private _getRowSpinner = memoizeOne(() => {
-    const spinner = document.createElement("ha-spinner");
-    spinner.size = "small";
-    spinner.style.marginRight = "16px";
-    spinner.style.position = "absolute";
-    spinner.style.right = "0";
-    return spinner;
-  });
-
-  private _sectionTitleFunction = ({
-    firstIndex,
-    lastIndex,
-    firstItem,
-    secondItem,
-    itemsCount,
-  }: {
-    firstIndex: number;
-    lastIndex: number;
-    firstItem: PickerComboBoxItem | string;
-    secondItem: PickerComboBoxItem | string;
-    itemsCount: number;
-  }) => {
-    if (
-      firstItem === undefined ||
-      secondItem === undefined ||
-      typeof firstItem === "string" ||
-      (typeof secondItem === "string" && secondItem !== "padding") ||
-      (firstIndex === 0 && lastIndex === itemsCount - 1)
-    ) {
-      return undefined;
-    }
-
-    const type =
-      "action" in firstItem
-        ? this.hass.localize("ui.dialogs.quick-bar.commands_title")
-        : "path" in firstItem
-          ? this.hass.localize("ui.dialogs.quick-bar.navigate_title")
-          : "stateObj" in firstItem
-            ? this.hass.localize("ui.components.target-picker.type.entities")
-            : "domain" in firstItem
-              ? this.hass.localize("ui.components.target-picker.type.devices")
-              : this.hass.localize("ui.components.target-picker.type.areas");
-
-    return type;
-  };
+  }
 
   // #endregion render
 
   // #region data
 
+  // "Ask Assist" is offered for any search, so it isn't a search result.
+  private _isSearchResult = (item: PickerComboBoxItem) =>
+    !("assistPrompt" in item);
+
   private _getItems = (searchString: string, section: string) => {
     this._selectedSection = section as QuickBarSection | undefined;
     return this._getItemsMemoized(
       this._configEntryLookup,
-      this._relatedResult,
+      this._relatedIdSets,
       searchString,
       this._selectedSection
     );
@@ -430,16 +517,34 @@ export class QuickBar extends LitElement {
   private _getItemsMemoized = memoizeOne(
     (
       configEntryLookup: Record<string, ConfigEntry>,
-      relatedResult: RelatedResult | undefined,
+      relatedIdSets: RelatedIdSets | undefined,
       filter?: string,
       section?: QuickBarSection
     ) => {
-      const items: (string | PickerComboBoxItem)[] = [];
-      const relatedIdSets = this._getRelatedIdSets(relatedResult);
+      const items: (string | QuickBarComboBoxItem)[] = [];
+      const prompt = filter?.trim();
+      const assistItem =
+        prompt &&
+        (!section || section === "command") &&
+        isComponentLoaded(this._hassConfig.config, "conversation") &&
+        !this._hassConfig.auth.external?.config.hasAssist
+          ? ({
+              id: "ask-assist",
+              action: "assist",
+              primary: this._i18n.localize("ui.dialogs.quick-bar.ask_assist", {
+                query: prompt,
+              }),
+              icon_path: mdiCommentProcessingOutline,
+              assistPrompt: prompt,
+            } satisfies AssistComboBoxItem)
+          : undefined;
 
       if (!section || section === "navigate") {
         let navigateItems = this._generateNavigationCommandsMemoized(
-          this.hass,
+          this._i18n.localize,
+          this._ui.panels,
+          this._hassConfig,
+          this._registries.entities,
           this._addons,
           this._navigationFilterOptions
         ).sort(this._sortBySortingLabel);
@@ -448,46 +553,58 @@ export class QuickBar extends LitElement {
           navigateItems = this._filterGroup(
             "navigate",
             navigateItems,
-            filter,
-            navigateComboBoxKeys
+            filter
           ) as NavigationComboBoxItem[];
         }
 
         if (!section && navigateItems.length) {
           // show group title
-          items.push(this.hass.localize("ui.dialogs.quick-bar.navigate_title"));
+          items.push(
+            this._i18n.localize("ui.dialogs.quick-bar.navigate_title")
+          );
         }
 
         items.push(...navigateItems);
       }
 
-      if (this.hass.user?.is_admin && (!section || section === "command")) {
-        let commandItems = this._generateActionCommandsMemoized(this.hass).sort(
-          this._sortBySortingLabel
-        );
+      if (!section || section === "command") {
+        let commandItems = this._hassConfig.user?.is_admin
+          ? this._generateActionCommandsMemoized(
+              this._i18n.localize,
+              this._services
+            ).sort(this._sortBySortingLabel)
+          : [];
 
         if (filter) {
           commandItems = this._filterGroup(
             "command",
             commandItems,
-            filter,
-            commandComboBoxKeys
+            filter
           ) as ActionCommandComboBoxItem[];
         }
 
-        if (!section && commandItems.length) {
+        if (!section && (commandItems.length || assistItem)) {
           // show group title
-          items.push(this.hass.localize("ui.dialogs.quick-bar.commands_title"));
+          items.push(
+            this._i18n.localize("ui.dialogs.quick-bar.commands_title")
+          );
         }
 
         items.push(...commandItems);
+        if (assistItem) {
+          items.push(assistItem);
+        }
       }
 
       if (!section || section === "entity") {
-        let entityItems = this._getEntitiesMemoized(this.hass);
+        let entityItems = this._getEntitiesMemoized(
+          this._states,
+          this._registries,
+          this._i18n
+        );
 
         // Mark related items
-        if (relatedIdSets.entities.size > 0) {
+        if (relatedIdSets?.entities.size) {
           entityItems = entityItems.map((item) => ({
             ...item,
             isRelated: relatedIdSets.entities.has(
@@ -497,12 +614,11 @@ export class QuickBar extends LitElement {
         }
 
         if (filter) {
-          entityItems = this._sortRelatedFirst(
+          entityItems = sortRelatedFirst(
             this._filterGroup(
               "entity",
               entityItems,
-              filter,
-              entityComboBoxKeys
+              filter
             ) as EntityComboBoxItem[]
           );
         } else {
@@ -512,21 +628,26 @@ export class QuickBar extends LitElement {
         if (!section && entityItems.length) {
           // show group title
           items.push(
-            this.hass.localize("ui.components.target-picker.type.entities")
+            this._i18n.localize("ui.components.target-picker.type.entities")
           );
         }
 
         items.push(...entityItems);
       }
 
-      if (this.hass.user?.is_admin && (!section || section === "device")) {
+      if (
+        this._hassConfig.user?.is_admin &&
+        (!section || section === "device")
+      ) {
         let deviceItems = this._getDevicesMemoized(
-          this.hass,
+          this._states,
+          this._registries,
+          this._i18n,
           configEntryLookup
         );
 
         // Mark related items
-        if (relatedIdSets.devices.size > 0) {
+        if (relatedIdSets?.devices.size) {
           deviceItems = deviceItems.map((item) => {
             const deviceId = item.id.split(SEPARATOR)[1];
             return {
@@ -537,8 +658,8 @@ export class QuickBar extends LitElement {
         }
 
         if (filter) {
-          deviceItems = this._sortRelatedFirst(
-            this._filterGroup("device", deviceItems, filter, deviceComboBoxKeys)
+          deviceItems = sortRelatedFirst(
+            this._filterGroup("device", deviceItems, filter)
           );
         } else {
           deviceItems = this._sortRelatedByLabel(deviceItems);
@@ -547,18 +668,18 @@ export class QuickBar extends LitElement {
         if (!section && deviceItems.length) {
           // show group title
           items.push(
-            this.hass.localize("ui.components.target-picker.type.devices")
+            this._i18n.localize("ui.components.target-picker.type.devices")
           );
         }
 
         items.push(...deviceItems);
       }
 
-      if (this.hass.user?.is_admin && (!section || section === "area")) {
-        let areaItems = this._getAreasMemoized(this.hass);
+      if (this._hassConfig.user?.is_admin && (!section || section === "area")) {
+        let areaItems = this._getAreasMemoized(this._states, this._registries);
 
         // Mark related items
-        if (relatedIdSets.areas.size > 0) {
+        if (relatedIdSets?.areas.size) {
           areaItems = areaItems.map((item) => {
             const areaId = item.id.split(SEPARATOR)[1];
             return {
@@ -569,8 +690,8 @@ export class QuickBar extends LitElement {
         }
 
         if (filter) {
-          areaItems = this._sortRelatedFirst(
-            this._filterGroup("area", areaItems, filter, areaComboBoxKeys)
+          areaItems = sortRelatedFirst(
+            this._filterGroup("area", areaItems, filter)
           );
         } else {
           areaItems = this._sortRelatedByLabel(areaItems);
@@ -579,7 +700,7 @@ export class QuickBar extends LitElement {
         if (!section && areaItems.length) {
           // show group title
           items.push(
-            this.hass.localize("ui.components.target-picker.type.areas")
+            this._i18n.localize("ui.components.target-picker.type.areas")
           );
         }
 
@@ -590,72 +711,69 @@ export class QuickBar extends LitElement {
     }
   );
 
-  private _getRelatedIdSets = memoizeOne((related?: RelatedResult) => ({
-    entities: new Set(related?.entity || []),
-    devices: new Set(related?.device || []),
-    areas: new Set(related?.area || []),
-  }));
-
-  private _getEntitiesMemoized = memoizeOne((hass: HomeAssistant) =>
-    getEntities(
-      hass,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      `entity${SEPARATOR}`
-    )
+  private _getEntitiesMemoized = memoizeOne(
+    (
+      states: HassEntityStates,
+      registries: HomeAssistantRegistries,
+      i18n: HomeAssistantInternationalization
+    ) =>
+      getEntities({
+        states,
+        entities: registries.entities,
+        devices: registries.devices,
+        areas: registries.areas,
+        floors: registries.floors,
+        localize: i18n.localize,
+        language: i18n.language,
+        translationMetadata: i18n.translationMetadata,
+        idPrefix: `entity${SEPARATOR}`,
+      })
   );
 
   private _getDevicesMemoized = memoizeOne(
-    (hass: HomeAssistant, configEntryLookup: Record<string, ConfigEntry>) =>
-      getDevices(
-        hass,
+    (
+      states: HassEntityStates,
+      registries: HomeAssistantRegistries,
+      i18n: HomeAssistantInternationalization,
+      configEntryLookup: Record<string, ConfigEntry>
+    ) =>
+      getDevices({
+        states,
+        areas: registries.areas,
+        devices: registries.devices,
+        entities: registries.entities,
+        localize: i18n.localize,
+        language: i18n.locale.language,
+        translationMetadata: i18n.translationMetadata,
         configEntryLookup,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        `device${SEPARATOR}`
+        idPrefix: `device${SEPARATOR}`,
+      })
+  );
+
+  private _getAreasMemoized = memoizeOne(
+    (states: HassEntityStates, registries: HomeAssistantRegistries) =>
+      getAreas(
+        registries.areas,
+        registries.floors,
+        registries.devices,
+        registries.entities,
+        states,
+        {
+          idPrefix: `area${SEPARATOR}`,
+        }
       )
   );
 
-  private _getAreasMemoized = memoizeOne((hass: HomeAssistant) =>
-    getAreas(
-      hass.areas,
-      hass.floors,
-      hass.devices,
-      hass.entities,
-      hass.states,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      `area${SEPARATOR}`
-    )
-  );
-
   private _generateNavigationCommandsMemoized = memoizeOne(
-    (
-      hass: HomeAssistant,
-      apps: HassioAddonInfo[] | undefined,
-      filterOptions: NavigationFilterOptions
-    ) => generateNavigationCommands(hass, apps, filterOptions)
+    generateNavigationCommands
   );
 
   private _generateActionCommandsMemoized = memoizeOne(generateActionCommands);
 
-  private _createFuseIndex = (states, keys: FuseWeightedKey[]) =>
-    Fuse.createIndex(keys, states);
+  private _createFuseIndex = (
+    states: PickerComboBoxItem[],
+    keys: FuseWeightedKey[]
+  ) => Fuse.createIndex(keys, states);
 
   private _fuseIndexes = {
     entity: memoizeOne((states: PickerComboBoxItem[]) =>
@@ -678,25 +796,26 @@ export class QuickBar extends LitElement {
   private _filterGroup(
     type: QuickBarSection,
     items: PickerComboBoxItem[],
-    searchTerm: string,
-    weightedKeys: FuseWeightedKey[]
+    searchTerm: string
   ) {
     const fuseIndex = this._fuseIndexes[type](items);
 
     return multiTermSortedSearch(
       items,
       searchTerm,
-      weightedKeys,
       (item: PickerComboBoxItem) => item.id,
       fuseIndex
     );
   }
 
-  private _sortBySortingLabel = (entityA, entityB) =>
+  private _sortBySortingLabel = (
+    entityA: PickerComboBoxItem,
+    entityB: PickerComboBoxItem
+  ) =>
     caseInsensitiveStringCompare(
-      (entityA as PickerComboBoxItem).sorting_label!,
-      (entityB as PickerComboBoxItem).sorting_label!,
-      this.hass.locale.language
+      entityA.sorting_label!,
+      entityB.sorting_label!,
+      this._i18n.locale.language
     );
 
   private _sortRelatedByLabel = (items: PickerComboBoxItem[]) =>
@@ -704,16 +823,6 @@ export class QuickBar extends LitElement {
       if (a.isRelated && !b.isRelated) return -1;
       if (!a.isRelated && b.isRelated) return 1;
       return this._sortBySortingLabel(a, b);
-    });
-
-  private _sortRelatedFirst = (items: PickerComboBoxItem[]) =>
-    [...items].sort((a, b) => {
-      const aRelated = Boolean(a.isRelated);
-      const bRelated = Boolean(b.isRelated);
-      if (aRelated === bRelated) {
-        return 0;
-      }
-      return aRelated ? -1 : 1;
     });
 
   // #endregion data
@@ -731,17 +840,22 @@ export class QuickBar extends LitElement {
   private async _handleItemSelected(
     ev: CustomEvent<PickerComboBoxIndexSelectedDetail>
   ) {
-    if (
-      !this._itemSelected &&
-      this._comboBox &&
-      this._comboBox.virtualizerElement
-    ) {
-      const { index, newTab } = ev.detail;
-      const item = this._comboBox.virtualizerElement.items[
-        index
-      ] as PickerComboBoxItem;
+    if (!this._itemSelected) {
+      const { newTab } = ev.detail;
+      const item = ev.detail.item as QuickBarComboBoxItem;
 
       this._itemSelected = true;
+
+      if (item && "assistPrompt" in item) {
+        this.closeDialog();
+        showVoiceCommandDialog(this, this._hassConfig.auth.external, {
+          pipeline_id: "last_used",
+          start_listening: false,
+          prompt: item.assistPrompt,
+          submit: true,
+        });
+        return;
+      }
 
       // entity selected
       if (item && "stateObj" in item) {
@@ -773,13 +887,13 @@ export class QuickBar extends LitElement {
         const actionItem = item as ActionCommandComboBoxItem;
         if (actionItem.action === "restart" || actionItem.action === "stop") {
           const confirmed = await showConfirmationDialog(this, {
-            title: this.hass.localize(
+            title: this._i18n.localize(
               `ui.dialogs.restart.${actionItem.action}.confirm_title`
             ),
-            text: this.hass.localize(
-              `ui.dialogs.restart.${actionItem.action}.confirm_description`
-            ),
-            confirmText: this.hass.localize(
+            text: html`${this._i18n.localize(
+                `ui.dialogs.restart.${actionItem.action}.confirm_description`
+              )}<br /><br /><automation-restart-status></automation-restart-status>`,
+            confirmText: this._i18n.localize(
               `ui.dialogs.restart.${actionItem.action}.confirm_action`
             ),
             destructive: true,
@@ -788,22 +902,14 @@ export class QuickBar extends LitElement {
             return;
           }
 
-          this.hass.callService(actionItem.domain!, actionItem.action);
+          this._api.callService(actionItem.domain!, actionItem.action);
           this.closeDialog();
           return;
         }
 
-        const element = this._comboBox.virtualizerElement.querySelector(
-          `#list-item-${index}`
-        ) as HTMLDivElement | null;
+        this._runningCommandId = actionItem.id;
 
-        if (element) {
-          element.style.backgroundColor =
-            "var(--ha-color-fill-primary-normal-resting)";
-          element.prepend(this._getRowSpinner());
-        }
-
-        await this.hass.callService(actionItem.domain!, actionItem.action);
+        await this._api.callService(actionItem.domain!, actionItem.action);
 
         this.closeDialog();
         return;
@@ -842,16 +948,16 @@ export class QuickBar extends LitElement {
           --dialog-surface-margin-top: var(--ha-space-10);
           --ha-dialog-min-height: 620px;
           --ha-bottom-sheet-height: calc(
-            100vh - max(var(--safe-area-inset-top), 48px)
-          );
-          --ha-bottom-sheet-height: calc(
-            100dvh - max(var(--safe-area-inset-top), 48px)
-          );
-          --ha-bottom-sheet-max-height: calc(
-            100vh - max(var(--safe-area-inset-top), 48px)
+            var(--ha-dynamic-viewport-height) - max(
+                var(--safe-area-inset-top),
+                48px
+              )
           );
           --ha-bottom-sheet-max-height: calc(
-            100dvh - max(var(--safe-area-inset-top), 48px)
+            var(--ha-dynamic-viewport-height) - max(
+                var(--safe-area-inset-top),
+                48px
+              )
           );
           --dialog-content-padding: 0;
           --safe-area-inset-bottom: 0px;

@@ -5,7 +5,10 @@ import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { repeat } from "lit/directives/repeat";
 import { styleMap } from "lit/directives/style-map";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { ConfigPath } from "../../../common/util/config-path";
 import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-ripple";
 import "../../../components/ha-sortable";
 import type { HaSortableOptions } from "../../../components/ha-sortable";
@@ -13,13 +16,12 @@ import type { LovelaceSectionElement } from "../../../data/lovelace";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
 import type { LovelaceSectionConfig } from "../../../data/lovelace/config/section";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
 import type { HuiCard } from "../cards/hui-card";
 import { computeCardGridSize } from "../common/compute-card-grid-size";
 import "../components/hui-card-edit-mode";
-import { moveCard } from "../editor/config-util";
-import type { LovelaceCardPath } from "../editor/lovelace-path";
-import type { Lovelace } from "../types";
+import "../components/hui-card-visibility-edit-mode";
+import { moveAtPath } from "../editor/lovelace-path";
+import { strategyEditMode, type Lovelace } from "../types";
 
 const CARD_SORTABLE_OPTIONS: HaSortableOptions = {
   delay: 100,
@@ -40,13 +42,9 @@ const IMPORT_MODE_CARD_SORTABLE_OPTIONS: HaSortableOptions = {
 
 @customElement("hui-grid-section")
 export class GridSection extends LitElement implements LovelaceSectionElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public lovelace?: Lovelace;
 
-  @property({ type: Number }) public index?: number;
-
-  @property({ attribute: false }) public viewIndex?: number;
+  @property({ attribute: false }) public path?: ConfigPath;
 
   @property({ attribute: false }) public isStrategy = false;
 
@@ -58,6 +56,8 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
   @state() _config?: LovelaceSectionConfig;
 
   @state() _dragging = false;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   public setConfig(config: LovelaceSectionConfig): void {
     this._config = config;
@@ -81,6 +81,8 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
     const cardsConfig = this._config?.cards ?? [];
 
     const editMode = Boolean(this.lovelace?.editMode && !this.isStrategy);
+    const generatedEditMode =
+      strategyEditMode(this.lovelace) && this.isStrategy;
 
     const sortableOptions = this.importOnly
       ? IMPORT_MODE_CARD_SORTABLE_OPTIONS
@@ -99,22 +101,23 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
         @item-removed=${this._cardRemoved}
         invert-swap
       >
-        <div class="container ${classMap({ "edit-mode": editMode })}">
+        <div
+          class="container ${classMap({ "edit-mode": editMode })}"
+          @card-visibility-changed=${this._cardVisibilityChanged}
+        >
           ${repeat(
             cardsConfig,
             (cardConfig) => this._getKey(cardConfig),
-            (_cardConfig, idx) => {
+            (cardConfig, idx) => {
               const card = this.cards![idx];
               card.layout = "grid";
               const gridOptions = card.getGridOptions();
 
               const { rows, columns } = computeCardGridSize(gridOptions);
 
-              const cardPath: LovelaceCardPath = [
-                this.viewIndex!,
-                this.index!,
-                idx,
-              ];
+              const cardPath: ConfigPath | undefined = editMode
+                ? [...this.path!, "cards", idx]
+                : undefined;
               return html`
                 <div
                   style=${styleMap({
@@ -125,65 +128,95 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
                   class="card ${classMap({
                     "fit-rows": typeof rows === "number",
                     "full-width": columns === "full",
+                    hidden: !editMode && card.hidden,
                   })}"
+                  ?inert=${
+                    generatedEditMode &&
+                    !cardConfig.metadata?.hideable &&
+                    !cardConfig.metadata?.interactive
+                  }
                   .sortableData=${cardPath}
                 >
-                  ${editMode
-                    ? html`
-                        <hui-card-edit-mode
-                          .hass=${this.hass}
-                          .lovelace=${this.lovelace!}
-                          .path=${cardPath}
-                          .hiddenOverlay=${this._dragging}
-                          .noEdit=${this.importOnly}
-                          .noDuplicate=${this.importOnly}
-                        >
-                          ${card}
-                        </hui-card-edit-mode>
-                      `
-                    : card}
+                  ${
+                    editMode
+                      ? html`
+                          <hui-card-edit-mode
+                            .lovelace=${this.lovelace!}
+                            .path=${cardPath!}
+                            .hiddenOverlay=${this._dragging}
+                            .noEdit=${this.importOnly}
+                            .noDuplicate=${this.importOnly}
+                          >
+                            ${card}
+                          </hui-card-edit-mode>
+                        `
+                      : generatedEditMode && cardConfig.metadata?.hideable
+                        ? html`
+                            <hui-card-visibility-edit-mode
+                              .itemId=${cardConfig.metadata.id}
+                              .itemHidden=${Boolean(
+                                this.lovelace?.hiddenIds?.includes(
+                                  cardConfig.metadata.id
+                                )
+                              )}
+                            >
+                              ${card}
+                            </hui-card-visibility-edit-mode>
+                          `
+                        : card
+                  }
                 </div>
               `;
             }
           )}
-          ${editMode && !this.importOnly
-            ? html`
-                <button
-                  class="add"
-                  @click=${this._addCard}
-                  aria-label=${this.hass.localize(
-                    "ui.panel.lovelace.editor.section.add_card"
-                  )}
-                  .title=${this.hass.localize(
-                    "ui.panel.lovelace.editor.section.add_card"
-                  )}
-                >
-                  <ha-ripple></ha-ripple>
-                  <ha-svg-icon .path=${mdiPlus}></ha-svg-icon>
-                </button>
-              `
-            : nothing}
+          ${
+            editMode && !this.importOnly
+              ? html`
+                  <button
+                    class="add"
+                    @click=${this._addCard}
+                    aria-label=${this._localize(
+                      "ui.panel.lovelace.editor.section.add_card"
+                    )}
+                    .title=${this._localize(
+                      "ui.panel.lovelace.editor.section.add_card"
+                    )}
+                  >
+                    <ha-ripple></ha-ripple>
+                    <ha-svg-icon .path=${mdiPlus}></ha-svg-icon>
+                  </button>
+                `
+              : nothing
+          }
         </div>
       </ha-sortable>
     `;
   }
 
+  private _cardVisibilityChanged() {
+    // Re-render, so the hidden class follows the card's visibility
+    this.requestUpdate();
+  }
+
   private _cardMoved(ev) {
     ev.stopPropagation();
     const { oldIndex, newIndex } = ev.detail;
-    const newConfig = moveCard(
+    const newConfig = moveAtPath(
       this.lovelace!.config,
-      [this.viewIndex!, this.index!, oldIndex],
-      [this.viewIndex!, this.index!, newIndex]
+      [...this.path!, "cards", oldIndex],
+      [...this.path!, "cards", newIndex]
     );
     this.lovelace!.saveConfig(newConfig);
   }
 
   private _cardAdded(ev) {
+    ev.stopPropagation();
     const { index, data } = ev.detail;
-    const oldPath = data as LovelaceCardPath;
-    const newPath = [this.viewIndex!, this.index!, index] as LovelaceCardPath;
-    const newConfig = moveCard(this.lovelace!.config, oldPath, newPath);
+    const newConfig = moveAtPath(this.lovelace!.config, data as ConfigPath, [
+      ...this.path!,
+      "cards",
+      index,
+    ]);
     this.lovelace!.saveConfig(newConfig);
   }
 
@@ -201,7 +234,10 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
   }
 
   private _addCard() {
-    fireEvent(this, "ll-create-card", { suggested: ["tile", "heading"] });
+    fireEvent(this, "ll-create-card", {
+      path: [...this.path!, "cards"],
+      suggested: ["tile", "heading"],
+    });
   }
 
   static get styles(): CSSResultGroup {
@@ -263,7 +299,11 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
           display: block;
         }
 
-        .card:has(> *[hidden]) {
+        /* A class instead of :has(), which Chrome before 105 and Firefox
+           before 121 don't support. That covers the [legacy] build, and the
+           Cast receiver on Chromecast 2nd gen, 3rd gen and Ultra (Chrome 90),
+           which loads the modern build without being in its targets. */
+        .card.hidden {
           display: none;
         }
 
@@ -279,6 +319,7 @@ export class GridSection extends LitElement implements LovelaceSectionElement {
             var(--ha-border-radius-lg)
           );
           border: 2px dashed var(--primary-color);
+          color: var(--primary-text-color);
           height: var(--row-height);
           order: 1;
           --ha-ripple-color: var(--primary-color);

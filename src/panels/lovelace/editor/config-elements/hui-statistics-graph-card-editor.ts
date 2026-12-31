@@ -1,6 +1,10 @@
+import type {
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import {
   array,
@@ -15,13 +19,22 @@ import {
   union,
 } from "superstruct";
 import { ensureArray } from "../../../../common/array/ensure-array";
-import { fireEvent } from "../../../../common/dom/fire_event";
+import { consume } from "../../../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../../../common/decorators/consume-context-entry";
+import {
+  type HASSDomEvent,
+  fireEvent,
+} from "../../../../common/dom/fire_event";
 import type { LocalizeFunc } from "../../../../common/translations/localize";
 import { deepEqual } from "../../../../common/util/deep-equal";
 import { supportedStatTypeMap } from "../../../../components/chart/statistics-chart";
 import "../../../../components/entity/ha-statistics-picker";
 import "../../../../components/ha-form/ha-form";
 import type { HaFormSchema } from "../../../../components/ha-form/types";
+import { apiContext, statesContext } from "../../../../data/context";
 import type {
   StatisticsMetaData,
   StatisticType,
@@ -32,13 +45,26 @@ import {
   isExternalStatistic,
   statisticsMetaHasType,
 } from "../../../../data/recorder";
-import type { HomeAssistant } from "../../../../types";
-import type { StatisticsGraphCardConfig } from "../../cards/types";
+import type { EntityConfig } from "../../entity-rows/types";
+import type { HomeAssistantApi } from "../../../../types";
+import { DEFAULT_DAYS_TO_SHOW } from "../../cards/hui-statistics-graph-card";
+import type {
+  GraphEntityConfig,
+  StatisticsGraphCardConfig,
+} from "../../cards/types";
 import { processConfigEntities } from "../../common/process-config-entities";
 import type { LovelaceCardEditor } from "../../types";
+import "../hui-sub-element-editor";
+import { editorTranslations } from "../editor-translations";
 import { baseLovelaceCardConfig } from "../structs/base-card-struct";
-import { entitiesConfigStruct } from "../structs/entities-struct";
-import { DEFAULT_DAYS_TO_SHOW } from "../../cards/hui-statistics-graph-card";
+import { graphEntitiesConfigStruct } from "../structs/entities-struct";
+import type { EditDetailElementEvent, SubElementEditorConfig } from "../types";
+import { orderPropertiesGraphCard } from "./order-properties/order-properties-graph";
+import {
+  collectionKeyFromFormData,
+  collectionKeyToFormData,
+  energyCollectionKeySchema,
+} from "./energy-collection-key-schema";
 
 const statTypeStruct = union([
   literal("state"),
@@ -52,7 +78,7 @@ const statTypeStruct = union([
 const cardConfigStruct = assign(
   baseLovelaceCardConfig,
   object({
-    entities: array(entitiesConfigStruct),
+    entities: array(graphEntitiesConfigStruct),
     title: optional(string()),
     days_to_show: optional(number()),
     period: optional(
@@ -66,7 +92,14 @@ const cardConfigStruct = assign(
         literal("auto"),
       ])
     ),
-    chart_type: optional(union([literal("bar"), literal("line")])),
+    chart_type: optional(
+      union([
+        literal("line"),
+        literal("line-stack"),
+        literal("bar"),
+        literal("bar-stack"),
+      ])
+    ),
     stat_types: optional(union([array(statTypeStruct), statTypeStruct])),
     unit: optional(string()),
     hide_legend: optional(boolean()),
@@ -80,6 +113,7 @@ const cardConfigStruct = assign(
   })
 );
 
+const chartTypes = ["line", "line-stack", "bar", "bar-stack"] as const;
 const periods = ["5minute", "hour", "day", "week", "month", "year"] as const;
 const energyPeriods = [...periods, "auto"] as const;
 
@@ -97,13 +131,27 @@ export class HuiStatisticsGraphCardEditor
   extends LitElement
   implements LovelaceCardEditor
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: HassEntityStates;
 
   @state() private _config?: StatisticsGraphCardConfig;
 
   @state() private _configEntities?: string[];
 
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_configEntities"] })
+  private _stateObjs?: Record<string, HassEntityState> | null;
+
   @state() private _metaDatas?: StatisticsMetaData[];
+
+  @state() private _subElementEditorConfig?: SubElementEditorConfig;
 
   public setConfig(config: StatisticsGraphCardConfig): void {
     assert(config, cardConfigStruct);
@@ -115,7 +163,7 @@ export class HuiStatisticsGraphCardEditor
 
   private _getStatisticsMetaData = async (statisticIds?: string[]) => {
     this._metaDatas = await getStatisticMetadata(
-      this.hass!,
+      this._api.callWS,
       statisticIds || []
     );
   };
@@ -134,17 +182,15 @@ export class HuiStatisticsGraphCardEditor
 
   private _schema = memoizeOne(
     (
-      localize: LocalizeFunc,
       statisticIds: string[] | undefined,
       metaDatas: StatisticsMetaData[] | undefined,
-      showFitOption: boolean,
-      hiddenLegend: boolean,
-      enableDateSelect: boolean
+      enableDateSelect: boolean,
+      stateObjs: Record<string, HassEntityState> | undefined
     ) => {
       const units = new Set<string>();
       metaDatas?.forEach((metaData) => {
         const unit = getDisplayUnit(
-          this.hass!,
+          stateObjs ?? {},
           metaData.statistic_id,
           metaData
         );
@@ -166,30 +212,18 @@ export class HuiStatisticsGraphCardEditor
                   name: "chart_type",
                   required: true,
                   type: "select",
-                  options: [
-                    [
-                      "line",
-                      localize(
-                        `ui.panel.lovelace.editor.card.statistics-graph.chart_type_labels.line`
-                      ),
-                    ],
-                    [
-                      "bar",
-                      localize(
-                        `ui.panel.lovelace.editor.card.statistics-graph.chart_type_labels.bar`
-                      ),
-                    ],
-                  ],
+                  options: chartTypes.map((type) => [type, type]),
                 },
-                ...(!enableDateSelect
-                  ? ([
-                      {
-                        name: "days_to_show",
-                        default: DEFAULT_DAYS_TO_SHOW,
-                        selector: { number: { min: 1, mode: "box" } },
-                      },
-                    ] as HaFormSchema[])
-                  : []),
+                {
+                  name: "days_to_show",
+                  default: DEFAULT_DAYS_TO_SHOW,
+                  visible: {
+                    field: "energy_date_selection",
+                    operator: "not_eq",
+                    value: true,
+                  },
+                  selector: { number: { min: 1, mode: "box" } },
+                },
               ],
             },
             {
@@ -198,12 +232,10 @@ export class HuiStatisticsGraphCardEditor
               selector: {
                 select: {
                   mode: "list",
+                  translation_key: "period",
                   options: (enableDateSelect ? energyPeriods : periods).map(
                     (period) => ({
                       value: period,
-                      label: localize(
-                        `ui.panel.lovelace.editor.card.statistics-graph.periods.${period}`
-                      ),
                       disabled:
                         // External statistics don't support 5-minute statistics.
                         period === "5minute" &&
@@ -221,15 +253,10 @@ export class HuiStatisticsGraphCardEditor
           name: "",
           type: "grid",
           schema: [
-            ...(enableDateSelect
-              ? ([
-                  {
-                    type: "string",
-                    name: "collection_key",
-                    required: false,
-                  },
-                ] as HaFormSchema[])
-              : []),
+            {
+              ...energyCollectionKeySchema,
+              visible: { field: "energy_date_selection", value: true },
+            },
             {
               name: "energy_date_selection",
               required: false,
@@ -248,11 +275,9 @@ export class HuiStatisticsGraphCardEditor
                 select: {
                   multiple: true,
                   mode: "list",
+                  translation_key: "stat_types",
                   options: stat_types.map((stat_type) => ({
                     value: stat_type,
-                    label: localize(
-                      `ui.panel.lovelace.editor.card.statistics-graph.stat_type_labels.${stat_type}`
-                    ),
                     disabled:
                       !metaDatas ||
                       !metaDatas.some((metaData) =>
@@ -279,15 +304,18 @@ export class HuiStatisticsGraphCardEditor
                   required: false,
                   selector: { number: { mode: "box", step: "any" } },
                 },
-                ...(showFitOption
-                  ? [
-                      {
-                        name: "fit_y_data",
-                        required: false,
-                        selector: { boolean: {} },
-                      },
-                    ]
-                  : []),
+                {
+                  name: "fit_y_data",
+                  required: false,
+                  visible: {
+                    condition: "or",
+                    conditions: [
+                      { field: "min_y_axis", operator: "exists" },
+                      { field: "max_y_axis", operator: "exists" },
+                    ],
+                  },
+                  selector: { boolean: {} },
+                },
                 {
                   name: "logarithmic_scale",
                   required: false,
@@ -298,15 +326,16 @@ export class HuiStatisticsGraphCardEditor
                   required: false,
                   selector: { boolean: {} },
                 },
-                ...(!hiddenLegend
-                  ? [
-                      {
-                        name: "expand_legend",
-                        required: false,
-                        selector: { boolean: {} },
-                      },
-                    ]
-                  : []),
+                {
+                  name: "expand_legend",
+                  required: false,
+                  visible: {
+                    field: "hide_legend",
+                    operator: "not_eq",
+                    value: true,
+                  },
+                  selector: { boolean: {} },
+                },
               ],
             },
           ],
@@ -333,19 +362,65 @@ export class HuiStatisticsGraphCardEditor
     }
   );
 
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(
+      localize,
+      "ui.panel.lovelace.editor.card.statistics-graph"
+    )
+  );
+
+  private _subForm = memoizeOne((localize: LocalizeFunc) => ({
+    schema: [
+      { name: "entity", required: true, selector: { statistic: {} } },
+      {
+        name: "name",
+        selector: { entity_name: {} },
+        context: {
+          entity: "entity",
+        },
+      },
+      {
+        name: "color",
+        selector: { ui_color: {} },
+      },
+    ] as const,
+    computeLabel: (item: HaFormSchema) => {
+      switch (item.name) {
+        case "entity":
+          return localize(
+            "ui.panel.lovelace.editor.card.statistics-graph.picked_statistic"
+          );
+        case "name":
+        case "color":
+          return localize(`ui.panel.lovelace.editor.card.generic.${item.name}`);
+        default:
+          return undefined;
+      }
+    },
+  }));
+
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config) {
       return nothing;
     }
 
+    if (this._subElementEditorConfig) {
+      return html`
+        <hui-sub-element-editor
+          .config=${this._subElementEditorConfig}
+          .form=${this._subForm(this._localize)}
+          @go-back=${this._goBack}
+          @config-changed=${this._handleSubEntityChanged}
+        >
+        </hui-sub-element-editor>
+      `;
+    }
+
     const schema = this._schema(
-      this.hass.localize,
       this._configEntities,
       this._metaDatas,
-      this._config!.min_y_axis !== undefined ||
-        this._config!.max_y_axis !== undefined,
-      !!this._config!.hide_legend,
-      !!this._config!.energy_date_selection
+      !!this._config!.energy_date_selection,
+      this._stateObjs ?? undefined
     );
     const configured_stat_types = this._config!.stat_types
       ? ensureArray(this._config.stat_types)
@@ -354,12 +429,13 @@ export class HuiStatisticsGraphCardEditor
             statisticsMetaHasType(metaData, stat_type)
           )
         );
-    const data = {
+    const data = collectionKeyToFormData({
       chart_type: "line",
       period: this._config!.energy_date_selection ? "auto" : "hour",
       ...this._config,
       stat_types: configured_stat_types,
-    };
+    });
+    const translations = this._translations(this._localize);
     const unitClass = this._metaDatas?.[0]?.unit_class;
     const statisticsUnit = unitClass
       ? undefined
@@ -367,34 +443,53 @@ export class HuiStatisticsGraphCardEditor
 
     return html`
       <ha-form
-        .hass=${this.hass}
         .data=${data}
         .schema=${schema}
-        .computeLabel=${this._computeLabelCallback}
-        .computeHelper=${this._computeHelperCallback}
+        .computeLabel=${translations.computeLabel}
+        .computeHelper=${translations.computeHelper}
+        .localizeValue=${translations.localizeValue}
         @value-changed=${this._valueChanged}
       ></ha-form>
-        <ha-statistics-picker
-          .hass=${this.hass}
-          .placeholder=${this.hass!.localize(
-            "ui.panel.lovelace.editor.card.statistics-graph.pick_statistic"
-          )}
-          .label=${this.hass!.localize(
-            "ui.panel.lovelace.editor.card.statistics-graph.picked_statistic"
-          )}
-          .includeStatisticsUnitOfMeasurement=${statisticsUnit}
-          .includeUnitClass=${unitClass}
-          .ignoreRestrictionsOnFirstStatistic=${true}
-          .value=${this._configEntities}
-          .configValue=${"entities"}
-          @value-changed=${this._entitiesChanged}
-        ></ha-statistics-picker>
-      </div>
+      <ha-statistics-picker
+        .placeholder=${this._localize(
+          "ui.panel.lovelace.editor.card.statistics-graph.pick_statistic"
+        )}
+        .label=${this._localize(
+          "ui.panel.lovelace.editor.card.statistics-graph.picked_statistic"
+        )}
+        .includeStatisticsUnitOfMeasurement=${statisticsUnit}
+        .includeUnitClass=${unitClass}
+        .ignoreRestrictionsOnFirstStatistic=${true}
+        .value=${this._configEntities}
+        .configValue=${"entities"}
+        can-edit
+        @value-changed=${this._entitiesChanged}
+        @edit-detail-element=${this._editDetailElement}
+      ></ha-statistics-picker>
     `;
   }
 
+  private _goBack(): void {
+    this._subElementEditorConfig = undefined;
+  }
+
+  private _editDetailElement(ev: HASSDomEvent<EditDetailElementEvent>): void {
+    const index = ev.detail.subElementConfig.index!;
+    let elementConfig = this._config!.entities[index];
+    if (typeof elementConfig === "string") {
+      elementConfig = { entity: elementConfig };
+    }
+    this._subElementEditorConfig = {
+      ...ev.detail.subElementConfig,
+      ...{ elementConfig: elementConfig as EntityConfig },
+    };
+  }
+
   private _valueChanged(ev: CustomEvent): void {
-    fireEvent(this, "config-changed", { config: ev.detail.value });
+    const config = this._orderProperties(
+      collectionKeyFromFormData(ev.detail.value)
+    );
+    fireEvent(this, "config-changed", { config });
   }
 
   private async _entitiesChanged(ev: CustomEvent): Promise<void> {
@@ -408,16 +503,74 @@ export class HuiStatisticsGraphCardEditor
       return matchEntity ?? newEnt;
     });
 
-    const config = { ...this._config!, entities: newEntities };
+    let config = { ...this._config!, entities: newEntities };
+
+    // remove inappropriate stat options dependently on entities
+    config = await this._cleanConfig(config);
+    // normalize a generated yaml code
+    config = this._orderProperties(config);
+
+    fireEvent(this, "config-changed", {
+      config,
+    });
+  }
+
+  private async _handleSubEntityChanged(ev: CustomEvent): Promise<void> {
+    ev.stopPropagation();
+
+    // get updated entity config
+    const newEntityConfig = ev.detail.config as GraphEntityConfig;
+
+    // update card config with updated entity config
+    const index = this._subElementEditorConfig!.index!;
+    const oldEntityConfig = this._config!.entities[index];
+    const oldEntityId =
+      typeof oldEntityConfig === "string"
+        ? oldEntityConfig
+        : oldEntityConfig?.entity;
+    const newEntities = [...this._config!.entities];
+    newEntities[index] = newEntityConfig;
+    let config = this._config!;
+    config = { ...config, entities: newEntities };
+
+    // only a different statistic can invalidate the stat options
+    if (newEntityConfig.entity !== oldEntityId) {
+      config = await this._cleanConfig(config);
+    }
+    // normalize a generated yaml code
+    config = this._orderProperties(config);
+    this._config = config;
+
+    // update sub-element editor config
+    this._subElementEditorConfig = {
+      ...this._subElementEditorConfig!,
+      elementConfig: {
+        ...(this._config!.entities[index] as GraphEntityConfig),
+      },
+    };
+
+    fireEvent(this, "config-changed", { config });
+  }
+
+  // remove inappropriate stat options dependently on entities
+  private async _cleanConfig(
+    config: StatisticsGraphCardConfig
+  ): Promise<StatisticsGraphCardConfig> {
+    const entityIds = config.entities.map((entityConf) => {
+      if (typeof entityConf === "string") {
+        return entityConf;
+      }
+      return entityConf.entity ?? undefined;
+    });
     if (
-      newEntityIds?.some((statistic_id) => isExternalStatistic(statistic_id)) &&
+      entityIds.some((statistic_id) => isExternalStatistic(statistic_id)) &&
       config.period === "5minute"
     ) {
       delete config.period;
     }
     const metadata =
       config.stat_types || config.unit
-        ? await getStatisticMetadata(this.hass!, newEntityIds)
+        ? await getStatisticMetadata(this._api.callWS, entityIds)
         : undefined;
     if (config.stat_types && config.entities.length) {
       config.stat_types = ensureArray(config.stat_types).filter((stat_type) =>
@@ -431,49 +584,28 @@ export class HuiStatisticsGraphCardEditor
       config.unit &&
       !metadata!.some(
         (metaData) =>
-          getDisplayUnit(this.hass!, metaData?.statistic_id, metaData) ===
-          config.unit
+          getDisplayUnit(
+            this._states ?? {},
+            metaData?.statistic_id,
+            metaData
+          ) === config.unit
       )
     ) {
       delete config.unit;
     }
-    fireEvent(this, "config-changed", {
-      config,
-    });
+
+    return config;
   }
 
-  private _computeHelperCallback = (schema) => {
-    switch (schema.name) {
-      case "collection_key":
-        return this.hass!.localize(
-          `ui.panel.lovelace.editor.card.generic.collection_key_description`
-        );
-      default:
-        return undefined;
-    }
-  };
-
-  private _computeLabelCallback = (schema) => {
-    switch (schema.name) {
-      case "chart_type":
-      case "stat_types":
-      case "period":
-      case "unit":
-      case "hide_legend":
-      case "expand_legend":
-      case "logarithmic_scale":
-      case "min_y_axis":
-      case "max_y_axis":
-      case "fit_y_data":
-        return this.hass!.localize(
-          `ui.panel.lovelace.editor.card.statistics-graph.${schema.name}`
-        );
-      default:
-        return this.hass!.localize(
-          `ui.panel.lovelace.editor.card.generic.${schema.name}`
-        );
-    }
-  };
+  // normalize a generated yaml code by placing lines in a consistent order
+  private _orderProperties(
+    config: StatisticsGraphCardConfig
+  ): StatisticsGraphCardConfig {
+    return orderPropertiesGraphCard(
+      config,
+      cardConfigStruct
+    ) as StatisticsGraphCardConfig;
+  }
 
   static styles: CSSResultGroup = css`
     ha-statistics-picker {

@@ -1,202 +1,308 @@
+import type { ContextType } from "@lit/context";
 import { mdiFilterVariantRemove } from "@mdi/js";
-import type { CSSResultGroup, PropertyValues } from "lit";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { createRef, ref } from "lit/directives/ref";
 import memoizeOne from "memoize-one";
+import { consume } from "../common/decorators/consume";
+import {
+  FilterPanelController,
+  filterPanelStyles,
+} from "../common/controllers/filter-panel-controller";
+import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
 import { computeDeviceNameDisplay } from "../common/entity/compute_device_name";
 import { stringCompare } from "../common/string/compare";
+import type { LocalizeFunc } from "../common/translations/localize";
 import { deepEqual } from "../common/util/deep-equal";
+import {
+  apiContext,
+  devicesContext,
+  fullEntitiesContext,
+  internationalizationContext,
+  statesContext,
+} from "../data/context";
+import type { ListFilterValue } from "../data/data_table_filters";
+import {
+  hasFilterSelection,
+  listFilterCount,
+  listFilterEventValue,
+  listFilterValue,
+  sameListFilterValue,
+} from "../data/data_table_filters";
 import type { RelatedResult } from "../data/search";
 import { findRelated } from "../data/search";
-import { haStyleScrollbar } from "../resources/styles";
-import { loadVirtualizer } from "../resources/virtualizer";
-import type { HomeAssistant } from "../types";
-import "./ha-check-list-item";
 import "./ha-expansion-panel";
-import "./ha-list";
-import "./input/ha-input-search";
-import type { HaInputSearch } from "./input/ha-input-search";
+import "./ha-filter-list";
+import type { FilterListItem } from "./ha-filter-list";
 
 @customElement("ha-filter-devices")
 export class HaFilterDevices extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @consume({ context: devicesContext, subscribe: true })
+  @state()
+  private _devicesReg!: ContextType<typeof devicesContext>;
 
-  @property({ attribute: false }) public value?: string[];
+  @consume({ context: internationalizationContext, subscribe: true })
+  @state()
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  @consume({ context: fullEntitiesContext, subscribe: true })
+  @state()
+  private _entities?: ContextType<typeof fullEntitiesContext>;
+
+  // The latest states, which the lookup of the entities without a device reads
+  private _states?: ContextType<typeof statesContext>;
+
+  // Only a state being added or removed can change the entities without a
+  // device, so plain state updates keep the previous set and don't rerender.
+  // Without "No device" nothing needs the set, so state updates skip it.
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: HaFilterDevices, states) {
+      this._states = states;
+      if (!states || !this._listValue?.none) {
+        return undefined;
+      }
+      const ids = new Set(Object.keys(states));
+      return deepEqual(ids, this._stateIds) ? this._stateIds : ids;
+    },
+    // Ticking "No device" starts the set
+    watch: ["value"],
+  })
+  private _stateIds?: Set<string>;
+
+  // A plain list of device ids is still accepted from stored filters
+  @property({ attribute: false }) public value?: ListFilterValue | string[];
 
   @property() public type?: keyof RelatedResult;
+
+  @property({ type: Boolean, attribute: "include-disabled-entities" })
+  public includeDisabledEntities = false;
+
+  /** The page matches the items itself, so no lookup is made for them */
+  @property({ type: Boolean, attribute: "no-lookup" }) public noLookup = false;
 
   @property({ type: Boolean, reflect: true }) public expanded = false;
 
   @property({ type: Boolean }) public narrow = false;
 
-  @state() private _shouldRender = false;
+  /** Lets free text be picked too */
+  @property({ type: Boolean, attribute: "allow-patterns" })
+  public allowPatterns = false;
 
-  @state() private _filter?: string;
+  @state() private _search = "";
 
+  private _content = createRef<HTMLElement>();
+
+  private _panel = new FilterPanelController(this, this._content);
+
+  private _relatedRequestId = 0;
+
+  public connectedCallback() {
+    super.connectedCallback();
+    // The config pages are cached, so an item may have been edited while this
+    // filter was not on screen
+    if (this.hasUpdated && hasFilterSelection(this._listValue)) {
+      this._findRelated();
+    }
+  }
+
+  // Untyped, as it also checks private state
   public willUpdate(properties: PropertyValues) {
     super.willUpdate(properties);
 
-    if (!this.hasUpdated) {
-      loadVirtualizer();
-    }
-
     if (
-      properties.has("value") &&
-      !deepEqual(this.value, properties.get("value"))
+      (properties.has("value") &&
+        !sameListFilterValue(this.value, properties.get("value"))) ||
+      // Entities without a device are worked out from the registries and
+      // states
+      (this._listValue?.none &&
+        (properties.has("_devicesReg") ||
+          properties.has("_entities") ||
+          properties.has("_stateIds")))
     ) {
       this._findRelated();
     }
   }
 
+  // Only entities and helpers have "No device", which the registries tell.
+  // For automations, scripts and scenes it would take a search for each item.
+  private get _hasNone(): boolean {
+    return this.type === "entity";
+  }
+
+  // The value, without "No device" where the filter doesn't have it, like in
+  // a filter stored before
+  private get _listValue(): ListFilterValue | undefined {
+    const value = listFilterValue(this.value);
+
+    if (this._hasNone || !value?.none) {
+      return value;
+    }
+
+    const { none: _none, ...rest } = value;
+
+    return rest;
+  }
+
   protected render() {
+    const value = this._listValue;
+    const count = listFilterCount(value);
     return html`
       <ha-expansion-panel
         left-chevron
         .expanded=${this.expanded}
-        @expanded-will-change=${this._expandedWillChange}
         @expanded-changed=${this._expandedChanged}
       >
         <div slot="header" class="header">
-          ${this.hass.localize("ui.panel.config.devices.caption")}
-          ${this.value?.length
-            ? html`<div class="badge">${this.value?.length}</div>
-                <ha-icon-button
-                  .path=${mdiFilterVariantRemove}
-                  @click=${this._clearFilter}
-                ></ha-icon-button>`
-            : nothing}
+          ${this._i18n.localize("ui.panel.config.devices.caption")}
+          ${
+            count
+              ? html`<div class="badge">${count}</div>
+                  <ha-icon-button
+                    .path=${mdiFilterVariantRemove}
+                    .label=${this._i18n.localize(
+                      "ui.components.subpage-data-table.clear_filter"
+                    )}
+                    @click=${this._clearFilter}
+                    @keydown=${this._handleClearFilterKeydown}
+                  ></ha-icon-button>`
+              : nothing
+          }
         </div>
-        ${this._shouldRender
-          ? html`<ha-input-search
-                appearance="outlined"
-                .value=${this._filter}
-                @input=${this._handleSearchChange}
-              >
-              </ha-input-search>
-              <ha-list class="ha-scrollbar" multi>
-                <lit-virtualizer
-                  .items=${this._devices(
-                    this.hass.devices,
-                    this._filter || "",
-                    this.value
-                  )}
-                  .keyFunction=${this._keyFunction}
-                  .renderItem=${this._renderItem}
-                  @click=${this._handleItemClick}
-                >
-                </lit-virtualizer>
-              </ha-list>`
-          : nothing}
       </ha-expansion-panel>
+      ${
+        this._panel.showContent
+          ? html`<div class="content" ${ref(this._content)}>
+              <ha-filter-list
+                virtualized
+                .items=${this._devices(
+                  this._devicesReg,
+                  this._i18n.localize,
+                  this._i18n.locale.language
+                )}
+                .value=${value}
+                .noneLabel=${
+                  this._hasNone
+                    ? this._i18n.localize(
+                        "ui.components.subpage-data-table.no_device"
+                      )
+                    : undefined
+                }
+                .label=${this._i18n.localize("ui.panel.config.devices.caption")}
+                .search=${this._search}
+                .allowPatterns=${this.allowPatterns}
+                @filter-list-search-changed=${this._searchChanged}
+                @filter-list-value-changed=${this._valueChanged}
+              ></ha-filter-list>
+            </div>`
+          : nothing
+      }
     `;
   }
 
-  private _keyFunction = (device) => device?.id;
-
-  private _renderItem = (device) =>
-    !device
-      ? nothing
-      : html`<ha-check-list-item
-          .value=${device.id}
-          .selected=${this.value?.includes(device.id) ?? false}
-        >
-          ${computeDeviceNameDisplay(device, this.hass)}
-        </ha-check-list-item>`;
-
-  private _handleItemClick(ev) {
-    const listItem = ev.target.closest("ha-check-list-item");
-    const value = listItem?.value;
-    if (!value) {
-      return;
-    }
-    if (this.value?.includes(value)) {
-      this.value = this.value?.filter((val) => val !== value);
-    } else {
-      this.value = [...(this.value || []), value];
-    }
-    listItem.selected = this.value?.includes(value);
+  private _searchChanged(ev: HASSDomEvent<{ search: string }>) {
+    this._search = ev.detail.search;
   }
 
-  protected updated(changed) {
-    if (changed.has("expanded") && this.expanded) {
-      setTimeout(() => {
-        if (!this.expanded) return;
-        this.renderRoot.querySelector("ha-list")!.style.height =
-          `${this.clientHeight - 49 - 4 - 32}px`;
-        // 49px - height of a header + 1px
-        // 4px - padding-top of the search-input
-        // 32px - height of the search input
-      }, 300);
-    }
-  }
-
-  private _expandedWillChange(ev) {
-    this._shouldRender = ev.detail.expanded;
+  private _valueChanged(ev: HASSDomEvent<{ value: ListFilterValue }>) {
+    this.value = ev.detail.value;
   }
 
   private _expandedChanged(ev) {
     this.expanded = ev.detail.expanded;
   }
 
-  private _handleSearchChange(ev: InputEvent) {
-    const target = ev.target as HaInputSearch;
-    this._filter = (target.value ?? "").toLowerCase();
-  }
-
   private _devices = memoizeOne(
-    (devices: HomeAssistant["devices"], filter: string, _value) => {
-      const values = Object.values(devices);
-      return values
-        .filter(
-          (device) =>
-            !filter ||
-            computeDeviceNameDisplay(device, this.hass)
-              .toLowerCase()
-              .includes(filter)
-        )
-        .sort((a, b) =>
-          stringCompare(
-            computeDeviceNameDisplay(a, this.hass),
-            computeDeviceNameDisplay(b, this.hass),
-            this.hass.locale.language
-          )
-        );
-    }
+    (
+      devices: ContextType<typeof devicesContext>,
+      localize: LocalizeFunc,
+      language: string | undefined
+    ): FilterListItem[] =>
+      Object.values(devices)
+        .map((device) => ({
+          value: device.id,
+          label: computeDeviceNameDisplay(device, localize),
+        }))
+        .sort((a, b) => stringCompare(a.label, b.label, language))
   );
 
   private async _findRelated() {
-    const relatedPromises: Promise<RelatedResult>[] = [];
+    const requestId = ++this._relatedRequestId;
+    const value = this._listValue;
 
-    if (!this.value?.length) {
-      this.value = [];
+    if (!value || !hasFilterSelection(value) || this.noLookup) {
       fireEvent(this, "data-table-filter-changed", {
-        value: [],
+        value: listFilterEventValue(value ?? {}),
         items: undefined,
       });
       return;
     }
 
-    const value: string[] = [];
+    const type = this.type;
 
-    for (const deviceId of this.value) {
-      value.push(deviceId);
-      if (this.type) {
-        relatedPromises.push(findRelated(this.hass, "device", deviceId));
-      }
+    // A device whose search fails finds nothing, so the others still filter
+    const results = type
+      ? await Promise.all(
+          (value.ids ?? []).map((deviceId) =>
+            findRelated(
+              this._api,
+              "device",
+              deviceId,
+              this.includeDisabledEntities
+            ).catch(() => undefined)
+          )
+        )
+      : [];
+
+    // The value changed while this lookup ran
+    if (requestId !== this._relatedRequestId) {
+      return;
     }
-    const results = await Promise.all(relatedPromises);
-    const items = new Set<string>();
+
+    const items = new Set<string>(
+      value.none ? this._entitiesWithoutDevice() : []
+    );
     for (const result of results) {
-      if (result[this.type!]) {
-        result[this.type!]!.forEach((item) => items.add(item));
-      }
+      result?.[type!]?.forEach((item) => items.add(item));
     }
 
     fireEvent(this, "data-table-filter-changed", {
-      value,
-      items: this.type ? items : undefined,
+      value: listFilterEventValue(value),
+      items: type ? items : undefined,
     });
+  }
+
+  private _entitiesWithoutDevice(): string[] {
+    const entities = this._entities || [];
+    const items = entities
+      .filter(
+        (entity) =>
+          (this.includeDisabledEntities || !entity.disabled_by) &&
+          !(entity.device_id && entity.device_id in this._devicesReg)
+      )
+      .map((entity) => entity.entity_id);
+    // Entities without a registry entry can't have a device
+    const registered = new Set(entities.map((entity) => entity.entity_id));
+    for (const entityId of Object.keys(this._states ?? {})) {
+      if (!registered.has(entityId)) {
+        items.push(entityId);
+      }
+    }
+    return items;
+  }
+
+  private _handleClearFilterKeydown(ev: KeyboardEvent) {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.stopPropagation();
+      this._clearFilter(ev);
+    }
   }
 
   private _clearFilter(ev) {
@@ -208,56 +314,35 @@ export class HaFilterDevices extends LitElement {
     });
   }
 
-  static get styles(): CSSResultGroup {
-    return [
-      haStyleScrollbar,
-      css`
-        :host {
-          border-bottom: 1px solid var(--divider-color);
-        }
-        :host([expanded]) {
-          flex: 1;
-          height: 0;
-        }
-
-        ha-expansion-panel {
-          --ha-card-border-radius: var(--ha-border-radius-square);
-          --expansion-panel-content-padding: 0;
-        }
-        .header {
-          display: flex;
-          align-items: center;
-        }
-        .header ha-icon-button {
-          margin-inline-start: auto;
-          margin-inline-end: 8px;
-        }
-        .badge {
-          display: inline-block;
-          margin-left: 8px;
-          margin-inline-start: 8px;
-          margin-inline-end: 0;
-          min-width: 16px;
-          box-sizing: border-box;
-          border-radius: var(--ha-border-radius-circle);
-          font-size: var(--ha-font-size-xs);
-          font-weight: var(--ha-font-weight-normal);
-          background-color: var(--primary-color);
-          line-height: var(--ha-line-height-normal);
-          text-align: center;
-          padding: 0px 2px;
-          color: var(--text-primary-color);
-        }
-        ha-check-list-item {
-          width: 100%;
-        }
-        ha-input-search {
-          display: block;
-          padding: var(--ha-space-1) var(--ha-space-2) 0;
-        }
-      `,
-    ];
-  }
+  static styles = [
+    filterPanelStyles,
+    css`
+      .header {
+        display: flex;
+        align-items: center;
+      }
+      .header ha-icon-button {
+        margin-inline-start: auto;
+        margin-inline-end: 8px;
+      }
+      .badge {
+        display: inline-block;
+        margin-left: 8px;
+        margin-inline-start: 8px;
+        margin-inline-end: 0;
+        min-width: 16px;
+        box-sizing: border-box;
+        border-radius: var(--ha-border-radius-circle);
+        font-size: var(--ha-font-size-xs);
+        font-weight: var(--ha-font-weight-normal);
+        background-color: var(--primary-color);
+        line-height: var(--ha-line-height-normal);
+        text-align: center;
+        padding: 0px 2px;
+        color: var(--text-primary-color);
+      }
+    `,
+  ];
 }
 
 declare global {

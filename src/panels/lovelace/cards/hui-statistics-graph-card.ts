@@ -1,18 +1,28 @@
 import { differenceInDays, subHours } from "date-fns";
-import type { HassEntity, UnsubscribeFunc } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import memoizeOne from "memoize-one";
+import { theme2hex } from "../../../common/color/convert-color";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import { createSearchParam } from "../../../common/url/search-params";
+import "../../../components/chart/statistics-chart";
 import "../../../components/ha-card";
 import "../../../components/ha-icon-next";
 import "../../../components/ha-tooltip";
+import { apiContext, formattersContext } from "../../../data/context";
 import {
-  getEnergyDataCollection,
   getSuggestedPeriod,
   validateEnergyCollectionKey,
 } from "../../../data/energy";
+import { EnergyCollectionController } from "../../../data/energy-collection-controller";
 import type {
   Statistics,
   StatisticsMetaData,
@@ -23,15 +33,16 @@ import {
   getDisplayUnit,
   getStatisticMetadata,
 } from "../../../data/recorder";
-import type { HomeAssistant } from "../../../types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+} from "../../../types";
 import { findEntities } from "../common/find-entities";
-import { hasConfigOrEntitiesChanged } from "../common/has-changed";
 import { processConfigEntities } from "../common/process-config-entities";
-import type { EntityConfig } from "../entity-rows/types";
 import type { LovelaceCard, LovelaceGridOptions } from "../types";
 import { getSuggestedMax } from "./energy/common/energy-chart-options";
-import type { StatisticsGraphCardConfig } from "./types";
+import type { GraphEntityConfig, StatisticsGraphCardConfig } from "./types";
 
 export const DEFAULT_DAYS_TO_SHOW = 30;
 
@@ -55,7 +66,7 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
       entities,
       entitiesFill,
       includeDomains,
-      (stateObj: HassEntity) => "state_class" in stateObj.attributes
+      (stateObj: HassEntityState) => "state_class" in stateObj.attributes
     );
     return {
       type: "statistics-graph",
@@ -63,37 +74,68 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: StatisticsGraphCardConfig;
 
   @state() private _statistics?: Statistics;
+
+  /* The last fetch failed, so nothing is loading until the next one */
+  @state() private _statisticsFailed = false;
+
+  /* Counts statistics fetches, so only the latest one decides on failure */
+  private _statisticsRequest = 0;
 
   @state() private _metadata?: Record<string, StatisticsMetaData>;
 
   @state() private _unit?: string;
 
-  private _entities: EntityConfig[] = [];
+  private _entities: GraphEntityConfig[] = [];
 
-  private _entityIds: string[] = [];
+  @state() private _entityIds: string[] = [];
 
   private _historyLinkId = `history-${Math.random().toString(36).substring(2, 9)}`;
 
-  private _names: Record<string, string> = {};
+  private _colors: Record<string, string | undefined> = {};
 
   private _interval?: number;
 
   private _statTypes?: StatisticType[];
 
-  private _energySub?: UnsubscribeFunc;
-
   @state() private _energyStart?: Date;
 
   @state() private _energyEnd?: Date;
 
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_entityIds"] })
+  private _stateObjs?: Record<string, HassEntityState> | null;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  constructor() {
+    super();
+    new EnergyCollectionController(this, {
+      config: () =>
+        this._config?.energy_date_selection ? this._config : undefined,
+      onData: (data) => {
+        this._energyStart = data.start;
+        this._energyEnd = data.end;
+        this._getStatistics();
+      },
+    });
+  }
+
   public disconnectedCallback() {
     super.disconnectedCallback();
-    this._unsubscribeEnergy();
     if (this._interval) {
       clearInterval(this._interval);
       this._interval = undefined;
@@ -106,34 +148,10 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
       return;
     }
     if (this._config?.energy_date_selection) {
-      this._subscribeEnergy(true);
+      this._fetchInitialStatistics();
     } else if (this._interval === undefined) {
       this._setFetchStatisticsTimer(true);
     }
-  }
-
-  private _subscribeEnergy(performFetch = false) {
-    if (!this._energySub) {
-      if (performFetch) {
-        this._fetchInitialStatistics();
-      }
-      this._energySub = getEnergyDataCollection(this.hass!, {
-        key: this._config?.collection_key,
-      }).subscribe((data) => {
-        this._energyStart = data.start;
-        this._energyEnd = data.end;
-        this._getStatistics();
-      });
-    }
-  }
-
-  private _unsubscribeEnergy() {
-    if (this._energySub) {
-      this._energySub();
-      this._energySub = undefined;
-    }
-    this._energyStart = undefined;
-    this._energyEnd = undefined;
   }
 
   public getCardSize(): number {
@@ -178,63 +196,70 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
       this._statTypes = config.stat_types;
     }
     this._config = config;
-    this._computeNames();
+    this._computeColors();
   }
 
-  private _computeNames() {
-    if (!this.hass || !this._config) {
+  private _computeNames = memoizeOne(
+    (
+      entities: GraphEntityConfig[],
+      stateObjs: Record<string, HassEntityState> | undefined,
+      formatEntityName: HomeAssistantFormatters["formatEntityName"],
+      metadata: Record<string, StatisticsMetaData> | undefined
+    ) => {
+      const names: Record<string, string> = {};
+      entities.forEach((config) => {
+        const stateObj = stateObjs?.[config.entity];
+        if (stateObj) {
+          names[config.entity] =
+            formatEntityName(stateObj, config.name) || config.entity;
+        } else {
+          names[config.entity] =
+            (typeof config.name === "string" ? config.name : undefined) ||
+            metadata?.[config.entity]?.name ||
+            config.entity;
+        }
+      });
+      return names;
+    }
+  );
+
+  private _computeColors() {
+    if (!this._config) {
       return;
     }
-    this._names = {};
-    this._entities.forEach((config) => {
-      const stateObj = this.hass!.states[config.entity];
-      this._names[config.entity] =
-        computeLovelaceEntityName(this.hass!, stateObj, config.name) ||
-        config.entity;
+    this._colors = {};
+    this._entities.forEach((entity) => {
+      // if color = undefined, it is automatically defined inside a chart component
+      this._colors[entity.entity] = entity.color
+        ? theme2hex(entity.color)
+        : undefined;
     });
-  }
-
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return (
-      hasConfigOrEntitiesChanged(this, changedProps) ||
-      changedProps.size > 1 ||
-      !changedProps.has("hass")
-    );
   }
 
   public willUpdate(changedProps: PropertyValues) {
     super.willUpdate(changedProps);
-    if (changedProps.has("hass") || changedProps.has("_config")) {
-      this._computeNames();
-    }
-
     if (!this._config || !changedProps.has("_config")) {
       return;
     }
 
     const oldConfig = changedProps.get("_config") as
-      | StatisticsGraphCardConfig
-      | undefined;
+      StatisticsGraphCardConfig | undefined;
 
-    if (this.hass) {
-      if (this._config.energy_date_selection && !this._energySub) {
-        this._subscribeEnergy(true);
-        return;
-      }
-      if (!this._config.energy_date_selection && this._energySub) {
-        this._unsubscribeEnergy();
-        this._setFetchStatisticsTimer();
-        return;
-      }
-      if (
-        this._config.energy_date_selection &&
-        this._energySub &&
-        changedProps.has("_config") &&
-        oldConfig?.collection_key !== this._config.collection_key
-      ) {
-        this._unsubscribeEnergy();
-        this._subscribeEnergy();
-      }
+    if (
+      this._config.energy_date_selection &&
+      !oldConfig?.energy_date_selection
+    ) {
+      this._fetchInitialStatistics();
+      return;
+    }
+    if (
+      !this._config.energy_date_selection &&
+      oldConfig?.energy_date_selection
+    ) {
+      this._energyStart = undefined;
+      this._energyEnd = undefined;
+      this._setFetchStatisticsTimer();
+      return;
     }
 
     if (
@@ -272,6 +297,10 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
       await this._getStatisticsMetaData(this._entityIds);
     }
     await this._getStatistics();
+    if (!this.isConnected) {
+      this._interval = undefined;
+      return;
+    }
     // statistics are created every hour
     if (!this._config?.energy_date_selection) {
       this._interval = window.setInterval(
@@ -286,13 +315,13 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
     const autoMode = period === "auto";
     return this._energyStart && this._energyEnd && (!period || autoMode)
       ? getSuggestedPeriod(this._energyStart, this._energyEnd)
-      : autoMode
+      : autoMode || !period
         ? undefined
         : period;
   }
 
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config) {
       return nothing;
     }
 
@@ -308,28 +337,31 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
 
     const configUrl = `/history?${createSearchParam({
       entity_id: this._entityIds.join(","),
+      back: "1",
       start_date: start.toISOString(),
     })}`;
 
     return html`
       <ha-card>
-        ${this._config.title
-          ? html`
-              <h1 class="card-header">
-                ${this._config.title}
-                <a
-                  id=${this._historyLinkId}
-                  href=${configUrl}
-                  aria-label=${this.hass.localize("panel.history")}
-                >
-                  <ha-icon-next></ha-icon-next>
-                </a>
-                <ha-tooltip for=${this._historyLinkId} placement="left">
-                  ${this.hass.localize("panel.history")}
-                </ha-tooltip>
-              </h1>
-            `
-          : nothing}
+        ${
+          this._config.title
+            ? html`
+                <h1 class="card-header">
+                  ${this._config.title}
+                  <a
+                    id=${this._historyLinkId}
+                    href=${configUrl}
+                    aria-label=${this._localize("panel.history")}
+                  >
+                    <ha-icon-next></ha-icon-next>
+                  </a>
+                  <ha-tooltip for=${this._historyLinkId} placement="left">
+                    ${this._localize("panel.history")}
+                  </ha-tooltip>
+                </h1>
+              `
+            : nothing
+        }
         <div
           class="content ${classMap({
             "has-header": !!this._config.title,
@@ -337,25 +369,32 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
           })}"
         >
           <statistics-chart
-            .hass=${this.hass}
-            .isLoadingData=${!this._statistics}
+            .isLoadingData=${!this._statistics && !this._statisticsFailed}
             .statisticsData=${this._statistics}
             .metadata=${this._metadata}
             .period=${this._period}
             .chartType=${this._config.chart_type || "line"}
             .statTypes=${this._statTypes!}
-            .names=${this._names}
+            .names=${this._computeNames(
+              this._entities,
+              this._stateObjs ?? undefined,
+              this._formatEntityName,
+              this._metadata
+            )}
             .unit=${this._unit}
             .minYAxis=${this._config.min_y_axis}
             .maxYAxis=${this._config.max_y_axis}
+            .colors=${this._colors}
             .startTime=${this._energyStart}
-            .endTime=${this._energyEnd && this._energyStart
-              ? getSuggestedMax(
-                  this._period!,
-                  this._energyEnd,
-                  (this._config.chart_type ?? "line") === "line"
-                )
-              : undefined}
+            .endTime=${
+              this._energyEnd && this._energyStart
+                ? getSuggestedMax(
+                    this._period!,
+                    this._energyEnd,
+                    (this._config.chart_type ?? "line").startsWith("line")
+                  )
+                : undefined
+            }
             .fitYData=${this._config.fit_y_data || false}
             .hideLegend=${this._config.hide_legend || false}
             .logarithmicScale=${this._config.logarithmic_scale || false}
@@ -373,10 +412,24 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
   }
 
   private async _getStatisticsMetaData(statisticIds: string[] | undefined) {
-    const statsMetadataArray = await getStatisticMetadata(
-      this.hass!,
-      statisticIds
-    );
+    let statsMetadataArray: Awaited<ReturnType<typeof getStatisticMetadata>>;
+    const request = ++this._statisticsRequest;
+    this._statisticsFailed = false;
+
+    try {
+      statsMetadataArray = await getStatisticMetadata(
+        this._api.callWS,
+        statisticIds
+      );
+    } catch (err) {
+      // The statistics won't be fetched after this, so stop loading, unless
+      // another fetch started meanwhile and is still going
+      if (request === this._statisticsRequest) {
+        this._statisticsFailed = true;
+      }
+      throw err;
+    }
+
     const statisticsMetaData = {};
     statsMetadataArray.forEach((x) => {
       statisticsMetaData[x.statistic_id] = x;
@@ -392,13 +445,18 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
         24 * (this._config!.days_to_show || DEFAULT_DAYS_TO_SHOW) + 1
       );
     const endDate = this._energyEnd;
+    const request = ++this._statisticsRequest;
+    this._statisticsFailed = false;
     try {
       let unitClass: string | undefined | null;
       if (this._config!.unit && this._metadata) {
         const metadata = Object.values(this._metadata).find(
           (metaData) =>
-            getDisplayUnit(this.hass!, metaData?.statistic_id, metaData) ===
-            this._config!.unit
+            getDisplayUnit(
+              this._stateObjs ?? {},
+              metaData?.statistic_id,
+              metaData
+            ) === this._config!.unit
         );
         if (metadata) {
           unitClass = metadata.unit_class;
@@ -409,13 +467,16 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
         const metadata = this._metadata[this._entityIds[0]];
         unitClass = metadata?.unit_class;
         this._unit = unitClass
-          ? getDisplayUnit(this.hass!, metadata.statistic_id, metadata) ||
-            undefined
+          ? getDisplayUnit(
+              this._stateObjs ?? {},
+              metadata.statistic_id,
+              metadata
+            ) || undefined
           : undefined;
       }
       const unitconfig = unitClass ? { [unitClass]: this._unit } : undefined;
       const statistics = await fetchStatistics(
-        this.hass!,
+        this._api.callWS,
         startDate,
         endDate,
         this._entityIds,
@@ -432,7 +493,15 @@ export class HuiStatisticsGraphCard extends LitElement implements LovelaceCard {
         }
       });
     } catch (_err) {
+      // A newer fetch is still going, so it decides instead
+      if (request !== this._statisticsRequest) {
+        return;
+      }
+
       this._statistics = undefined;
+      // No request is pending, so the card stops loading rather than staying
+      // covered until a later fetch works
+      this._statisticsFailed = true;
     }
   }
 

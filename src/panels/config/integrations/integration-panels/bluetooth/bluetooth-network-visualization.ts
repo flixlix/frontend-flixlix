@@ -1,15 +1,18 @@
+import type { ContextType } from "@lit/context";
 import type {
   CallbackDataParams,
   TopLevelFormatterParams,
 } from "echarts/types/dist/shared";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { CSSResultGroup } from "lit";
+import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../../common/decorators/consume";
 import { relativeTime } from "../../../../../common/datetime/relative_time";
-import { getDeviceContext } from "../../../../../common/entity/context/get_device_context";
+import type { HASSDomTargetEvent } from "../../../../../common/dom/fire_event";
+import { getDeviceArea } from "../../../../../common/entity/context/get_device_context";
 import { navigate } from "../../../../../common/navigate";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import { throttle } from "../../../../../common/util/throttle";
 import "../../../../../components/chart/ha-network-graph";
 import type {
@@ -27,6 +30,12 @@ import {
   subscribeBluetoothAdvertisements,
   subscribeBluetoothScannersDetails,
 } from "../../../../../data/bluetooth";
+import { ConnectionSubscriptionController } from "../../../../../data/connection-subscription-controller";
+import {
+  areasContext,
+  devicesContext,
+  internationalizationContext,
+} from "../../../../../data/context";
 import type { DeviceRegistryEntry } from "../../../../../data/device/device_registry";
 import "../../../../../layouts/hass-subpage";
 import type { HomeAssistant, Route } from "../../../../../types";
@@ -48,7 +57,17 @@ const RSSI_COLOR_THRESHOLDS: [number, string][] = [
 
 @customElement("bluetooth-network-visualization")
 export class BluetoothNetworkVisualization extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: devicesContext, subscribe: true })
+  private _devices!: HomeAssistant["devices"];
+
+  @state()
+  @consume({ context: areasContext, subscribe: true })
+  private _areas!: HomeAssistant["areas"];
 
   @property({ type: Boolean, reflect: true }) public narrow = false;
 
@@ -64,37 +83,41 @@ export class BluetoothNetworkVisualization extends LitElement {
 
   @state() private _searchFilter = "";
 
-  private _unsub_advertisements?: UnsubscribeFunc;
-
-  private _unsub_scanners?: UnsubscribeFunc;
-
   private _throttledUpdateData = throttle((data: BluetoothDeviceData[]) => {
     this._data = data;
   }, UPDATE_THROTTLE_TIME);
 
-  public connectedCallback(): void {
-    super.connectedCallback();
-    if (this.hass) {
-      this._unsub_advertisements = subscribeBluetoothAdvertisements(
-        this.hass.connection,
-        (data) => {
+  constructor() {
+    super();
+    new ConnectionSubscriptionController(this, {
+      subscribe: (connection) =>
+        subscribeBluetoothAdvertisements(connection, (data) => {
           if (!this._data.length) {
             this._data = data;
           } else {
             this._throttledUpdateData(data);
           }
-        }
-      );
-      this._unsub_scanners = subscribeBluetoothScannersDetails(
-        this.hass.connection,
-        (scanners) => {
+        }),
+    });
+    new ConnectionSubscriptionController(this, {
+      subscribe: (connection) =>
+        subscribeBluetoothScannersDetails(connection, (scanners) => {
           this._scanners = scanners;
-        }
-      );
+        }),
+    });
+  }
 
-      const devices = Object.values(this.hass.devices);
-      const bluetoothDevices = devices.filter((device) =>
-        device.connections.find((connection) => connection[0] === "bluetooth")
+  public disconnectedCallback() {
+    super.disconnectedCallback();
+    this._throttledUpdateData.cancel();
+  }
+
+  protected willUpdate(changedProps: PropertyValues) {
+    super.willUpdate(changedProps);
+    if (changedProps.has("_devices")) {
+      const bluetoothDevices = Object.values(this._devices ?? {}).filter(
+        (device) =>
+          device.connections.find((connection) => connection[0] === "bluetooth")
       );
       this._sourceDevices = Object.fromEntries(
         bluetoothDevices.map((device) => {
@@ -107,36 +130,30 @@ export class BluetoothNetworkVisualization extends LitElement {
     }
   }
 
-  public disconnectedCallback() {
-    super.disconnectedCallback();
-    if (this._unsub_advertisements) {
-      this._unsub_advertisements();
-      this._unsub_advertisements = undefined;
-    }
-    this._throttledUpdateData.cancel();
-    if (this._unsub_scanners) {
-      this._unsub_scanners();
-      this._unsub_scanners = undefined;
-    }
-  }
-
   protected render() {
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .header=${this.hass.localize(
+        .header=${this._i18n.localize(
           "ui.panel.config.bluetooth.navigation.visualization"
         )}
         back-path="/config/bluetooth/dashboard"
       >
-        ${this.narrow
-          ? html`<div slot="header">${this._renderInputSearch()}</div>`
-          : nothing}
+        ${
+          this.narrow
+            ? html`<div slot="header">${this._renderInputSearch()}</div>`
+            : nothing
+        }
         <ha-network-graph
-          .hass=${this.hass}
           .searchFilter=${this._searchFilter}
-          .data=${this._formatNetworkData(this._data, this._scanners)}
+          .data=${this._formatNetworkData(
+            this._data,
+            this._scanners,
+            this._sourceDevices,
+            this._devices,
+            this._areas,
+            this._i18n.localize
+          )}
           .searchableAttributes=${this._getSearchableAttributes}
           .tooltipFormatter=${this._tooltipFormatter}
           @chart-click=${this._handleChartClick}
@@ -172,8 +189,8 @@ export class BluetoothNetworkVisualization extends LitElement {
     return attributes;
   };
 
-  private _handleSearchChange(ev: InputEvent): void {
-    this._searchFilter = (ev.target as HaInputSearch).value ?? "";
+  private _handleSearchChange(ev: HASSDomTargetEvent<HaInputSearch>): void {
+    this._searchFilter = ev.target.value ?? "";
   }
 
   private _getRssiColorVar = memoizeOne((rssi: number): string => {
@@ -189,7 +206,11 @@ export class BluetoothNetworkVisualization extends LitElement {
   private _formatNetworkData = memoizeOne(
     (
       data: BluetoothDeviceData[],
-      scanners: BluetoothScannersDetails
+      scanners: BluetoothScannersDetails,
+      sourceDevices: Record<string, DeviceRegistryEntry>,
+      devices: HomeAssistant["devices"],
+      areas: HomeAssistant["areas"],
+      localize: LocalizeFunc
     ): NetworkData => {
       const style = getComputedStyle(this);
       const categories = [
@@ -201,21 +222,21 @@ export class BluetoothNetworkVisualization extends LitElement {
           },
         },
         {
-          name: this.hass.localize("ui.panel.config.bluetooth.scanners"),
+          name: localize("ui.panel.config.bluetooth.scanners"),
           symbol: "circle",
           itemStyle: {
             color: style.getPropertyValue("--cyan-color"),
           },
         },
         {
-          name: this.hass.localize("ui.panel.config.bluetooth.known_devices"),
+          name: localize("ui.panel.config.bluetooth.known_devices"),
           symbol: "circle",
           itemStyle: {
             color: style.getPropertyValue("--teal-color"),
           },
         },
         {
-          name: this.hass.localize("ui.panel.config.bluetooth.unknown_devices"),
+          name: localize("ui.panel.config.bluetooth.unknown_devices"),
           symbol: "circle",
           itemStyle: {
             color: style.getPropertyValue("--disabled-color"),
@@ -235,11 +256,10 @@ export class BluetoothNetworkVisualization extends LitElement {
       ];
       const links: NetworkLink[] = [];
       Object.values(scanners).forEach((scanner) => {
-        const scannerDevice = this._sourceDevices[scanner.source] as
-          | DeviceRegistryEntry
-          | undefined;
+        const scannerDevice = sourceDevices[scanner.source] as
+          DeviceRegistryEntry | undefined;
         const area = scannerDevice
-          ? getDeviceContext(scannerDevice, this.hass).area
+          ? getDeviceArea(scannerDevice, areas, devices)
           : undefined;
         nodes.push({
           id: scanner.source,
@@ -278,12 +298,9 @@ export class BluetoothNetworkVisualization extends LitElement {
           });
           return;
         }
-        const device = this._sourceDevices[node.address] as
-          | DeviceRegistryEntry
-          | undefined;
-        const area = device
-          ? getDeviceContext(device, this.hass).area
-          : undefined;
+        const device = sourceDevices[node.address] as
+          DeviceRegistryEntry | undefined;
+        const area = device ? getDeviceArea(device, areas, devices) : undefined;
         nodes.push({
           id: node.address,
           name: this._getBluetoothDeviceName(node.address),
@@ -330,42 +347,54 @@ export class BluetoothNetworkVisualization extends LitElement {
     return rssi > -33 ? 3 : rssi > -66 ? 2 : 1;
   }
 
-  private _tooltipFormatter = (params: TopLevelFormatterParams): string => {
+  private _tooltipFormatter = (params: TopLevelFormatterParams) => {
     const { dataType, data } = params as CallbackDataParams;
-    let tooltipText = "";
     if (dataType === "edge") {
       const { source, target, value } = data as any;
       const sourceName = this._getBluetoothDeviceName(source);
       const targetName = this._getBluetoothDeviceName(target);
-      tooltipText = `${sourceName} → ${targetName}`;
-      if (source !== CORE_SOURCE_ID) {
-        tooltipText += ` <b>${this.hass.localize("ui.panel.config.bluetooth.rssi")}:</b> ${value}`;
-      }
-    } else {
-      const { id: address } = data as any;
-      const name = this._getBluetoothDeviceName(address);
-      const btDevice = this._data.find((d) => d.address === address);
-      if (btDevice) {
-        tooltipText = `<b>${name}</b><br><b>${this.hass.localize("ui.panel.config.bluetooth.address")}:</b> ${address}<br><b>${this.hass.localize("ui.panel.config.bluetooth.rssi")}:</b> ${btDevice.rssi}<br><b>${this.hass.localize("ui.panel.config.bluetooth.source")}:</b> ${btDevice.source}<br><b>${this.hass.localize("ui.panel.config.bluetooth.updated")}:</b> ${relativeTime(new Date(btDevice.time * 1000), this.hass.locale)}`;
-        const device = this._sourceDevices[address];
-        if (device) {
-          const area = getDeviceContext(device, this.hass).area;
-          if (area) {
-            tooltipText += `<br><b>${this.hass.localize("ui.panel.config.bluetooth.area")}: </b>${area.name}`;
-          }
-        }
-      } else {
-        const device = this._sourceDevices[address];
-        if (device) {
-          tooltipText = `<b>${name}</b><br><b>${this.hass.localize("ui.panel.config.bluetooth.address")}:</b> ${address}`;
-          const area = getDeviceContext(device, this.hass).area;
-          if (area) {
-            tooltipText += `<br><b>${this.hass.localize("ui.panel.config.bluetooth.area")}: </b>${area.name}`;
-          }
-        }
-      }
+      return html`${sourceName} →
+      ${targetName}${
+        source !== CORE_SOURCE_ID
+          ? html` <b
+                >${this._i18n.localize("ui.panel.config.bluetooth.rssi")}:</b
+              >
+              ${value}`
+          : nothing
+      }`;
     }
-    return tooltipText;
+    const { id: address } = data as any;
+    const name = this._getBluetoothDeviceName(address);
+    const btDevice = this._data.find((d) => d.address === address);
+    const device = this._sourceDevices[address];
+    const area = device
+      ? getDeviceArea(device, this._areas, this._devices)
+      : undefined;
+    const areaLine = area
+      ? html`<br /><b
+            >${this._i18n.localize("ui.panel.config.bluetooth.area")}: </b
+          >${area.name}`
+      : nothing;
+    if (btDevice) {
+      return html`<b>${name}</b><br />
+        <b>${this._i18n.localize("ui.panel.config.bluetooth.address")}:</b>
+        ${address}<br />
+        <b>${this._i18n.localize("ui.panel.config.bluetooth.rssi")}:</b>
+        ${btDevice.rssi}<br />
+        <b>${this._i18n.localize("ui.panel.config.bluetooth.source")}:</b>
+        ${btDevice.source}<br />
+        <b>${this._i18n.localize("ui.panel.config.bluetooth.updated")}:</b>
+        ${relativeTime(
+          new Date(btDevice.time * 1000),
+          this._i18n.locale
+        )}${areaLine}`;
+    }
+    if (device) {
+      return html`<b>${name}</b><br />
+        <b>${this._i18n.localize("ui.panel.config.bluetooth.address")}:</b>
+        ${address}${areaLine}`;
+    }
+    return nothing;
   };
 
   private _handleChartClick(e: CustomEvent): void {

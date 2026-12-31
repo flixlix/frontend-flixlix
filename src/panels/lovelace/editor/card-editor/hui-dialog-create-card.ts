@@ -3,44 +3,34 @@ import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { cache } from "lit/directives/cache";
-import { classMap } from "lit/directives/class-map";
+import type { ConfigPath } from "../../../../common/util/config-path";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
+import { storage } from "../../../../common/decorators/storage";
 import { fireEvent } from "../../../../common/dom/fire_event";
-import "../../../../components/ha-button";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
+import "../../../../components/ha-dialog";
 import "../../../../components/ha-dialog-header";
-import "../../../../components/ha-dialog-footer";
+import "../../../../components/ha-paste-bar";
 import "../../../../components/ha-tab-group";
 import "../../../../components/ha-tab-group-tab";
-import "../../../../components/ha-dialog";
-import type { LovelaceSectionConfig } from "../../../../data/lovelace/config/section";
-import { isStrategySection } from "../../../../data/lovelace/config/section";
-import type { LovelaceViewConfig } from "../../../../data/lovelace/config/view";
+import type { LovelaceCardConfig } from "../../../../data/lovelace/config/card";
+import type {
+  LovelaceSectionConfig,
+  LovelaceSectionRawConfig,
+} from "../../../../data/lovelace/config/section";
+import type {
+  LovelaceViewConfig,
+  LovelaceViewRawConfig,
+} from "../../../../data/lovelace/config/view";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
 import { haStyleDialog } from "../../../../resources/styles";
 import type { HomeAssistant } from "../../../../types";
-import {
-  computeCards,
-  computeSection,
-} from "../../common/generate-lovelace-config";
-import { addCard } from "../config-util";
-import {
-  findLovelaceContainer,
-  parseLovelaceContainerPath,
-} from "../lovelace-path";
+import { addCardAtPath, getCardSectionConfig } from "../config-util";
+import { getAtPath, getParentPath, getPathTarget } from "../lovelace-path";
 import "./hui-card-picker";
-import "./hui-entity-picker-table";
+import "./hui-suggestion-picker";
 import type { CreateCardDialogParams } from "./show-create-card-dialog";
 import { showEditCardDialog } from "./show-edit-card-dialog";
-import { showSuggestCardDialog } from "./show-suggest-card-dialog";
-
-declare global {
-  interface HASSDomEvents {
-    "selected-changed": SelectedChangedEvent;
-  }
-}
-
-interface SelectedChangedEvent {
-  selectedEntities: string[];
-}
 
 @customElement("hui-dialog-create-card")
 export class HuiCreateDialogCard
@@ -49,19 +39,27 @@ export class HuiCreateDialogCard
 {
   @property({ attribute: false }) public hass!: HomeAssistant;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
   @state() private _params?: CreateCardDialogParams;
 
   @state() private _open = false;
 
   @state() private _containerConfig!:
-    | LovelaceViewConfig
-    | LovelaceSectionConfig;
+    LovelaceViewConfig | LovelaceSectionConfig;
 
-  @state() private _selectedEntities: string[] = [];
-
-  @state() private _currTab: "card" | "entity" = "card";
+  @state() private _currTab: "card" | "entity" = "entity";
 
   @state() private _narrow = false;
+
+  @state()
+  @storage({
+    key: "dashboardCardClipboard",
+    state: true,
+    subscribe: true,
+    storage: "sessionStorage",
+  })
+  private _clipboard?: LovelaceCardConfig;
 
   public async showDialog(params: CreateCardDialogParams): Promise<void> {
     this._params = params;
@@ -70,10 +68,13 @@ export class HuiCreateDialogCard
       "all and (max-width: 450px), all and (max-height: 500px)"
     ).matches;
 
-    const containerConfig = findLovelaceContainer(
-      params.lovelaceConfig,
-      params.path
-    );
+    const containerConfig = getAtPath<
+      LovelaceViewRawConfig | LovelaceSectionRawConfig
+    >(params.lovelaceConfig, this._containerPath(params.path));
+
+    if (!containerConfig) {
+      throw new Error("Container does not exist");
+    }
 
     if ("strategy" in containerConfig) {
       throw new Error("Can't edit strategy");
@@ -88,11 +89,17 @@ export class HuiCreateDialogCard
     return true;
   }
 
+  private _containerPath(path: ConfigPath): ConfigPath {
+    const parentPath = getParentPath(path);
+    return getPathTarget(path) === "slot"
+      ? getParentPath(parentPath)
+      : parentPath;
+  }
+
   private _dialogClosed(): void {
     this._open = false;
     this._params = undefined;
-    this._currTab = "card";
-    this._selectedEntities = [];
+    this._currTab = "entity";
     fireEvent(this, "dialog-closed", { dialog: this.localName });
   }
 
@@ -102,94 +109,89 @@ export class HuiCreateDialogCard
     }
 
     const title = this._containerConfig.title
-      ? this.hass!.localize(
-          "ui.panel.lovelace.editor.edit_card.pick_card_title",
-          { name: `"${this._containerConfig.title}"` }
-        )
-      : this.hass!.localize("ui.panel.lovelace.editor.edit_card.pick_card");
+      ? this._localize("ui.panel.lovelace.editor.edit_card.pick_card_title", {
+          name: `"${this._containerConfig.title}"`,
+        })
+      : this._localize("ui.panel.lovelace.editor.edit_card.pick_card");
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
+        .accessibleLabel=${title}
         flexcontent
         width="large"
         @keydown=${this._ignoreKeydown}
         @closed=${this._dialogClosed}
-        class=${classMap({ table: this._currTab === "entity" })}
       >
         <ha-dialog-header show-border slot="header">
           <ha-icon-button
             slot="navigationIcon"
             @click=${this._cancel}
-            .label=${this.hass.localize("ui.common.close")}
+            .label=${this._localize("ui.common.close")}
             .path=${mdiClose}
           ></ha-icon-button>
           <span slot="title">${title}</span>
 
-          ${!this._params.saveCard
-            ? html`
-                <ha-tab-group @wa-tab-show=${this._handleTabChanged}>
-                  <ha-tab-group-tab
-                    slot="nav"
-                    .active=${this._currTab === "card"}
-                    panel="card"
-                    ?autofocus=${this._narrow}
-                  >
-                    ${this.hass!.localize(
-                      "ui.panel.lovelace.editor.cardpicker.by_card"
-                    )}
-                  </ha-tab-group-tab>
-                  <ha-tab-group-tab
-                    slot="nav"
-                    .active=${this._currTab === "entity"}
-                    panel="entity"
-                    >${this.hass!.localize(
-                      "ui.panel.lovelace.editor.cardpicker.by_entity"
-                    )}</ha-tab-group-tab
-                  >
-                </ha-tab-group>
-              `
-            : nothing}
+          <ha-tab-group @wa-tab-show=${this._handleTabChanged}>
+            <ha-tab-group-tab
+              slot="nav"
+              .active=${this._currTab === "entity"}
+              panel="entity"
+              ?autofocus=${this._narrow}
+              >${this._localize(
+                "ui.panel.lovelace.editor.cardpicker.by_entity"
+              )}</ha-tab-group-tab
+            >
+            <ha-tab-group-tab
+              slot="nav"
+              .active=${this._currTab === "card"}
+              panel="card"
+            >
+              ${this._localize("ui.panel.lovelace.editor.cardpicker.by_card")}
+            </ha-tab-group-tab>
+          </ha-tab-group>
         </ha-dialog-header>
-        ${cache(
-          this._currTab === "card"
-            ? html`
-                <hui-card-picker
-                  ?autofocus=${!this._narrow}
-                  .suggestedCards=${this._params.suggestedCards}
-                  .lovelace=${this._params.lovelaceConfig}
-                  .hass=${this.hass}
-                  @config-changed=${this._handleCardPicked}
-                ></hui-card-picker>
-              `
-            : html`
-                <hui-entity-picker-table
-                  .hass=${this.hass}
-                  narrow
-                  @selected-changed=${this._handleSelectedChanged}
-                ></hui-entity-picker-table>
-              `
-        )}
-
-        <ha-dialog-footer slot="footer">
-          <ha-button
-            slot="secondaryAction"
-            appearance="plain"
-            @click=${this._cancel}
-          >
-            ${this.hass!.localize("ui.common.cancel")}
-          </ha-button>
-          ${this._selectedEntities.length
-            ? html`
-                <ha-button slot="primaryAction" @click=${this._suggestCards}>
-                  ${this.hass!.localize("ui.common.continue")}
-                </ha-button>
-              `
-            : ""}
-        </ha-dialog-footer>
+        <div class="body">
+          ${cache(
+            this._currTab === "entity"
+              ? html`
+                  <hui-suggestion-picker
+                    ?autofocus=${!this._narrow}
+                    .hass=${this.hass}
+                    .prioritizedCardTypes=${this._params.suggestedCards}
+                    @suggestion-picked=${this._handleSuggestionPicked}
+                    @browse-cards=${this._handleBrowseCards}
+                  >
+                    ${this._renderPasteBar()}
+                  </hui-suggestion-picker>
+                `
+              : html`
+                  <hui-card-picker
+                    ?autofocus=${!this._narrow}
+                    .suggestedCards=${this._params.suggestedCards}
+                    .lovelace=${this._params.lovelaceConfig}
+                    .hass=${this.hass}
+                    hide-clipboard
+                    @config-changed=${this._handleCardPicked}
+                  >
+                    ${this._renderPasteBar()}
+                  </hui-card-picker>
+                `
+          )}
+        </div>
       </ha-dialog>
     `;
+  }
+
+  private _renderPasteBar() {
+    if (!this._clipboard) {
+      return nothing;
+    }
+
+    return html`<ha-paste-bar
+      .label=${this._localize("ui.panel.lovelace.editor.cardpicker.paste_card")}
+      @paste-element=${this._paste}
+    ></ha-paste-bar>`;
   }
 
   private _ignoreKeydown(ev: KeyboardEvent) {
@@ -200,17 +202,50 @@ export class HuiCreateDialogCard
     return [
       haStyleDialog,
       css`
+        :host {
+          --dialog-safe-area-inset-bottom: var(--safe-area-inset-bottom, 0px);
+        }
+
         ha-dialog {
           --dialog-content-padding: 0;
           --dialog-z-index: 6;
         }
 
-        ha-dialog.table {
-          --dialog-content-padding: 0;
+        @media (min-width: 451px) and (min-height: 501px) {
+          ha-dialog {
+            --ha-dialog-min-height: min(900px, 80vh);
+            --ha-dialog-max-height: var(--ha-dialog-min-height);
+          }
         }
 
         ha-dialog::part(body) {
           overflow: hidden;
+        }
+        @media all and (max-width: 450px), all and (max-height: 500px) {
+          ha-dialog {
+            --safe-area-inset-bottom: 0px;
+          }
+          ha-paste-bar {
+            padding-bottom: max(
+              var(--dialog-safe-area-inset-bottom),
+              var(--ha-space-3)
+            );
+          }
+          hui-card-picker:not(:has(> ha-paste-bar)) {
+            --ha-card-picker-content-padding-bottom: var(
+              --dialog-safe-area-inset-bottom
+            );
+          }
+          hui-suggestion-picker {
+            --ha-suggestion-picker-main-padding-bottom: var(
+              --dialog-safe-area-inset-bottom
+            );
+          }
+          hui-suggestion-picker:not(:has(> ha-paste-bar)) {
+            --ha-suggestion-picker-tree-padding-bottom: var(
+              --dialog-safe-area-inset-bottom
+            );
+          }
         }
 
         ha-tab-group-tab {
@@ -220,30 +255,34 @@ export class HuiCreateDialogCard
           width: 100%;
           justify-content: center;
         }
-        hui-card-picker {
+        .body {
           display: flex;
           flex-direction: column;
+          flex: 1;
           min-height: 0;
         }
-
         hui-card-picker,
-        hui-entity-picker-table {
-          height: calc(100vh - 198px);
-        }
-
-        hui-entity-picker-table {
-          display: block;
-          --mdc-shape-small: 0;
-        }
-
-        @media all and (max-width: 450px), all and (max-height: 500px) {
-          hui-card-picker,
-          hui-entity-picker-table {
-            height: calc(100vh - 158px);
-          }
+        hui-suggestion-picker {
+          flex: 1;
+          min-height: 0;
         }
       `,
     ];
+  }
+
+  private _handleBrowseCards(): void {
+    this._currTab = "card";
+  }
+
+  private async _handleSuggestionPicked(
+    ev: CustomEvent<{ config: LovelaceCardConfig }>
+  ): Promise<void> {
+    const config = ev.detail.config;
+    const lovelaceConfig = this._params!.lovelaceConfig;
+    const path = this._params!.path;
+    const saveConfig = this._params!.saveConfig;
+    await saveConfig(addCardAtPath(lovelaceConfig, path, config));
+    this.closeDialog();
   }
 
   private _handleCardPicked(ev) {
@@ -256,34 +295,25 @@ export class HuiCreateDialogCard
       }
     }
 
-    if (this._params!.saveCard) {
-      showEditCardDialog(this, {
-        lovelaceConfig: this._params!.lovelaceConfig,
-        saveCardConfig: this._params!.saveCard,
-        cardConfig: config,
-        isNew: true,
-      });
-      this.closeDialog();
-      return;
-    }
+    this._editNewCard(config);
+  }
 
+  private _paste() {
+    this._editNewCard(this._clipboard!);
+  }
+
+  private _editNewCard(config: LovelaceCardConfig) {
     const lovelaceConfig = this._params!.lovelaceConfig;
-    const containerPath = this._params!.path;
+    const path = this._params!.path;
     const saveConfig = this._params!.saveConfig;
-
-    const sectionConfig =
-      containerPath.length === 2
-        ? findLovelaceContainer(lovelaceConfig, containerPath)
-        : undefined;
 
     showEditCardDialog(this, {
       lovelaceConfig,
       saveCardConfig: async (newCardConfig) => {
-        const newConfig = addCard(lovelaceConfig, containerPath, newCardConfig);
-        await saveConfig(newConfig);
+        await saveConfig(addCardAtPath(lovelaceConfig, path, newCardConfig));
       },
       cardConfig: config,
-      sectionConfig,
+      sectionConfig: getCardSectionConfig(lovelaceConfig, path),
       isNew: true,
     });
 
@@ -295,58 +325,13 @@ export class HuiCreateDialogCard
     if (newTab === this._currTab) {
       return;
     }
-
     this._currTab = newTab;
-    this._selectedEntities = [];
-  }
-
-  private _handleSelectedChanged(ev: CustomEvent): void {
-    this._selectedEntities = ev.detail.selectedEntities;
   }
 
   private _cancel(ev?: Event) {
     if (ev) {
       ev.stopPropagation();
     }
-    this.closeDialog();
-  }
-
-  private _suggestCards(): void {
-    const cardConfig = computeCards(this.hass, this._selectedEntities, {});
-
-    let sectionOptions: Partial<LovelaceSectionConfig> = {};
-
-    const { viewIndex, sectionIndex } = parseLovelaceContainerPath(
-      this._params!.path
-    );
-    const isSection = sectionIndex !== undefined;
-
-    // If we are in a section, we want to keep the section options for the preview
-    if (isSection) {
-      const containerConfig = findLovelaceContainer(
-        this._params!.lovelaceConfig!,
-        [viewIndex, sectionIndex]
-      );
-      if (!isStrategySection(containerConfig)) {
-        const { cards, title, ...rest } = containerConfig;
-        sectionOptions = rest;
-      }
-    }
-
-    const sectionConfig = computeSection(
-      this._selectedEntities,
-      sectionOptions
-    );
-
-    showSuggestCardDialog(this, {
-      lovelaceConfig: this._params!.lovelaceConfig,
-      saveConfig: this._params!.saveConfig,
-      path: this._params!.path as [number],
-      entities: this._selectedEntities,
-      cardConfig,
-      sectionConfig,
-    });
-
     this.closeDialog();
   }
 }

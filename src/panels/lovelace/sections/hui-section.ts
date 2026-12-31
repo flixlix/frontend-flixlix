@@ -1,30 +1,34 @@
-import deepClone from "deep-clone-simple";
 import type { PropertyValues } from "lit";
 import { ReactiveElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import { storage } from "../../../common/decorators/storage";
+import { consume } from "../../../common/decorators/consume";
+import type { ConfigPath } from "../../../common/util/config-path";
 import { deepEqual } from "../../../common/util/deep-equal";
+import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
 import { fireEvent } from "../../../common/dom/fire_event";
+import { debounce } from "../../../common/util/debounce";
 import "../../../components/ha-svg-icon";
+import { uiContext } from "../../../data/context";
 import type { LovelaceSectionElement } from "../../../data/lovelace";
+import type { LovelaceBadgeConfig } from "../../../data/lovelace/config/badge";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
 import type {
   LovelaceSectionConfig,
   LovelaceSectionRawConfig,
 } from "../../../data/lovelace/config/section";
 import { isStrategySection } from "../../../data/lovelace/config/section";
+import { isCustomType } from "../../../data/lovelace_custom_cards";
+import type { Themes } from "../../../data/ws-themes";
+import { LegacyHassStatesController } from "../../../state/legacy-hass-states";
 import type { HomeAssistant } from "../../../types";
 import { ConditionalListenerMixin } from "../../../mixins/conditional-listener-mixin";
+import "../badges/hui-badge";
+import type { HuiBadge } from "../badges/hui-badge";
 import "../cards/hui-card";
 import type { HuiCard } from "../cards/hui-card";
-import { checkConditionsMet } from "../common/validate-condition";
 import { createSectionElement } from "../create-element/create-section-element";
-import { showCreateCardDialog } from "../editor/card-editor/show-create-card-dialog";
-import { showEditCardDialog } from "../editor/card-editor/show-edit-card-dialog";
-import { addCard, replaceCard } from "../editor/config-util";
-import { performDeleteCard } from "../editor/delete-card";
-import { parseLovelaceCardPath } from "../editor/lovelace-path";
 import { generateLovelaceSectionStrategy } from "../strategies/get-strategy";
+import { StrategyDependenciesController } from "../strategies/strategy-dependencies-controller";
 import type { Lovelace } from "../types";
 import { DEFAULT_SECTION_LAYOUT } from "./const";
 
@@ -38,7 +42,33 @@ declare global {
 export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
   ReactiveElement
 ) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass!: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant) {
+    const oldHass = this._hass;
+    this._hass = hass;
+    if (this._layoutElement) {
+      this._cards.forEach((element) => {
+        element.hass = hass;
+      });
+      this._badges.forEach((element) => {
+        element.hass = hass;
+      });
+      this._sections.forEach((element) => {
+        element.hass = hass;
+      });
+      this._layoutElement.hass = this._legacyHassStates.apply(hass);
+      this._updateVisibility();
+    }
+    if (oldHass && hass) {
+      this._strategyDependencies.hassUpdated(oldHass, hass);
+    }
+  }
 
   @property({ attribute: false }) public config!: LovelaceSectionRawConfig;
 
@@ -49,23 +79,34 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
   @property({ type: Boolean, attribute: "import-only" })
   public importOnly = false;
 
-  @property({ type: Number }) public index!: number;
+  @property({ attribute: false }) public insideStrategy = false;
 
-  @property({ attribute: false }) public viewIndex!: number;
+  @property({ attribute: false }) public path!: ConfigPath;
 
   @state() private _cards: HuiCard[] = [];
+
+  @state() private _badges: HuiBadge[] = [];
+
+  @state() private _sections: HuiSection[] = [];
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes!: Themes;
 
   private _layoutElementType?: string;
 
   private _layoutElement?: LovelaceSectionElement;
 
-  @storage({
-    key: "dashboardCardClipboard",
-    state: false,
-    subscribe: false,
-    storage: "sessionStorage",
-  })
-  protected _clipboard?: LovelaceCardConfig;
+  private _legacyHassStates = new LegacyHassStatesController(this, {
+    getHass: () => this._hass,
+    onHass: (hass) => {
+      this._layoutElement!.hass = hass;
+    },
+  });
 
   private _createCardElement(cardConfig: LovelaceCardConfig) {
     const element = document.createElement("hui-card");
@@ -80,11 +121,47 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
     return element;
   }
 
+  private _createBadgeElement(badgeConfig: LovelaceBadgeConfig) {
+    const element = document.createElement("hui-badge");
+    element.hass = this.hass;
+    element.preview = this.preview;
+    element.config = badgeConfig;
+    element.addEventListener("badge-updated", (ev: Event) => {
+      ev.stopPropagation();
+      this._badges = [...this._badges];
+    });
+    element.load();
+    return element;
+  }
+
+  private _createSectionElement(
+    sectionConfig: LovelaceSectionRawConfig,
+    index: number,
+    insideStrategy: boolean
+  ) {
+    const element = document.createElement("hui-section");
+    element.hass = this.hass;
+    element.lovelace = this.lovelace;
+    element.preview = this.preview;
+    element.importOnly = this.importOnly;
+    element.insideStrategy = insideStrategy;
+    element.config = sectionConfig;
+    if (this.path) {
+      element.path = [...this.path, "sections", index];
+    }
+    return element;
+  }
+
   protected createRenderRoot() {
     return this;
   }
 
-  public willUpdate(changedProperties: PropertyValues<typeof this>): void {
+  private _strategyDependencies = new StrategyDependenciesController(this, {
+    getHass: () => this._hass,
+    onRegenerate: () => this._debounceRefreshConfig(),
+  });
+
+  public willUpdate(changedProperties: PropertyValues<this>): void {
     super.willUpdate(changedProperties);
 
     /*
@@ -92,7 +169,7 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
        - initialization: create layout element, populate
        - config changed to section with same layout element
        - config changed to section with different layout element
-       - forwarded properties hass/narrow/lovelace/cards change
+       - forwarded properties narrow/lovelace/cards change
           - cards change if one is rebuild when it was loaded later
           - lovelace changes if edit mode is enabled or config has changed
     */
@@ -104,54 +181,119 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
       changedProperties.has("config") &&
       (!oldConfig || this.config !== oldConfig)
     ) {
+      if (isStrategySection(this.config)) {
+        this._strategyDependencies.setStrategy("section", this.config.strategy);
+      } else {
+        this._strategyDependencies.clear();
+      }
       this._initializeConfig();
     }
   }
 
+  private _debounceRefreshConfig = debounce(
+    () => this._initializeConfig(),
+    200
+  );
+
   public disconnectedCallback() {
     super.disconnectedCallback();
+    this.removeEventListener(
+      "card-visibility-changed",
+      this._contentVisibilityChanged
+    );
+    this.removeEventListener(
+      "badge-visibility-changed",
+      this._contentVisibilityChanged
+    );
+    this.removeEventListener(
+      "section-visibility-changed",
+      this._sectionVisibilityChanged
+    );
   }
 
   public connectedCallback() {
     super.connectedCallback();
     this._updateVisibility();
+    this.addEventListener(
+      "card-visibility-changed",
+      this._contentVisibilityChanged
+    );
+    this.addEventListener(
+      "badge-visibility-changed",
+      this._contentVisibilityChanged
+    );
+    this.addEventListener(
+      "section-visibility-changed",
+      this._sectionVisibilityChanged
+    );
+    // Reapply theme on reconnect (e.g., after navigating away and back)
+    if (this._themes && this._config?.theme) {
+      applyThemesOnElement(this, this._themes, this._config.theme);
+    }
   }
 
-  protected update(changedProperties) {
+  protected update(changedProperties: PropertyValues) {
     super.update(changedProperties);
 
     // If no layout element, we're still creating one
     if (this._layoutElement) {
       // Config has not changed. Just props
-      if (changedProperties.has("hass")) {
-        this._cards.forEach((element) => {
-          element.hass = this.hass;
-        });
-        this._layoutElement.hass = this.hass;
+      if (changedProperties.has("_themes")) {
+        applyThemesOnElement(this, this._themes, this._config?.theme);
       }
       if (changedProperties.has("lovelace")) {
         this._layoutElement.lovelace = this.lovelace;
+        this._sections.forEach((element) => {
+          element.lovelace = this.lovelace;
+        });
       }
       if (changedProperties.has("preview")) {
         this._layoutElement.preview = this.preview;
         this._cards.forEach((element) => {
           element.preview = this.preview;
         });
+        this._badges.forEach((element) => {
+          element.preview = this.preview;
+        });
+        this._sections.forEach((element) => {
+          element.preview = this.preview;
+        });
       }
       if (changedProperties.has("importOnly")) {
         this._layoutElement.importOnly = this.importOnly;
+        this._sections.forEach((element) => {
+          element.importOnly = this.importOnly;
+        });
+      }
+      if (changedProperties.has("path")) {
+        this._layoutElement.path = this.path;
+        this._sections.forEach((element, index) => {
+          element.path = [...this.path, "sections", index];
+        });
       }
       if (changedProperties.has("_cards")) {
         this._layoutElement.cards = this._cards;
       }
-      if (changedProperties.has("hass") || changedProperties.has("preview")) {
+      if (changedProperties.has("_badges")) {
+        this._layoutElement.badges = this._badges;
+      }
+      if (changedProperties.has("_sections")) {
+        this._layoutElement.sections = this._sections;
+      }
+      if (
+        changedProperties.has("preview") ||
+        changedProperties.has("_cards") ||
+        changedProperties.has("_badges") ||
+        changedProperties.has("_sections")
+      ) {
         this._updateVisibility();
       }
     }
   }
 
   private async _initializeConfig() {
-    let sectionConfig = { ...this.config };
+    const config = this.config;
+    let sectionConfig = { ...config };
     let isStrategy = false;
 
     if (isStrategySection(sectionConfig)) {
@@ -160,6 +302,9 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
         sectionConfig,
         this.hass!
       );
+      if (config !== this.config) {
+        return;
+      }
     }
 
     sectionConfig = {
@@ -172,6 +317,11 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
     }
 
     this._config = sectionConfig;
+    // `_config` isn't reactive; strategy sections assign it after the last
+    // update, so re-feed visibility now.
+    this.setupConditionalListeners();
+    // Apply theme now that config is set (after potential strategy await)
+    applyThemesOnElement(this, this._themes, this._config.theme);
 
     // Create a new layout element if necessary.
     let addLayoutElement = false;
@@ -182,15 +332,22 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
     ) {
       addLayoutElement = true;
       this._createLayoutElement(this._config);
+    } else {
+      this._layoutElement.setConfig(sectionConfig);
     }
 
+    const fromStrategy = isStrategy || this.insideStrategy;
+
     this._createCards(sectionConfig);
-    this._layoutElement!.isStrategy = isStrategy;
-    this._layoutElement!.hass = this.hass;
+    this._createBadges(sectionConfig);
+    this._createSections(sectionConfig, fromStrategy);
+    this._layoutElement!.isStrategy = fromStrategy;
+    this._layoutElement!.hass = this._legacyHassStates.apply(this.hass);
     this._layoutElement!.lovelace = this.lovelace;
-    this._layoutElement!.index = this.index;
-    this._layoutElement!.viewIndex = this.viewIndex;
+    this._layoutElement!.path = this.path;
     this._layoutElement!.cards = this._cards;
+    this._layoutElement!.badges = this._badges;
+    this._layoutElement!.sections = this._sections;
 
     if (addLayoutElement) {
       while (this.lastChild) {
@@ -199,6 +356,16 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
       this._updateVisibility();
     }
   }
+
+  private _contentVisibilityChanged = () => {
+    this._updateVisibility();
+  };
+
+  private _sectionVisibilityChanged = (ev: Event) => {
+    if (ev.target !== this) {
+      this._updateVisibility();
+    }
+  };
 
   protected _updateVisibility(conditionsMet?: boolean) {
     if (!this._layoutElement || !this._config) {
@@ -215,12 +382,19 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
       return;
     }
 
-    const visible =
-      conditionsMet ??
-      (!this._config.visibility ||
-        checkConditionsMet(this._config.visibility, this.hass));
+    const visible = conditionsMet ?? this._conditionsVisible();
 
-    this._setElementVisibility(visible);
+    if (!visible) {
+      this._setElementVisibility(false);
+      return;
+    }
+
+    // Hide section when all its content is conditionally hidden
+    const content = [...this._cards, ...this._badges, ...this._sections];
+    const allContentHidden =
+      content.length > 0 && content.every((element) => element.hidden);
+
+    this._setElementVisibility(!allContentHidden);
   }
 
   private _setElementVisibility(visible: boolean) {
@@ -232,9 +406,9 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
       fireEvent(this, "section-visibility-changed", { value: visible });
     }
 
-    if (!visible && this._layoutElement.parentElement) {
-      this.removeChild(this._layoutElement);
-    } else if (visible && !this._layoutElement.parentElement) {
+    // Always keep layout element connected so cards can still update
+    // their visibility and bubble events back to the section.
+    if (!this._layoutElement.parentElement) {
       this.appendChild(this._layoutElement);
     }
   }
@@ -244,81 +418,7 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
       config
     ) as LovelaceSectionElement;
     this._layoutElementType = config.type;
-    this._layoutElement.addEventListener("ll-create-card", (ev) => {
-      ev.stopPropagation();
-      if (!this.lovelace) return;
-      showCreateCardDialog(this, {
-        lovelaceConfig: this.lovelace.config,
-        saveConfig: this.lovelace.saveConfig,
-        path: [this.viewIndex, this.index],
-        suggestedCards: ev.detail?.suggested,
-      });
-    });
-    this._layoutElement.addEventListener("ll-edit-card", (ev) => {
-      ev.stopPropagation();
-      if (!this.lovelace) return;
-      const { cardIndex } = parseLovelaceCardPath(ev.detail.path);
-      const sectionConfig = this.config;
-      if (isStrategySection(sectionConfig)) {
-        return;
-      }
-      const cardConfig = sectionConfig.cards![cardIndex];
-      showEditCardDialog(this, {
-        lovelaceConfig: this.lovelace.config,
-        saveCardConfig: async (newCardConfig) => {
-          const newConfig = replaceCard(
-            this.lovelace!.config,
-            [this.viewIndex, this.index, cardIndex],
-            newCardConfig
-          );
-          await this.lovelace!.saveConfig(newConfig);
-        },
-        sectionConfig,
-        cardConfig,
-      });
-    });
-    this._layoutElement.addEventListener("ll-delete-card", (ev) => {
-      ev.stopPropagation();
-      if (!this.lovelace) return;
-      performDeleteCard(this.hass, this.lovelace, ev.detail);
-    });
-    this._layoutElement.addEventListener("ll-duplicate-card", (ev) => {
-      ev.stopPropagation();
-      if (!this.lovelace) return;
-      const { cardIndex } = parseLovelaceCardPath(ev.detail.path);
-      const sectionConfig = this.config;
-      if (isStrategySection(sectionConfig)) {
-        return;
-      }
-      const cardConfig = sectionConfig.cards![cardIndex];
-
-      showEditCardDialog(this, {
-        lovelaceConfig: this.lovelace!.config,
-        saveCardConfig: async (newCardConfig) => {
-          const newConfig = addCard(
-            this.lovelace!.config,
-            [this.viewIndex, this.index],
-            newCardConfig
-          );
-          await this.lovelace!.saveConfig(newConfig);
-        },
-        cardConfig,
-        sectionConfig,
-        isNew: true,
-      });
-    });
-    this._layoutElement.addEventListener("ll-copy-card", (ev) => {
-      ev.stopPropagation();
-      if (!this.lovelace) return;
-      const { cardIndex } = parseLovelaceCardPath(ev.detail.path);
-      const sectionConfig = this.config;
-
-      if (isStrategySection(sectionConfig)) {
-        return;
-      }
-      const cardConfig = sectionConfig.cards![cardIndex];
-      this._clipboard = deepClone(cardConfig);
-    });
+    this._legacyHassStates.setActive(isCustomType(config.type ?? ""));
   }
 
   private _createCards(config: LovelaceSectionConfig): void {
@@ -329,6 +429,31 @@ export class HuiSection extends ConditionalListenerMixin<LovelaceSectionConfig>(
 
     this._cards = config.cards.map((cardConfig) =>
       this._createCardElement(cardConfig)
+    );
+  }
+
+  private _createBadges(config: LovelaceSectionConfig): void {
+    if (!config || !config.badges || !Array.isArray(config.badges)) {
+      this._badges = [];
+      return;
+    }
+
+    this._badges = config.badges.map((badgeConfig) =>
+      this._createBadgeElement(badgeConfig)
+    );
+  }
+
+  private _createSections(
+    config: LovelaceSectionConfig,
+    insideStrategy: boolean
+  ): void {
+    if (!config || !config.sections || !Array.isArray(config.sections)) {
+      this._sections = [];
+      return;
+    }
+
+    this._sections = config.sections.map((sectionConfig, index) =>
+      this._createSectionElement(sectionConfig, index, insideStrategy)
     );
   }
 }

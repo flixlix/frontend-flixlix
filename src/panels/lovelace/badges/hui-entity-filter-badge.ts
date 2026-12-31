@@ -1,13 +1,27 @@
 import type { PropertyValues } from "lit";
 import { ReactiveElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import type { HomeAssistant } from "../../../types";
+import type { ConditionStateReads } from "../../../common/condition/extract";
+import { ConditionStateReadsController } from "../../../common/condition/subscribe-state-reads";
+import { consume } from "../../../common/decorators/consume";
+import {
+  configContext,
+  internationalizationContext,
+  registriesContext,
+} from "../../../data/context";
+import type {
+  HomeAssistant,
+  HomeAssistantConfig,
+  HomeAssistantInternationalization,
+  HomeAssistantRegistries,
+} from "../../../types";
+import { computeEntityFilterStateReads } from "../common/compute-entity-filter-entity-ids";
 import { evaluateStateFilter } from "../common/evaluate-filter";
 import { processConfigEntities } from "../common/process-config-entities";
+import type { ConditionHass } from "../common/validate-condition";
 import {
   addEntityToCondition,
   checkConditionsMet,
-  extractConditionEntityIds,
 } from "../common/validate-condition";
 import type { EntityFilterEntityConfig } from "../entity-rows/types";
 import type { LovelaceBadge } from "../types";
@@ -22,11 +36,43 @@ export class HuiEntityFilterBadge
 {
   @property({ attribute: false }) public preview = false;
 
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    this._elements?.forEach((element) => {
+      element.hass = hass;
+    });
+  }
 
   @state() private _config?: EntityFilterBadgeConfig;
 
+  private _stateReads?: ConditionStateReads;
+
+  private _statesController = new ConditionStateReadsController(
+    this,
+    () => this._stateReads
+  );
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig?: HomeAssistantConfig;
+
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries?: HomeAssistantRegistries;
+
   private _elements?: HuiBadge[];
+
+  private _placeholderBadge?: HTMLElement;
 
   private _configEntities?: EntityFilterEntityConfig[];
 
@@ -56,8 +102,13 @@ export class HuiEntityFilterBadge
       this.removeChild(this.lastChild);
     }
     this._elements = undefined;
+    this._placeholderBadge = undefined;
 
     this._configEntities = processConfigEntities(config.entities);
+    this._stateReads = computeEntityFilterStateReads(
+      this._configEntities,
+      config.conditions
+    );
     this._oldEntities = undefined;
     this._config = config;
   }
@@ -66,33 +117,31 @@ export class HuiEntityFilterBadge
     return this;
   }
 
-  protected shouldUpdate(changedProperties: PropertyValues): boolean {
-    if (
-      changedProperties.has("_config") ||
-      (changedProperties.has("hass") &&
-        this._haveEntitiesChanged(
-          changedProperties.get("hass") as HomeAssistant | undefined
-        ))
-    ) {
-      return true;
-    }
-    return false;
-  }
-
-  protected update(changedProperties: PropertyValues) {
+  protected update(changedProperties: PropertyValues<this>) {
     super.update(changedProperties);
-    if (!this.hass || !this._configEntities) {
+    if (
+      !this._statesController.hub?.ready ||
+      !this._i18n ||
+      !this._hassConfig ||
+      !this._config ||
+      !this._configEntities
+    ) {
       return;
     }
 
-    if (this._elements) {
-      for (const element of this._elements) {
-        element.hass = this.hass;
-      }
-    }
+    const states = this._statesController.hub.states;
+    const conditionHass: ConditionHass = {
+      states,
+      user: this._hassConfig.user,
+      locale: this._i18n.locale,
+      config: this._hassConfig.config,
+      entities: this._registries?.entities ?? {},
+      devices: this._registries?.devices ?? {},
+      areas: this._registries?.areas ?? {},
+    };
 
     const entitiesList = this._configEntities.filter((entityConf) => {
-      const stateObj = this.hass.states[entityConf.entity];
+      const stateObj = states.get(entityConf.entity);
       if (!stateObj) return false;
 
       const conditions = entityConf.conditions ?? this._config!.conditions;
@@ -100,7 +149,7 @@ export class HuiEntityFilterBadge
         const conditionWithEntity = conditions.map((condition) =>
           addEntityToCondition(condition, entityConf.entity)
         );
-        return checkConditionsMet(conditionWithEntity, this.hass!);
+        return checkConditionsMet(conditionWithEntity, conditionHass, {});
       }
 
       const filters = entityConf.state_filter ?? this._config!.state_filter;
@@ -112,33 +161,42 @@ export class HuiEntityFilterBadge
     });
 
     if (entitiesList.length === 0) {
-      this.style.display = "none";
       this._oldEntities = entitiesList;
-      return;
-    }
 
-    const isSame =
-      this._oldEntities &&
-      entitiesList.length === this._oldEntities.length &&
-      entitiesList.every((entity, idx) => entity === this._oldEntities![idx]);
-
-    if (!isSame) {
-      this._elements = [];
-      for (const badgeConfig of entitiesList) {
-        const element = document.createElement("hui-badge");
-        element.hass = this.hass;
-        element.preview = this.preview;
-        element.config = {
-          type: "entity",
-          ...badgeConfig,
-        };
-        element.load();
-        this._elements.push(element);
+      if (!this.preview) {
+        this._placeholderBadge = undefined;
+        this.style.display = "none";
+        return;
       }
-      this._oldEntities = entitiesList;
+
+      this._placeholderBadge ??= document.createElement("ha-badge");
+    } else {
+      this._placeholderBadge = undefined;
+
+      const isSame =
+        !changedProperties.has("preview") &&
+        this._oldEntities &&
+        entitiesList.length === this._oldEntities.length &&
+        entitiesList.every((entity, idx) => entity === this._oldEntities![idx]);
+
+      if (!isSame) {
+        this._elements = [];
+        for (const badgeConfig of entitiesList) {
+          const element = document.createElement("hui-badge");
+          element.hass = this._hass;
+          element.preview = this.preview;
+          element.config = {
+            type: "entity",
+            ...badgeConfig,
+          };
+          element.load();
+          this._elements.push(element);
+        }
+        this._oldEntities = entitiesList;
+      }
     }
 
-    if (!this._elements) {
+    if (!this._elements && !this._placeholderBadge) {
       return;
     }
 
@@ -146,48 +204,18 @@ export class HuiEntityFilterBadge
       this.removeChild(this.lastChild);
     }
 
-    for (const element of this._elements) {
-      this.appendChild(element);
+    if (this._placeholderBadge) {
+      this.appendChild(this._placeholderBadge);
+    } else {
+      for (const element of this._elements!) {
+        this.appendChild(element);
+      }
     }
 
     this.style.display = "flex";
     this.style.flexWrap = "wrap";
     this.style.justifyContent = "center";
     this.style.gap = "8px";
-  }
-
-  private _haveEntitiesChanged(oldHass?: HomeAssistant): boolean {
-    if (!oldHass) {
-      return true;
-    }
-
-    if (!this._oldEntities || this.hass.localize !== oldHass.localize) {
-      return true;
-    }
-
-    for (const config of this._configEntities!) {
-      if (this.hass.states[config.entity] !== oldHass.states[config.entity]) {
-        return true;
-      }
-      if (config.conditions) {
-        const entityIds = extractConditionEntityIds(config.conditions);
-        for (const entityId of entityIds) {
-          if (this.hass.states[entityId] !== oldHass.states[entityId]) {
-            return true;
-          }
-        }
-      }
-    }
-
-    if (this._config?.conditions) {
-      const entityIds = extractConditionEntityIds(this._config?.conditions);
-      for (const entityId of entityIds) {
-        if (this.hass.states[entityId] !== oldHass.states[entityId]) {
-          return true;
-        }
-      }
-    }
-    return false;
   }
 }
 

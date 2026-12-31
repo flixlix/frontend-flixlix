@@ -1,23 +1,38 @@
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
+import type { HASSDomTargetEvent } from "../../common/dom/fire_event";
 import "../../components/ha-dialog";
 import "../../components/ha-dialog-footer";
-import "../../components/ha-formfield";
 import "../../components/ha-switch";
 import "../../components/ha-button";
 import type { HaSwitch } from "../../components/ha-switch";
 import type { ConfigEntryMutableParams } from "../../data/config_entries";
 import { updateConfigEntry } from "../../data/config_entries";
+import { apiContext } from "../../data/context";
+import { DirtyStateProviderMixin } from "../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../resources/styles";
-import type { HomeAssistant } from "../../types";
 import { showAlertDialog } from "../generic/show-dialog-box";
 import type { ConfigEntrySystemOptionsDialogParams } from "./show-dialog-config-entry-system-options";
 
+interface SystemOptionsState {
+  disableNewEntities: boolean;
+  disablePolling: boolean;
+}
+
 @customElement("dialog-config-entry-system-options")
-class DialogConfigEntrySystemOptions extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogConfigEntrySystemOptions extends DirtyStateProviderMixin<SystemOptionsState>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _disableNewEntities!: boolean;
 
@@ -38,6 +53,13 @@ class DialogConfigEntrySystemOptions extends LitElement {
     this._error = undefined;
     this._disableNewEntities = params.entry.pref_disable_new_entities;
     this._disablePolling = params.entry.pref_disable_polling;
+    this._initDirtyTracking(
+      { type: "shallow" },
+      {
+        disableNewEntities: this._disableNewEntities,
+        disablePolling: this._disablePolling,
+      }
+    );
     this._open = true;
   }
 
@@ -58,71 +80,63 @@ class DialogConfigEntrySystemOptions extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           "ui.dialogs.config_entry_system_options.title",
           {
             integration:
-              this.hass.localize(
-                `component.${this._params.entry.domain}.title`
-              ) || this._params.entry.domain,
+              this._localize(`component.${this._params.entry.domain}.title`) ||
+              this._params.entry.domain,
           }
         )}
-        prevent-scrim-close
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
         ${this._error ? html` <div class="error">${this._error}</div> ` : ""}
-        <ha-formfield
-          .label=${html`<p>
-              ${this.hass.localize(
-                "ui.dialogs.config_entry_system_options.enable_new_entities_label"
-              )}
-            </p>
-            <p class="secondary">
-              ${this.hass.localize(
-                "ui.dialogs.config_entry_system_options.enable_new_entities_description",
-                {
-                  integration:
-                    this.hass.localize(
-                      `component.${this._params.entry.domain}.title`
-                    ) || this._params.entry.domain,
-                }
-              )}
-            </p>`}
+        <ha-switch
+          autofocus
+          .checked=${!this._disableNewEntities}
+          @change=${this._disableNewEntitiesChanged}
+          .disabled=${this._submitting}
+          ><p>
+            ${this._localize(
+              "ui.dialogs.config_entry_system_options.enable_new_entities_label"
+            )}
+          </p>
+          <p class="secondary">
+            ${this._localize(
+              "ui.dialogs.config_entry_system_options.enable_new_entities_description",
+              {
+                integration:
+                  this._localize(
+                    `component.${this._params.entry.domain}.title`
+                  ) || this._params.entry.domain,
+              }
+            )}
+          </p></ha-switch
         >
-          <ha-switch
-            autofocus
-            .checked=${!this._disableNewEntities}
-            @change=${this._disableNewEntitiesChanged}
-            .disabled=${this._submitting}
-          ></ha-switch>
-        </ha-formfield>
 
-        <ha-formfield
-          .label=${html`<p>
-              ${this.hass.localize(
-                "ui.dialogs.config_entry_system_options.enable_polling_label"
-              )}
-            </p>
-            <p class="secondary">
-              ${this.hass.localize(
-                "ui.dialogs.config_entry_system_options.enable_polling_description",
-                {
-                  integration:
-                    this.hass.localize(
-                      `component.${this._params.entry.domain}.title`
-                    ) || this._params.entry.domain,
-                }
-              )}
-            </p>`}
+        <ha-switch
+          .checked=${!this._disablePolling}
+          @change=${this._disablePollingChanged}
+          .disabled=${this._submitting}
+          ><p>
+            ${this._localize(
+              "ui.dialogs.config_entry_system_options.enable_polling_label"
+            )}
+          </p>
+          <p class="secondary">
+            ${this._localize(
+              "ui.dialogs.config_entry_system_options.enable_polling_description",
+              {
+                integration:
+                  this._localize(
+                    `component.${this._params.entry.domain}.title`
+                  ) || this._params.entry.domain,
+              }
+            )}
+          </p></ha-switch
         >
-          <ha-switch
-            .checked=${!this._disablePolling}
-            @change=${this._disablePollingChanged}
-            .disabled=${this._submitting}
-          ></ha-switch>
-        </ha-formfield>
 
         <ha-dialog-footer slot="footer">
           <ha-button
@@ -131,30 +145,36 @@ class DialogConfigEntrySystemOptions extends LitElement {
             @click=${this.closeDialog}
             .disabled=${this._submitting}
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._updateEntry}
-            .disabled=${this._submitting}
+            .disabled=${this._submitting || !this.isDirtyState}
           >
-            ${this.hass.localize(
-              "ui.dialogs.config_entry_system_options.update"
-            )}
+            ${this._localize("ui.dialogs.config_entry_system_options.update")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
-  private _disableNewEntitiesChanged(ev: Event): void {
+  private _disableNewEntitiesChanged(ev: HASSDomTargetEvent<HaSwitch>): void {
     this._error = undefined;
-    this._disableNewEntities = !(ev.target as HaSwitch).checked;
+    this._disableNewEntities = !ev.target.checked;
+    this._updateDirtyState({
+      disableNewEntities: this._disableNewEntities,
+      disablePolling: this._disablePolling,
+    });
   }
 
-  private _disablePollingChanged(ev: Event): void {
+  private _disablePollingChanged(ev: HASSDomTargetEvent<HaSwitch>): void {
     this._error = undefined;
-    this._disablePolling = !(ev.target as HaSwitch).checked;
+    this._disablePolling = !ev.target.checked;
+    this._updateDirtyState({
+      disableNewEntities: this._disableNewEntities,
+      disablePolling: this._disablePolling,
+    });
   }
 
   private async _updateEntry(): Promise<void> {
@@ -165,13 +185,13 @@ class DialogConfigEntrySystemOptions extends LitElement {
     data.pref_disable_polling = this._disablePolling;
     try {
       const result = await updateConfigEntry(
-        this.hass,
+        this._api.callWS,
         this._params!.entry.entry_id,
         data
       );
       if (result.require_restart) {
         await showAlertDialog(this, {
-          text: this.hass.localize(
+          text: this._localize(
             "ui.dialogs.config_entry_system_options.restart_home_assistant"
           ),
         });
@@ -190,6 +210,12 @@ class DialogConfigEntrySystemOptions extends LitElement {
       css`
         .error {
           color: var(--error-color);
+        }
+        ha-switch {
+          display: flex;
+        }
+        .secondary {
+          color: var(--secondary-text-color);
         }
       `,
     ];

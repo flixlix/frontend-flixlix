@@ -1,10 +1,10 @@
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 import { temperature2rgb } from "../common/color/convert-light-color";
 
-export const enum LightEntityFeature {
+export enum LightEntityFeature {
   EFFECT = 4,
   FLASH = 8,
   TRANSITION = 32,
@@ -43,15 +43,14 @@ export const lightSupportsColorMode = (
   mode: LightColorMode
 ) => entity.attributes.supported_color_modes?.includes(mode) || false;
 
-export const lightIsInColorMode = (entity: LightEntity) =>
-  (entity.attributes.color_mode &&
-    modesSupportingColor.includes(entity.attributes.color_mode)) ||
-  false;
-
 export const lightSupportsColor = (entity: LightEntity) =>
   entity.attributes.supported_color_modes?.some((mode) =>
     modesSupportingColor.includes(mode)
   ) || false;
+
+export const lightIsInColorMode = (entity: LightEntity) =>
+  entity.attributes.color_mode != null &&
+  modesSupportingColor.includes(entity.attributes.color_mode);
 
 export const lightSupportsBrightness = (entity: LightEntity) =>
   entity.attributes.supported_color_modes?.some((mode) =>
@@ -71,15 +70,12 @@ export const getLightCurrentModeRgbColor = (
       ? entity.attributes.rgbw_color
       : entity.attributes.rgb_color;
 
-interface LightEntityAttributes extends HassEntityAttributeBase {
+interface LightEntityAttributes extends HassEntityStateAttributeBase {
   min_color_temp_kelvin?: number;
   max_color_temp_kelvin?: number;
-  min_mireds?: number;
-  max_mireds?: number;
   brightness?: number;
   xy_color?: [number, number];
   hs_color?: [number, number];
-  color_temp?: number;
   color_temp_kelvin?: number;
   rgb_color?: [number, number, number];
   rgbw_color?: [number, number, number, number];
@@ -90,7 +86,7 @@ interface LightEntityAttributes extends HassEntityAttributeBase {
   color_mode?: LightColorMode;
 }
 
-export interface LightEntity extends HassEntityBase {
+export interface LightEntity extends HassEntityStateBase {
   attributes: LightEntityAttributes;
 }
 
@@ -159,5 +155,3 @@ export const computeDefaultFavoriteColors = (
 
   return colors;
 };
-
-export const formatTempColor = (value: number) => `${value} K`;

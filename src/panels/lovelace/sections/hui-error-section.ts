@@ -1,10 +1,10 @@
 import { html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import "../../../components/ha-label-badge";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-svg-icon";
 import type { LovelaceSectionElement } from "../../../data/lovelace";
 import type { LovelaceSectionConfig } from "../../../data/lovelace/config/section";
-import type { HomeAssistant } from "../../../types";
 
 export interface ErrorSectionConfig extends LovelaceSectionConfig {
   error: string;
@@ -30,7 +30,7 @@ export class HuiErrorSection
   extends LitElement
   implements LovelaceSectionElement
 {
-  public hass?: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public isStrategy = false;
 
@@ -47,7 +47,7 @@ export class HuiErrorSection
 
     // Todo improve
     return html`
-      <h1>Error</h1>
+      <h1>${this._localize("ui.panel.lovelace.editor.error_section.title")}</h1>
       <p>${this._config.error}</p>
     `;
   }

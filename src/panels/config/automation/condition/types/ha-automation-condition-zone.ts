@@ -1,11 +1,13 @@
 import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import { computeStateDomain } from "../../../../../common/entity/compute_state_domain";
 import { hasLocation } from "../../../../../common/entity/has_location";
 import "../../../../../components/entity/ha-entity-picker";
 import type { ZoneCondition } from "../../../../../data/automation";
-import type { ValueChangedEvent, HomeAssistant } from "../../../../../types";
+import type { ValueChangedEvent } from "../../../../../types";
 
 function zoneAndLocationFilter(stateObj) {
   return hasLocation(stateObj) && computeStateDomain(stateObj) !== "zone";
@@ -15,7 +17,7 @@ const includeDomains = ["zone"];
 
 @customElement("ha-automation-condition-zone")
 export class HaZoneCondition extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public condition!: ZoneCondition;
 
@@ -33,22 +35,20 @@ export class HaZoneCondition extends LitElement {
     const { entity_id, zone } = this.condition;
     return html`
       <ha-entity-picker
-        .label=${this.hass.localize(
+        .label=${this._localize(
           "ui.panel.config.automation.editor.conditions.type.zone.entity"
         )}
         .value=${entity_id}
         @value-changed=${this._entityPicked}
-        .hass=${this.hass}
         .disabled=${this.disabled}
         .entityFilter=${zoneAndLocationFilter}
       ></ha-entity-picker>
       <ha-entity-picker
-        .label=${this.hass.localize(
+        .label=${this._localize(
           "ui.panel.config.automation.editor.conditions.type.zone.zone"
         )}
         .value=${zone}
         @value-changed=${this._zonePicked}
-        .hass=${this.hass}
         .disabled=${this.disabled}
         .includeDomains=${includeDomains}
       ></ha-entity-picker>

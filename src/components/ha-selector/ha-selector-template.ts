@@ -1,9 +1,13 @@
+import type { ContextType } from "@lit/context";
 import type { PropertyValues } from "lit";
 import { css, html, nothing, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import type { UnsubscribeFunc } from "home-assistant-js-websocket";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
-import type { HomeAssistant } from "../../types";
+import type { LocalizeFunc } from "../../common/translations/localize";
+import { configContext, connectionContext } from "../../data/context";
 import { documentationUrl } from "../../util/documentation-url";
 import "../ha-code-editor";
 import "../ha-input-helper-text";
@@ -17,7 +21,14 @@ const WARNING_STRINGS = ["template:", "sensor:", "state:", "trigger: template"];
 
 @customElement("ha-selector-template")
 export class HaTemplateSelector extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: ContextType<typeof configContext>;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: ContextType<typeof connectionContext>;
 
   @property({ attribute: false }) public selector!: TemplateSelector;
 
@@ -68,7 +79,7 @@ export class HaTemplateSelector extends LitElement {
     }
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     if (changedProps.has("value") && this._test) {
       this._subscribeTemplate();
     }
@@ -76,32 +87,35 @@ export class HaTemplateSelector extends LitElement {
 
   protected render() {
     return html`
-      ${this.warn
-        ? html`<ha-alert alert-type="warning"
-            >${this.hass.localize(
-              "ui.components.selectors.template.yaml_warning",
-              { string: this.warn }
-            )}
-            <br />
-            <a
-              target="_blank"
-              rel="noopener noreferrer"
-              href=${documentationUrl(
-                this.hass,
-                "/docs/configuration/templating/"
+      ${
+        this.warn
+          ? html`<ha-alert alert-type="warning"
+              >${this._localize(
+                "ui.components.selectors.template.yaml_warning",
+                { string: this.warn }
               )}
-              >${this.hass.localize(
-                "ui.components.selectors.template.learn_more"
-              )}</a
-            ></ha-alert
-          >`
-        : nothing}
-      ${this.label
-        ? html`<p>${this.label}${this.required ? "*" : ""}</p>`
-        : nothing}
+              <br />
+              <a
+                target="_blank"
+                rel="noopener noreferrer"
+                href=${documentationUrl(
+                  this._config,
+                  "/docs/configuration/templating/"
+                )}
+                >${this._localize(
+                  "ui.components.selectors.template.learn_more"
+                )}</a
+              ></ha-alert
+            >`
+          : nothing
+      }
+      ${
+        this.label
+          ? html`<p>${this.label}${this.required ? "*" : ""}</p>`
+          : nothing
+      }
       <ha-code-editor
         mode="jinja2"
-        .hass=${this.hass}
         .value=${this.value}
         .readOnly=${this.disabled}
         .placeholder=${this.placeholder || "{{ ... }}"}
@@ -115,20 +129,23 @@ export class HaTemplateSelector extends LitElement {
         dir="ltr"
         linewrap
       ></ha-code-editor>
-      ${this._test && this._error
-        ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-        : this._test && this._templateResult
-          ? html`<pre class="rendered">
-${typeof this._templateResult.result === "object"
-                ? JSON.stringify(this._templateResult.result, null, 2)
-                : this._templateResult.result}</pre
-            >`
-          : nothing}
-      ${this.helper
-        ? html`<ha-input-helper-text .disabled=${this.disabled}
-            >${this.helper}</ha-input-helper-text
-          >`
-        : nothing}
+      ${
+        this._test && this._error
+          ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+          : this._test && this._templateResult
+            ? html`<pre class="rendered">
+${
+                  typeof this._templateResult.result === "object"
+                    ? JSON.stringify(this._templateResult.result, null, 2)
+                    : this._templateResult.result
+                }</pre>`
+            : nothing
+      }
+      ${
+        this.helper
+          ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
+          : nothing
+      }
     `;
   }
 
@@ -148,7 +165,7 @@ ${typeof this._templateResult.result === "object"
 
     try {
       this._unsubRenderTemplate = subscribeRenderTemplate(
-        this.hass.connection,
+        this._connection.connection,
         (result) => {
           if ("error" in result) {
             // We show the latest error, or a warning if there are no errors

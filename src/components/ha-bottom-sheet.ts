@@ -1,28 +1,21 @@
 import "@home-assistant/webawesome/dist/components/drawer/drawer";
 import type WaDrawer from "@home-assistant/webawesome/dist/components/drawer/drawer";
+import type { ContextType } from "@lit/context";
 import { css, html, LitElement, type PropertyValues } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
+import { consume } from "../common/decorators/consume";
+import { findAutofocusElement } from "../common/dom/find-autofocus-element";
 import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
+import { isSwipeLocked } from "../common/dom/is-swipe-locked";
+import { setModalOpen } from "../common/dom/open-modals";
 import { SwipeGestureRecognizer } from "../common/util/swipe-gesture-recognizer";
+import { configContext } from "../data/context";
 import { ScrollableFadeMixin } from "../mixins/scrollable-fade-mixin";
 import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
+import { isIosApp } from "../util/is_ios";
 
 export const BOTTOM_SHEET_ANIMATION_DURATION_MS = 300;
-
-const SWIPE_LOCKED_COMPONENTS = new Set([
-  "ha-control-slider",
-  "ha-slider",
-  "ha-control-switch",
-  "ha-control-circular-slider",
-  "ha-hs-color-picker",
-  "ha-map",
-  "ha-more-info-control-select-container",
-  "ha-filter-chip",
-]);
-
-const SWIPE_LOCKED_CLASSES = new Set(["volume-slider-container", "forecast"]);
 
 /**
  * Home Assistant bottom sheet component.
@@ -38,22 +31,29 @@ const SWIPE_LOCKED_CLASSES = new Set(["volume-slider-container", "forecast"]);
  * @cssprop --ha-bottom-sheet-surface-backdrop-filter - Bottom sheet surface backdrop filter.
  * @cssprop --ha-bottom-sheet-scrim-backdrop-filter - Bottom sheet scrim backdrop filter.
  * @cssprop --ha-bottom-sheet-scrim-color - Bottom sheet scrim color.
+ * @cssprop --ha-bottom-sheet-padding - Padding of the bottom sheet surface.
+ * @cssprop --ha-bottom-sheet-content-padding - Padding of the bottom sheet content. Defaults to `0`; with `flexcontent`, falls back to `--ha-bottom-sheet-padding`, then to safe-area padding.
+ * @cssprop --ha-bottom-sheet-handle-color - Color of the drag handle. Defaults to `var(--divider-color)`.
  *
  * @cssprop --ha-dialog-surface-background - Bottom sheet background color fallback.
  * @cssprop --ha-dialog-surface-backdrop-filter - Bottom sheet surface backdrop filter fallback.
  * @cssprop --ha-dialog-scrim-backdrop-filter - Bottom sheet scrim backdrop filter fallback.
  * @cssprop --dialog-backdrop-filter - Bottom sheet scrim backdrop filter legacy fallback.
  * @cssprop --mdc-dialog-scrim-color - Bottom sheet scrim color legacy fallback.
+ * @cssprop --ha-dialog-border-radius - Top border radius fallback.
+ * @cssprop --dialog-transform - Transform of the bottom sheet.
+ * @cssprop --dialog-transition - Transition of the bottom sheet.
  */
 @customElement("ha-bottom-sheet")
 export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: "aria-labelledby" })
   public ariaLabelledBy?: string;
 
   @property({ attribute: "aria-describedby" })
   public ariaDescribedBy?: string;
+
+  @property({ attribute: false })
+  public accessibleLabel?: string;
 
   @property({ type: Boolean }) public open = false;
 
@@ -66,6 +66,10 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
   @state() private _drawerOpen = false;
 
   @state() private _sliderInteractionActive = false;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig?: ContextType<typeof configContext>;
 
   @query("#drawer") private _drawer!: HTMLElement;
 
@@ -81,33 +85,38 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
 
   private _escapePressed = false;
 
-  private _handleShow = async () => {
+  private _handleShow = async (ev: Event) => {
+    // Ignore bubbled wa-show events from nested elements (e.g., a dropdown)
+    if (ev.eventPhase !== Event.AT_TARGET) {
+      return;
+    }
     this._drawerOpen = true;
     this.open = true;
+    setModalOpen(this._drawer, true);
     fireEvent(this, "opened");
 
     await this.updateComplete;
 
     requestAnimationFrame(() => {
-      // disabled till iOS app fix the "focus_element" implementation
-      // if (this.hass && isIosApp(this.hass.auth.external)) {
-      //   const element = this.renderRoot.querySelector("[autofocus]");
-      //   if (element !== null) {
-      //     if (!element.id) {
-      //       element.id = "ha-bottom-sheet-autofocus";
-      //     }
-      //     this.hass.auth.external?.fireMessage({
-      //       type: "focus_element",
-      //       payload: {
-      //         element_id: element.id,
-      //       },
-      //     });
-      //   }
-      //   return;
-      // }
-      (
-        this.renderRoot.querySelector("[autofocus]") as HTMLElement | null
-      )?.focus();
+      const element = findAutofocusElement(this);
+      if (
+        this._hassConfig?.auth.external &&
+        isIosApp(this._hassConfig.auth.external)
+      ) {
+        if (element) {
+          if (!element.id) {
+            element.id = "ha-bottom-sheet-autofocus";
+          }
+          this._hassConfig.auth.external.fireMessage({
+            type: "focus_element",
+            payload: {
+              element_id: element.id,
+            },
+          });
+        }
+        return;
+      }
+      element?.focus();
     });
   };
 
@@ -133,6 +142,7 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
     if (ev.eventPhase === Event.AT_TARGET) {
       this.open = false;
       this._drawerOpen = false;
+      setModalOpen(this._drawer, false);
       fireEvent(this, "closed");
     }
   };
@@ -203,7 +213,7 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
     );
   }
 
-  protected updated(changedProperties: PropertyValues): void {
+  protected updated(changedProperties: PropertyValues<this>): void {
     super.updated(changedProperties);
     if (changedProperties.has("open")) {
       this._drawerOpen = this.open;
@@ -217,6 +227,7 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
         placement="bottom"
         .open=${this._drawerOpen}
         .lightDismiss=${!this.preventScrimClose}
+        .label=${this.accessibleLabel ?? ""}
         .ariaLabelledby=${this.ariaLabelledBy}
         .ariaDescribedby=${this.ariaDescribedBy}
         @keydown=${this._handleKeyDown}
@@ -244,32 +255,16 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
   }
 
   private _handleTouchStart = (ev: TouchEvent) => {
+    if (ev.touches.length > 1) {
+      this._cancelResizing();
+      return;
+    }
     if (this.preventScrimClose) {
       return;
     }
 
-    const path = ev.composedPath();
-
-    for (const target of path) {
-      if (target === this._drawer) {
-        break;
-      }
-
-      if (!(target instanceof HTMLElement)) {
-        continue;
-      }
-
-      if (
-        // Check if any element inside drawer in the composed path has scrollTop > 0 (list)
-        target.scrollTop > 0 ||
-        // Check if the element is a swipe locked component or has a swipe locked class
-        SWIPE_LOCKED_COMPONENTS.has(target.localName) ||
-        Array.from(target.classList).some((cls) =>
-          SWIPE_LOCKED_CLASSES.has(cls)
-        )
-      ) {
-        return;
-      }
+    if (isSwipeLocked(ev.composedPath(), this._drawer)) {
+      return;
     }
 
     // Stop propagation so parent bottom sheets don't also start tracking
@@ -290,6 +285,10 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
   }
 
   private _handleTouchMove = (ev: TouchEvent) => {
+    if (ev.touches.length > 1) {
+      this._cancelResizing();
+      return;
+    }
     const currentY = ev.touches[0].clientY;
     const delta = this._gestureRecognizer.move(currentY);
 
@@ -362,6 +361,18 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
     }
   };
 
+  /**
+   * A second finger makes it a pinch, like zooming a camera picture, which
+   * never moves the sheet. Puts the sheet back where it was.
+   */
+  private _cancelResizing() {
+    this._unregisterResizeHandlers();
+    if (this._isDragging) {
+      this._isDragging = false;
+      this._animateSnapBack();
+    }
+  }
+
   private _unregisterResizeHandlers = () => {
     document.removeEventListener("touchmove", this._handleTouchMove);
     document.removeEventListener("touchend", this._handleTouchEnd);
@@ -370,6 +381,9 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    if (this._drawer) {
+      setModalOpen(this._drawer, false);
+    }
     this.removeEventListener(
       "slider-interaction-start",
       this._handleSliderInteractionStart,
@@ -402,12 +416,16 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
         }
         wa-drawer::part(dialog) {
           max-height: min(
-            var(--ha-bottom-sheet-max-height, 90vh),
-            calc(100vh - max(var(--safe-area-inset-top), 48px))
-          );
-          max-height: min(
-            var(--ha-bottom-sheet-max-height, 90dvh),
-            calc(100dvh - max(var(--safe-area-inset-top), 48px))
+            var(
+              --ha-bottom-sheet-max-height,
+              calc(0.9 * var(--ha-dynamic-viewport-height))
+            ),
+            calc(
+              var(--ha-dynamic-viewport-height) - max(
+                  var(--safe-area-inset-top),
+                  48px
+                )
+            )
           );
           align-items: center;
           transform: var(--dialog-transform);
@@ -426,13 +444,6 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
           }
         }
         wa-drawer::part(dialog)::backdrop {
-          -webkit-backdrop-filter: var(
-            --ha-bottom-sheet-scrim-backdrop-filter,
-            var(
-              --ha-dialog-scrim-backdrop-filter,
-              var(--dialog-backdrop-filter, none)
-            )
-          );
           backdrop-filter: var(
             --ha-bottom-sheet-scrim-backdrop-filter,
             var(
@@ -449,6 +460,8 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
           max-width: var(--ha-bottom-sheet-max-width);
           width: 100%;
           position: relative;
+          display: flex;
+          flex-direction: column;
           border-top-left-radius: var(
             --ha-bottom-sheet-border-radius,
             var(--ha-dialog-border-radius, var(--ha-border-radius-2xl))
@@ -464,10 +477,6 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
               var(--card-background-color, var(--ha-color-surface-default))
             )
           );
-          -webkit-backdrop-filter: var(
-            --ha-bottom-sheet-surface-backdrop-filter,
-            var(--ha-dialog-surface-backdrop-filter, none)
-          );
           backdrop-filter: var(
             --ha-bottom-sheet-surface-backdrop-filter,
             var(--ha-dialog-surface-backdrop-filter, none)
@@ -477,10 +486,6 @@ export class HaBottomSheet extends ScrollableFadeMixin(LitElement) {
             0 var(--safe-area-inset-right) var(--safe-area-inset-bottom)
               var(--safe-area-inset-left)
           );
-        }
-        :host([flexcontent]) wa-drawer::part(body) {
-          display: flex;
-          flex-direction: column;
         }
         :host([prevent-scrim-close]) .handle-wrapper {
           display: none;

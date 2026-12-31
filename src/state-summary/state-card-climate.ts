@@ -1,17 +1,14 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { CSSResultGroup, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import "../components/entity/state-info";
 import "../components/ha-climate-state";
 import { customElement, property } from "lit/decorators";
-import type { HomeAssistant } from "../types";
 import { haStyle } from "../resources/styles";
 
 @customElement("state-card-climate")
 class StateCardClimate extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @property({ attribute: false }) public stateObj!: HassEntity;
+  @property({ attribute: false }) public stateObj!: HassEntityState;
 
   @property({ attribute: "in-dialog", type: Boolean }) public inDialog = false;
 
@@ -19,14 +16,10 @@ class StateCardClimate extends LitElement {
     return html`
       <div class="horizontal justified layout">
         <state-info
-          .hass=${this.hass}
           .stateObj=${this.stateObj}
           .inDialog=${this.inDialog}
         ></state-info>
-        <ha-climate-state
-          .hass=${this.hass}
-          .stateObj=${this.stateObj}
-        ></ha-climate-state>
+        <ha-climate-state .stateObj=${this.stateObj}></ha-climate-state>
       </div>
     `;
   }

@@ -1,20 +1,37 @@
-import { mdiClose, mdiHelpCircleOutline } from "@mdi/js";
+import {
+  mdiClose,
+  mdiFullscreen,
+  mdiFullscreenExit,
+  mdiHelpCircleOutline,
+} from "@mdi/js";
+import type { ContextType } from "@lit/context";
 import deepFreeze from "deep-freeze";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
+import { classMap } from "lit/directives/class-map";
+import { consume } from "../../../../common/decorators/consume";
 import type { HASSDomEvent } from "../../../../common/dom/fire_event";
 import { fireEvent } from "../../../../common/dom/fire_event";
-import { computeRTLDirection } from "../../../../common/util/compute_rtl";
+import { ctrlOrCmdLabel } from "../../../../common/keyboard/ctrl-or-cmd";
+import {
+  configContext,
+  fireEntityRelatedContext,
+  internationalizationContext,
+} from "../../../../data/context";
+import {
+  computeRTL,
+  emitRTLDirection,
+} from "../../../../common/util/compute_rtl";
+import { stripDefaults } from "../../../../common/util/strip-defaults";
 import { withViewTransition } from "../../../../common/util/view-transition";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-dialog";
 import "../../../../components/ha-icon-button";
 import "../../../../components/ha-spinner";
+import "../../../../components/ha-tooltip";
 import type { LovelaceBadgeConfig } from "../../../../data/lovelace/config/badge";
-import { ensureBadgeConfig } from "../../../../data/lovelace/config/badge";
-import type { LovelaceViewConfig } from "../../../../data/lovelace/config/view";
 import {
   getCustomBadgeEntry,
   isCustomType,
@@ -22,22 +39,26 @@ import {
 } from "../../../../data/lovelace_custom_cards";
 import { showConfirmationDialog } from "../../../../dialogs/generic/show-dialog-box";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import {
   haStyleDialog,
   haStyleDialogFixedTop,
 } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+} from "../../../../types";
 import { showSaveSuccessToast } from "../../../../util/toast-saved-success";
 import "../../badges/hui-badge";
-import "../../sections/hui-section";
-import { addBadge, replaceBadge } from "../config-util";
+import { getConfigEntityId } from "../../common/get-config-entity-id";
+import { getBadgeDefaultConfig } from "../get-badge-default-config";
 import { getBadgeDocumentationURL } from "../get-dashboard-documentation-url";
 import type { ConfigChangedEvent } from "../hui-element-editor";
-import { findLovelaceContainer } from "../lovelace-path";
 import type { GUIModeChangedEvent } from "../types";
 import "./hui-badge-element-editor";
 import type { HuiBadgeElementEditor } from "./hui-badge-element-editor";
 import type { EditBadgeDialogParams } from "./show-edit-badge-dialog";
+import { KeyboardShortcutMixin } from "../../../../mixins/keyboard-shortcut-mixin";
 
 declare global {
   // for fire event
@@ -52,20 +73,31 @@ declare global {
 
 @customElement("hui-dialog-edit-badge")
 export class HuiDialogEditBadge
-  extends LitElement
+  extends DirtyStateProviderMixin<LovelaceBadgeConfig>()(
+    KeyboardShortcutMixin(LitElement)
+  )
   implements HassDialog<EditBadgeDialogParams>
 {
   @property({ attribute: false }) public hass!: HomeAssistant;
 
   @property({ type: Boolean, reflect: true }) public large = false;
 
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: ContextType<typeof configContext>;
+
   @state() private _params?: EditBadgeDialogParams;
 
   @state() private _open = false;
 
-  @state() private _badgeConfig?: LovelaceBadgeConfig;
+  @state() private _animateWidth = false;
 
-  @state() private _containerConfig!: LovelaceViewConfig;
+  private _largeBeforeCodeEditor = false;
+
+  @state() private _badgeConfig?: LovelaceBadgeConfig;
 
   @state() private _saving = false;
 
@@ -80,41 +112,34 @@ export class HuiDialogEditBadge
 
   @state() private _documentationURL?: string;
 
-  @state() private _dirty = false;
-
   public async showDialog(params: EditBadgeDialogParams): Promise<void> {
     this._params = params;
     this._GUImode = true;
     this._guiModeAvailable = true;
     this._open = true;
 
-    const containerConfig = findLovelaceContainer(
-      params.lovelaceConfig,
-      params.path
-    );
-
-    if ("strategy" in containerConfig) {
-      throw new Error("Can't edit strategy");
-    }
-
-    this._containerConfig = containerConfig;
-
-    if ("badgeConfig" in params) {
-      this._badgeConfig = params.badgeConfig;
-      this._dirty = true;
-    } else {
-      const badge = this._containerConfig.badges?.[params.badgeIndex];
-      this._badgeConfig = badge != null ? ensureBadgeConfig(badge) : badge;
-    }
+    this._badgeConfig = params.badgeConfig;
 
     this.large = false;
+    this._animateWidth = false;
     if (this._badgeConfig && !Object.isFrozen(this._badgeConfig)) {
       this._badgeConfig = deepFreeze(this._badgeConfig);
+    }
+    const effectiveDefaults = this._badgeConfig?.type
+      ? await getBadgeDefaultConfig(this._badgeConfig.type)
+      : undefined;
+    const normalize = (config: LovelaceBadgeConfig) =>
+      stripDefaults(config, effectiveDefaults);
+    if (params.isNew && this._badgeConfig) {
+      this._initDirtyTracking({ type: "deep" }, { type: "" }, normalize);
+      this._updateDirtyState(this._badgeConfig);
+    } else {
+      this._initDirtyTracking({ type: "deep" }, this._badgeConfig, normalize);
     }
   }
 
   public closeDialog(): boolean {
-    if (this._dirty) {
+    if (this.isEffectiveDirtyState) {
       this._confirmCancel();
       return false;
     }
@@ -128,35 +153,51 @@ export class HuiDialogEditBadge
     this._badgeConfig = undefined;
     this._error = undefined;
     this._documentationURL = undefined;
-    this._dirty = false;
+    this._updateRelatedContext(undefined);
     fireEvent(this, "dialog-closed", { dialog: this.localName });
   }
 
   protected updated(changedProps: PropertyValues): void {
-    if (
-      !this._badgeConfig ||
-      this._documentationURL !== undefined ||
-      !changedProps.has("_badgeConfig")
-    ) {
+    super.updated(changedProps);
+    if (!changedProps.has("_badgeConfig")) {
       return;
     }
 
-    const oldConfig = changedProps.get("_badgeConfig") as LovelaceBadgeConfig;
+    if (this._badgeConfig && this._documentationURL === undefined) {
+      const oldConfig = changedProps.get("_badgeConfig") as LovelaceBadgeConfig;
 
-    if (oldConfig?.type !== this._badgeConfig!.type) {
-      this._documentationURL = this._badgeConfig!.type
-        ? getBadgeDocumentationURL(this.hass, this._badgeConfig!.type)
-        : undefined;
+      if (oldConfig?.type !== this._badgeConfig.type) {
+        this._documentationURL = this._badgeConfig.type
+          ? getBadgeDocumentationURL(
+              this._hassConfig.config.version,
+              this._badgeConfig.type
+            )
+          : undefined;
+      }
     }
+
+    this._updateRelatedContext(
+      this._badgeConfig ? getConfigEntityId(this._badgeConfig) : undefined
+    );
+  }
+
+  private _relatedEntityId?: string;
+
+  private _updateRelatedContext(entityId: string | undefined): void {
+    if (entityId === this._relatedEntityId) {
+      return;
+    }
+    this._relatedEntityId = entityId;
+    fireEntityRelatedContext(this, entityId);
   }
 
   protected render() {
-    if (!this._params) {
+    if (!this._params || !this._badgeConfig) {
       return nothing;
     }
 
     let heading: string;
-    if (this._badgeConfig && this._badgeConfig.type) {
+    if (this._badgeConfig.type) {
       let badgeName: string | undefined;
       if (isCustomType(this._badgeConfig.type)) {
         // prettier-ignore
@@ -168,57 +209,72 @@ export class HuiDialogEditBadge
           badgeName = badgeName.substring(0, badgeName.length - 6);
         }
       } else {
-        badgeName = this.hass!.localize(
+        badgeName = this._i18n.localize(
           `ui.panel.lovelace.editor.badge.${this._badgeConfig.type}.name`
         );
       }
-      heading = this.hass!.localize(
+      heading = this._i18n.localize(
         "ui.panel.lovelace.editor.edit_badge.typed_header",
         { type: badgeName }
       );
-    } else if (!this._badgeConfig) {
-      heading = this._containerConfig.title
-        ? this.hass!.localize(
-            "ui.panel.lovelace.editor.edit_badge.pick_badge_view_title",
-            { name: this._containerConfig.title }
-          )
-        : this.hass!.localize("ui.panel.lovelace.editor.edit_badge.pick_badge");
     } else {
-      heading = this.hass!.localize(
+      heading = this._i18n.localize(
         "ui.panel.lovelace.editor.edit_badge.header"
       );
     }
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
+        .accessibleLabel=${heading}
         .width=${this.large ? "full" : "large"}
-        prevent-scrim-close
+        class=${classMap({
+          "animate-width": this._animateWidth,
+          "yaml-mode": !this._GUImode,
+        })}
+        @dialog-set-fullscreen=${this._stopWidthAnimation}
+        .preventScrimClose=${this.isEffectiveDirtyState}
         @keydown=${this._ignoreKeydown}
         @closed=${this._dialogClosed}
-        @opened=${this._opened}
       >
         <ha-icon-button
           slot="headerNavigationIcon"
           @click=${this._cancel}
-          .label=${this.hass.localize("ui.common.close")}
+          .label=${this._i18n.localize("ui.common.close")}
           .path=${mdiClose}
         ></ha-icon-button>
-        <span slot="headerTitle" @click=${this._enlarge}>${heading}</span>
-        ${this._documentationURL !== undefined
-          ? html`
-              <ha-icon-button
-                .path=${mdiHelpCircleOutline}
-                slot="headerActionItems"
-                .href=${this._documentationURL}
-                title=${this.hass!.localize("ui.panel.lovelace.menu.help")}
-                target="_blank"
-                rel="noreferrer"
-                dir=${computeRTLDirection(this.hass)}
-              ></ha-icon-button>
-            `
-          : nothing}
+        <span slot="headerTitle">${heading}</span>
+        <ha-icon-button
+          slot="headerActionItems"
+          class="enlarge"
+          .path=${this.large ? mdiFullscreenExit : mdiFullscreen}
+          .label=${this._i18n.localize(
+            this.large
+              ? "ui.panel.lovelace.editor.edit_badge.shrink"
+              : "ui.panel.lovelace.editor.edit_badge.enlarge"
+          )}
+          @click=${this._toggleLarge}
+        ></ha-icon-button>
+        ${
+          this._documentationURL !== undefined
+            ? html`
+                <ha-icon-button
+                  .path=${mdiHelpCircleOutline}
+                  slot="headerActionItems"
+                  .href=${this._documentationURL}
+                  .label=${this._i18n.localize("ui.panel.lovelace.menu.help")}
+                  target="_blank"
+                  rel="noreferrer"
+                  dir=${emitRTLDirection(
+                    computeRTL(
+                      this._i18n.language,
+                      this._i18n.translationMetadata.translations
+                    )
+                  )}
+                ></ha-icon-button>
+              `
+            : nothing
+        }
         <div class="content">
           <div class="element-editor">
             <hui-badge-element-editor
@@ -239,89 +295,118 @@ export class HuiDialogEditBadge
               preview
               class=${this._error ? "blur" : ""}
             ></hui-badge>
-            ${this._error
-              ? html`
-                  <ha-spinner
-                    size="small"
-                    aria-label="Can't update badge"
-                  ></ha-spinner>
-                `
-              : ``}
+            ${
+              this._error
+                ? html`
+                    <ha-spinner
+                      size="small"
+                      .accessibleLabel=${this._i18n.localize(
+                        "ui.panel.lovelace.editor.edit_badge.preview_error"
+                      )}
+                    ></ha-spinner>
+                  `
+                : ``
+            }
           </div>
         </div>
         <ha-dialog-footer slot="footer">
-          ${this._badgeConfig !== undefined
-            ? html`
-                <ha-button
-                  appearance="plain"
-                  slot="secondaryAction"
-                  @click=${this._toggleMode}
-                  .disabled=${!this._guiModeAvailable}
-                  class="gui-mode-button"
-                >
-                  ${this.hass!.localize(
-                    !this._badgeEditorEl || this._GUImode
-                      ? "ui.panel.lovelace.editor.edit_badge.show_code_editor"
-                      : "ui.panel.lovelace.editor.edit_badge.show_visual_editor"
-                  )}
-                </ha-button>
-              `
-            : nothing}
+          ${
+            this._badgeConfig !== undefined
+              ? html`
+                  <ha-button
+                    appearance="plain"
+                    slot="secondaryAction"
+                    @click=${this._toggleMode}
+                    .disabled=${!this._guiModeAvailable}
+                    class="gui-mode-button"
+                    id="toggle-editor-mode"
+                  >
+                    ${this._i18n.localize(
+                      !this._badgeEditorEl || this._GUImode
+                        ? "ui.panel.lovelace.editor.edit_badge.show_code_editor"
+                        : "ui.panel.lovelace.editor.edit_badge.show_visual_editor"
+                    )}
+                  </ha-button>
+                  <ha-tooltip
+                    slot="secondaryAction"
+                    for="toggle-editor-mode"
+                    association="description"
+                  >
+                    ${ctrlOrCmdLabel(this._i18n.localize)}+Shift+Y
+                  </ha-tooltip>
+                `
+              : nothing
+          }
           <ha-button
             appearance="plain"
             slot="secondaryAction"
             @click=${this._cancel}
           >
-            ${this.hass!.localize("ui.common.cancel")}
+            ${this._i18n.localize("ui.common.cancel")}
           </ha-button>
-          ${this._badgeConfig !== undefined && this._dirty
-            ? html`
-                <ha-button
-                  slot="primaryAction"
-                  ?disabled=${!this._canSave || this._saving}
-                  @click=${this._save}
-                  .loading=${this._saving}
-                >
-                  ${this.hass!.localize("ui.common.save")}
-                </ha-button>
-              `
-            : nothing}
+          <ha-button
+            slot="primaryAction"
+            ?disabled=${!this._canSave || this._saving || !this.isDirtyState}
+            @click=${this._save}
+            .loading=${this._saving}
+          >
+            ${this._i18n.localize("ui.common.save")}
+          </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
-  private _enlarge() {
-    withViewTransition(() => {
-      this.large = !this.large;
-    });
+  private _toggleLarge() {
+    this._animateWidth = true;
+    this.large = !this.large;
+  }
+
+  // The code editor's fullscreen changes the height at once, so the width must not lag behind
+  private _stopWidthAnimation() {
+    this._animateWidth = false;
   }
 
   private _ignoreKeydown(ev: KeyboardEvent) {
     ev.stopPropagation();
   }
 
-  private _handleConfigChanged(ev: HASSDomEvent<ConfigChangedEvent>) {
-    this._badgeConfig = deepFreeze(ev.detail.config);
+  private _handleConfigChanged(
+    ev: HASSDomEvent<ConfigChangedEvent<LovelaceBadgeConfig>>
+  ) {
+    const config = deepFreeze(ev.detail.config);
+    this._badgeConfig = config;
     this._error = ev.detail.error;
     this._guiModeAvailable = ev.detail.guiModeAvailable;
-    this._dirty = true;
+    this._updateDirtyState(config);
   }
 
   private _handleGUIModeChanged(ev: HASSDomEvent<GUIModeChangedEvent>): void {
     ev.stopPropagation();
+    // Fired again on every error while staying in the same mode
+    if (ev.detail.guiMode !== this._GUImode) {
+      if (ev.detail.guiMode) {
+        this.large = this._largeBeforeCodeEditor;
+      } else {
+        this._largeBeforeCodeEditor = this.large;
+        this.large = true;
+      }
+    }
     this._GUImode = ev.detail.guiMode;
     this._guiModeAvailable = ev.detail.guiModeAvailable;
   }
 
   private _toggleMode(): void {
+    this._animateWidth = true;
     withViewTransition(() => {
       this._badgeEditorEl?.toggleMode();
     });
   }
 
-  private _opened() {
-    this._badgeEditorEl?.focusYamlEditor();
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    return this._params && this._guiModeAvailable
+      ? { Y: () => this._toggleMode() }
+      : {};
   }
 
   private get _canSave(): boolean {
@@ -343,14 +428,14 @@ export class HuiDialogEditBadge
       setTimeout(resolve, 0);
     });
     const confirm = await showConfirmationDialog(this, {
-      title: this.hass!.localize(
+      title: this._i18n.localize(
         "ui.panel.lovelace.editor.edit_badge.unsaved_changes"
       ),
-      text: this.hass!.localize(
+      text: this._i18n.localize(
         "ui.panel.lovelace.editor.edit_badge.confirm_cancel"
       ),
-      dismissText: this.hass!.localize("ui.common.stay"),
-      confirmText: this.hass!.localize("ui.common.leave"),
+      dismissText: this._i18n.localize("ui.common.stay"),
+      confirmText: this._i18n.localize("ui.common.leave"),
     });
     if (confirm) {
       this._cancel();
@@ -361,7 +446,7 @@ export class HuiDialogEditBadge
     if (ev) {
       ev.stopPropagation();
     }
-    this._dirty = false;
+    this._discardDirtyStateChanges();
     this.closeDialog();
   }
 
@@ -369,24 +454,15 @@ export class HuiDialogEditBadge
     if (!this._canSave) {
       return;
     }
-    if (!this._dirty) {
+    if (!this.isDirtyState) {
       this.closeDialog();
       return;
     }
     this._saving = true;
-    const path = this._params!.path;
-    await this._params!.saveConfig(
-      "badgeConfig" in this._params!
-        ? addBadge(this._params!.lovelaceConfig, path, this._badgeConfig!)
-        : replaceBadge(
-            this._params!.lovelaceConfig,
-            [...path, this._params!.badgeIndex],
-            this._badgeConfig!
-          )
-    );
+    await this._params!.saveBadgeConfig(this._badgeConfig!);
     this._saving = false;
-    this._dirty = false;
-    showSaveSuccessToast(this, this.hass);
+    this._markDirtyStateClean();
+    showSaveSuccessToast(this, this._i18n.localize);
     this.closeDialog();
   }
 
@@ -414,6 +490,7 @@ export class HuiDialogEditBadge
           .content {
             width: 100%;
             max-width: 100%;
+            gap: var(--ha-space-3);
           }
         }
 
@@ -483,6 +560,30 @@ export class HuiDialogEditBadge
         }
         ha-dialog ha-icon-button[slot="headerActionItems"] {
           color: var(--secondary-text-color);
+        }
+        @supports (min-height: min(1px, 2px)) {
+          @media (min-width: 1000px) {
+            ha-dialog.yaml-mode {
+              /* Minus the toolbar of the code editor */
+              --code-mirror-min-height: min(
+                500px,
+                var(--code-mirror-max-height, 100vh) - 28px
+              );
+            }
+          }
+        }
+        ha-dialog.animate-width {
+          --ha-dialog-width-transition:
+            min-width var(--ha-animation-duration-normal) ease-out,
+            max-width var(--ha-animation-duration-normal) ease-out;
+        }
+        ha-dialog[fullscreen] .enlarge {
+          display: none;
+        }
+        @media (max-width: 999px) {
+          .enlarge {
+            display: none;
+          }
         }
       `,
     ];

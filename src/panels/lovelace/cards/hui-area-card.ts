@@ -1,5 +1,9 @@
 import { mdiTextureBox } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type {
+  HassConfig,
+  HassEntityStates,
+  HassEntityState,
+} from "home-assistant-js-websocket";
 import {
   css,
   html,
@@ -8,43 +12,63 @@ import {
   type PropertyValues,
   type TemplateResult,
 } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, queryAll, state } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
 import { computeCssColor } from "../../../common/color/compute-color";
 import { BINARY_STATE_ON, STRINGS_SEPARATOR_DOT } from "../../../common/const";
-import { computeAreaName } from "../../../common/entity/compute_area_name";
-import { generateEntityFilter } from "../../../common/entity/entity_filter";
-import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import { actionHandler } from "../common/directives/action-handler-directive";
-import { handleAction } from "../common/handle-action";
-import { hasAction } from "../common/has-action";
+import { consume } from "../../../common/decorators/consume";
 import {
-  formatNumber,
+  consumeEntityStates,
+  consumeStates,
+} from "../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../common/dom/fire_event";
+import { computeAreaName } from "../../../common/entity/compute_area_name";
+import { computeDomain } from "../../../common/entity/compute_domain";
+import { getEntityAreaId } from "../../../common/entity/context/get_entity_context";
+import {
+  formatNumberWithUnit,
   isNumericState,
 } from "../../../common/number/format_number";
-import { blankBeforeUnit } from "../../../common/translations/blank_before_unit";
 import parseAspectRatio from "../../../common/util/parse-aspect-ratio";
 import "../../../components/ha-aspect-ratio";
 import "../../../components/ha-card";
 import "../../../components/ha-control-button";
-import "../../../components/ha-control-button-group";
-import "../../../components/ha-domain-icon";
 import "../../../components/ha-icon";
 import "../../../components/tile/ha-tile-badge";
 import "../../../components/tile/ha-tile-container";
 import "../../../components/tile/ha-tile-icon";
 import "../../../components/tile/ha-tile-info";
-import { isUnavailableState } from "../../../data/entity/entity";
-import type { HomeAssistant } from "../../../types";
+import {
+  configContext,
+  formattersContext,
+  internationalizationContext,
+  registriesContext,
+} from "../../../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../../../data/entity/entity";
+import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
+import type {
+  HomeAssistant,
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+  HomeAssistantRegistries,
+} from "../../../types";
 import "../card-features/hui-card-features";
+import type { HuiCardFeatures } from "../card-features/hui-card-features";
+import {
+  computeCardFeatureLayout,
+  computeCardFeatureRows,
+} from "../card-features/common/feature-layout";
 import type { LovelaceCardFeatureContext } from "../card-features/types";
+import { actionHandler } from "../common/directives/action-handler-directive";
+import { hasAction } from "../common/has-action";
 import type {
   LovelaceCard,
-  LovelaceCardEditor,
+  LovelaceConfigEditor,
   LovelaceGridOptions,
 } from "../types";
+import { migrateAreaCardConfig } from "./area/area-card-helpers";
 import { tileCardStyle } from "./tile/tile-card-style";
 import type { AreaCardConfig } from "./types";
 
@@ -87,7 +111,19 @@ export interface AreaCardFeatureContext extends LovelaceCardFeatureContext {
 
 @customElement("hui-area-card")
 export class HuiAreaCard extends LitElement implements LovelaceCard {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass!: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant) {
+    this._hass = hass;
+    this._cardFeatures?.forEach((features) => {
+      features.hass = hass;
+    });
+  }
 
   @property({ attribute: false }) public layout?: string;
 
@@ -95,33 +131,65 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
 
   @state() private _featureContext: AreaCardFeatureContext = {};
 
+  @state()
+  @consumeStates({
+    filter: (entityId, _stateObj, host: HuiAreaCard) =>
+      host._isAreaEntity(entityId),
+    when: (host: HuiAreaCard) =>
+      Boolean(
+        host._config && host._registries?.entities && host._registries.devices
+      ),
+    watch: ["_config", "_registries"],
+  })
+  private _areaStates: HassEntityStates = {};
+
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_areaSensorEntityIds"] })
+  private _areaSensorStates?: Record<string, HassEntityState> | null;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries?: HomeAssistantRegistries;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig?: HassConfig;
+
+  @queryAll("hui-card-features")
+  private _cardFeatures?: NodeListOf<HuiCardFeatures>;
+
   private _ratio: {
     w: number;
     h: number;
   } | null = null;
 
-  public static async getConfigElement(): Promise<LovelaceCardEditor> {
-    await import("../editor/config-elements/hui-area-card-editor");
-    return document.createElement("hui-area-card-editor");
+  public static async getConfigEditor(): Promise<LovelaceConfigEditor> {
+    const editor =
+      await import("../editor/config-elements/hui-area-card-editor");
+    return new editor.AreaCardEditor();
   }
 
-  public setConfig(config: AreaCardConfig): void {
-    if (!config.area) {
+  public setConfig(rawConfig: AreaCardConfig): void {
+    if (!rawConfig.area) {
       throw new Error("Specify an area");
     }
 
-    const displayType =
-      config.display_type || (config.show_camera ? "camera" : "picture");
-    const vertical = displayType === "compact" ? config.vertical : false;
+    const config = migrateAreaCardConfig(rawConfig);
 
-    // Backwards compatibility: convert navigation_path to tap_action
-    let tapAction = config.tap_action;
-    if (config.navigation_path && !tapAction) {
-      tapAction = {
-        action: "navigate",
-        navigation_path: config.navigation_path,
-      };
-    }
+    const displayType = config.display_type || "picture";
+    const vertical = displayType === "compact" ? config.vertical : false;
 
     // Set smart default for image_tap_action only for camera display type
     let imageTapAction = config.image_tap_action;
@@ -133,7 +201,7 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
       ...config,
       vertical,
       display_type: displayType,
-      tap_action: tapAction || { action: "none" },
+      tap_action: config.tap_action || { action: "none" },
       image_tap_action: imageTapAction,
     };
 
@@ -147,18 +215,22 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
     hass: HomeAssistant
   ): Promise<AreaCardConfig> {
     const areas = Object.values(hass.areas);
-    return { type: "area", area: areas[0]?.area_id || "" };
+    // A missing list means no classes, so a new card has to list the defaults.
+    return {
+      type: "area",
+      area: areas[0]?.area_id || "",
+      alert_classes: [...DEVICE_CLASSES.binary_sensor],
+      sensor_classes: [...DEVICE_CLASSES.sensor],
+    };
   }
 
   public getCardSize(): number {
-    const featuresPosition =
-      this._config && this._featurePosition(this._config);
     const displayType = this._config?.display_type || "picture";
-    const featuresCount = this._config?.features?.length || 0;
+    const featureRows = this._config ? this._featureRows(this._config) : 0;
     return (
       1 +
       (displayType === "compact" ? (this._config?.vertical ? 1 : 0) : 2) +
-      (featuresPosition === "inline" ? 0 : featuresCount)
+      featureRows
     );
   }
 
@@ -170,13 +242,12 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
       ? this._featurePosition(this._config)
       : "bottom";
     const featuresCount = this._config?.features?.length || 0;
-    if (featuresCount) {
+    if (this._config && featuresCount) {
       if (featurePosition === "inline") {
         min_columns = 12;
         columns = 12;
-      } else {
-        rows += featuresCount;
       }
+      rows += this._featureRows(this._config);
     }
 
     const displayType = this._config?.display_type || "picture";
@@ -218,126 +289,122 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
   }
 
   private _handleAction(ev: ActionHandlerEvent) {
-    handleAction(this, this.hass!, this._config!, ev.detail.action!);
+    fireEvent(this, "hass-action", {
+      config: this._config!,
+      action: ev.detail.action!,
+    });
   }
 
   private _handleImageAction(ev: ActionHandlerEvent) {
-    if (hasAction(this._config?.image_tap_action)) {
-      const entity =
-        this._config?.display_type === "camera"
-          ? this._getCameraEntity(this.hass.entities, this._config.area!)
-          : undefined;
-      handleAction(
-        this,
-        this.hass!,
-        { entity, tap_action: this._config!.image_tap_action },
-        ev.detail.action!
-      );
+    const imageTapAction = this._config?.image_tap_action;
+    const entity =
+      this._config?.display_type === "camera"
+        ? this._getCameraEntity()
+        : undefined;
+    if (
+      hasAction(imageTapAction) &&
+      (imageTapAction?.action !== "more-info" ||
+        imageTapAction.entity ||
+        entity)
+    ) {
+      fireEvent(this, "hass-action", {
+        config: { entity, tap_action: imageTapAction },
+        action: ev.detail.action!,
+      });
     } else {
-      handleAction(this, this.hass!, this._config!, ev.detail.action!);
+      this._handleAction(ev);
     }
   }
 
-  private _groupEntitiesByDeviceClass = (
-    entityIds: string[]
-  ): Map<string, string[]> =>
-    entityIds.reduce((acc, entityId) => {
-      const stateObj = this.hass.states[entityId];
-      const deviceClass = stateObj.attributes.device_class!;
-      if (!acc.has(deviceClass)) {
-        acc.set(deviceClass, []);
-      }
-      acc.get(deviceClass)!.push(stateObj.entity_id);
-      return acc;
-    }, new Map<string, string[]>());
-
-  private _groupedSensorEntityIds = memoizeOne(
-    (
-      entities: HomeAssistant["entities"],
-      areaId: string,
-      sensorClasses: string[],
-      excludeEntities?: string[]
-    ): Map<string, string[]> => {
-      const sensorFilter = generateEntityFilter(this.hass, {
-        area: areaId,
-        entity_category: "none",
-        domain: "sensor",
-        device_class: sensorClasses,
-      });
-      const entityIds = Object.keys(entities).filter(
-        (id) => sensorFilter(id) && !excludeEntities?.includes(id)
-      );
-
-      return this._groupEntitiesByDeviceClass(entityIds);
-    }
-  );
-
-  private _groupedBinarySensorEntityIds = memoizeOne(
-    (
-      entities: HomeAssistant["entities"],
-      areaId: string,
-      binarySensorClasses: string[],
-      excludeEntities?: string[]
-    ): Map<string, string[]> => {
-      const binarySensorFilter = generateEntityFilter(this.hass, {
-        area: areaId,
-        entity_category: "none",
-        domain: "binary_sensor",
-        device_class: binarySensorClasses,
-      });
-
-      const entityIds = Object.keys(entities).filter(
-        (id) => binarySensorFilter(id) && !excludeEntities?.includes(id)
-      );
-
-      return this._groupEntitiesByDeviceClass(entityIds);
-    }
-  );
-
-  private _getCameraEntity = memoizeOne(
-    (
-      entities: HomeAssistant["entities"],
-      areaId: string
-    ): string | undefined => {
-      const cameraFilter = generateEntityFilter(this.hass, {
-        area: areaId,
-        entity_category: "none",
-        domain: "camera",
-      });
-      const cameraEntities = Object.keys(entities).filter(cameraFilter);
-      return cameraEntities.length > 0 ? cameraEntities[0] : undefined;
-    }
-  );
-
-  private _domainEntityIds = memoizeOne(
-    (
-      entities: HomeAssistant["entities"],
-      areaId: string,
-      domains: string[],
-      excludeEntities?: string[]
-    ): string[] => {
-      const filter = generateEntityFilter(this.hass, {
-        area: areaId,
-        entity_category: "none",
-        domain: domains,
-      });
-      return Object.keys(entities).filter(
-        (id) => filter(id) && !excludeEntities?.includes(id)
-      );
-    }
-  );
-
-  private _computeActiveAlertStates(): HassEntity[] {
+  private _isAreaEntity(entityId: string): boolean {
     const areaId = this._config?.area;
-    const area = areaId ? this.hass.areas[areaId] : undefined;
+    const entities = this._registries?.entities;
+    const entry = entities?.[entityId];
+    return (
+      !!entry &&
+      !entry.hidden &&
+      !entry.entity_category &&
+      getEntityAreaId(entityId, entities!, this._registries!.devices) === areaId
+    );
+  }
+
+  protected get _areaSensorEntityIds(): string[] {
+    const areaId = this._config?.area;
+    const area = areaId ? this._registries?.areas?.[areaId] : undefined;
+    return [area?.temperature_entity_id, area?.humidity_entity_id].filter(
+      (entityId): entityId is string => !!entityId
+    );
+  }
+
+  private _orderedAreaEntityIds = memoizeOne(
+    (
+      areaId: string | undefined,
+      entities: HomeAssistantRegistries["entities"] | undefined,
+      devices: HomeAssistantRegistries["devices"] | undefined
+    ): string[] => {
+      if (!areaId || !entities || !devices) {
+        return [];
+      }
+      return Object.keys(entities).filter((entityId) => {
+        const entry = entities[entityId];
+        return (
+          !entry.hidden &&
+          !entry.entity_category &&
+          getEntityAreaId(entityId, entities, devices) === areaId
+        );
+      });
+    }
+  );
+
+  private _domainEntityIds(
+    domains: string[],
+    excludeEntities?: string[]
+  ): string[] {
+    return this._orderedAreaEntityIds(
+      this._config?.area,
+      this._registries?.entities,
+      this._registries?.devices
+    ).filter(
+      (id) =>
+        id in this._areaStates &&
+        domains.includes(computeDomain(id)) &&
+        !excludeEntities?.includes(id)
+    );
+  }
+
+  private _groupedEntityIds(
+    domain: string,
+    deviceClasses: string[],
+    excludeEntities?: string[]
+  ): Map<string, string[]> {
+    const grouped = new Map<string, string[]>();
+    for (const entityId of this._domainEntityIds([domain], excludeEntities)) {
+      const deviceClass = this._areaStates[entityId]?.attributes.device_class;
+      if (!deviceClass || !deviceClasses.includes(deviceClass)) {
+        continue;
+      }
+      if (!grouped.has(deviceClass)) {
+        grouped.set(deviceClass, []);
+      }
+      grouped.get(deviceClass)!.push(entityId);
+    }
+    return grouped;
+  }
+
+  private _getCameraEntity(): string | undefined {
+    return this._domainEntityIds(["camera"])[0];
+  }
+
+  private _computeActiveAlertStates(): HassEntityState[] {
+    const areaId = this._config?.area;
+    const area = areaId ? this._registries?.areas?.[areaId] : undefined;
     const alertClasses = this._config?.alert_classes;
     const excludeEntities = this._config?.exclude_entities;
     if (!area || !alertClasses) {
       return [];
     }
-    const groupedEntities = this._groupedBinarySensorEntityIds(
-      this.hass.entities,
-      area.area_id,
+    const groupedEntities = this._groupedEntityIds(
+      "binary_sensor",
       alertClasses,
       excludeEntities
     );
@@ -350,9 +417,7 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
             return [];
           }
           return entityIds
-            .map(
-              (entityId) => this.hass.states[entityId] as HassEntity | undefined
-            )
+            .map((entityId) => this._areaStates[entityId])
             .filter((stateObj) => stateObj?.state === BINARY_STATE_ON);
         })
         .filter((activeAlerts) => activeAlerts.length > 0)
@@ -369,11 +434,11 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
     }
 
     // Only render the first one when using a badge
-    const stateObj = states[0] as HassEntity | undefined;
+    const stateObj = states[0] as HassEntityState | undefined;
 
     return html`
       <ha-tile-badge class="alert-badge">
-        <ha-state-icon .hass=${this.hass} .stateObj=${stateObj}></ha-state-icon>
+        <ha-state-icon .stateObj=${stateObj}></ha-state-icon>
       </ha-tile-badge>
     `;
   }
@@ -389,10 +454,7 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
         ${states.map(
           (stateObj) => html`
             <div class="alert">
-              <ha-state-icon
-                .hass=${this.hass}
-                .stateObj=${stateObj}
-              ></ha-state-icon>
+              <ha-state-icon .stateObj=${stateObj}></ha-state-icon>
             </div>
           `
         )}
@@ -402,37 +464,41 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
 
   private _computeSensorsDisplay(): string | undefined {
     const areaId = this._config?.area;
-    const area = areaId ? this.hass.areas[areaId] : undefined;
+    const area = areaId ? this._registries?.areas?.[areaId] : undefined;
     const sensorClasses = this._config?.sensor_classes;
     const excludeEntities = this._config?.exclude_entities;
-    if (!area || !sensorClasses) {
+    const states = this._areaStates;
+    const sensorStates = this._areaSensorStates;
+    const entities = this._registries?.entities;
+    const formatters = this._formatters;
+    if (!area || !sensorClasses || !entities || !formatters || !this._i18n) {
       return undefined;
     }
+    const locale = this._i18n.locale;
 
-    const groupedEntities = this._groupedSensorEntityIds(
-      this.hass.entities,
-      area.area_id,
+    const groupedEntities = this._groupedEntityIds(
+      "sensor",
       sensorClasses,
       excludeEntities
     );
 
-    const sensorStates = sensorClasses
+    return sensorClasses
       .map((sensorClass) => {
         if (sensorClass === "temperature" && area.temperature_entity_id) {
-          const stateObj = this.hass.states[area.temperature_entity_id] as
-            | HassEntity
-            | undefined;
-          return !stateObj || isUnavailableState(stateObj.state)
+          const stateObj = sensorStates?.[area.temperature_entity_id];
+          return !stateObj ||
+            stateObj.state === UNAVAILABLE ||
+            stateObj.state === UNKNOWN
             ? ""
-            : this.hass.formatEntityState(stateObj);
+            : formatters.formatEntityState(stateObj);
         }
         if (sensorClass === "humidity" && area.humidity_entity_id) {
-          const stateObj = this.hass.states[area.humidity_entity_id] as
-            | HassEntity
-            | undefined;
-          return !stateObj || isUnavailableState(stateObj.state)
+          const stateObj = sensorStates?.[area.humidity_entity_id];
+          return !stateObj ||
+            stateObj.state === UNAVAILABLE ||
+            stateObj.state === UNKNOWN
             ? ""
-            : this.hass.formatEntityState(stateObj);
+            : formatters.formatEntityState(stateObj);
         }
 
         const sensorEntityIds = groupedEntities.get(sensorClass) || [];
@@ -444,10 +510,11 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
         const devicesWithSensorValues = new Set<string>();
 
         for (const entityId of sensorEntityIds) {
-          const stateObj = this.hass.states[entityId];
+          const stateObj = states[entityId];
           if (
             stateObj &&
-            !isUnavailableState(stateObj.state) &&
+            stateObj.state !== UNAVAILABLE &&
+            stateObj.state !== UNKNOWN &&
             isNumericState(stateObj) &&
             !isNaN(Number(stateObj.state))
           ) {
@@ -457,7 +524,7 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
             if (stateObj.attributes.unit_of_measurement === uom) {
               values.push(Number(stateObj.state));
               // Track the device this sensor belongs to
-              const entityEntry = this.hass.entities[entityId];
+              const entityEntry = entities[entityId];
               if (entityEntry?.device_id) {
                 devicesWithSensorValues.add(entityEntry.device_id);
               }
@@ -468,20 +535,17 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
         // Collect values from additional attribute sources
         const attrSources = SENSOR_ATTRIBUTE_SOURCES[sensorClass];
         if (attrSources) {
-          const domains = [...new Set(attrSources.map((s) => s.domain))];
           const attrEntityIds = this._domainEntityIds(
-            this.hass.entities,
-            area.area_id,
-            domains,
+            attrSources.map((s) => s.domain),
             excludeEntities
           );
 
           for (const entityId of attrEntityIds) {
-            const stateObj = this.hass.states[entityId];
+            const stateObj = states[entityId];
             if (!stateObj) continue;
 
             // Skip if this entity's device already has a sensor contributing values
-            const entityEntry = this.hass.entities[entityId];
+            const entityEntry = entities[entityId];
             if (
               entityEntry?.device_id &&
               devicesWithSensorValues.has(entityEntry.device_id)
@@ -512,25 +576,18 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
           ? values.reduce((acc, v) => acc + v, 0)
           : this._computeMedianValue(values);
 
-        const formattedValue = formatNumber(value, this.hass.locale, {
+        return formatNumberWithUnit(value, uom, locale, {
           maximumFractionDigits: 1,
         });
-        const formattedUnit = uom
-          ? `${blankBeforeUnit(uom, this.hass.locale)}${uom}`
-          : "";
-
-        return `${formattedValue}${formattedUnit}`;
       })
       .filter(Boolean)
       .join(STRINGS_SEPARATOR_DOT);
-
-    return sensorStates;
   }
 
   private _getAttributeUnit(sensorClass: string, domain: string): string {
     // Return the expected unit for attributes from specific domains
     if (sensorClass === "temperature" && domain === "climate") {
-      return this.hass.config.unit_system.temperature;
+      return this._hassConfig?.unit_system.temperature ?? "";
     }
     if (sensorClass === "humidity") {
       return "%";
@@ -555,15 +612,13 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
     return config.features_position || "bottom";
   });
 
-  private _displayedFeatures = memoizeOne((config: AreaCardConfig) => {
-    const features = config.features || [];
-    const featurePosition = this._featurePosition(config);
+  private _featureLayout = memoizeOne((config: AreaCardConfig) =>
+    computeCardFeatureLayout(config.features, this._featurePosition(config))
+  );
 
-    if (featurePosition === "inline") {
-      return features.slice(0, 1);
-    }
-    return features;
-  });
+  private _featureRows = memoizeOne((config: AreaCardConfig) =>
+    computeCardFeatureRows(config.features, this._featurePosition(config))
+  );
 
   public willUpdate(changedProps: PropertyValues) {
     if (changedProps.has("_config") || this._ratio === null) {
@@ -578,17 +633,17 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
   }
 
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._registries?.areas || !this._i18n) {
       return nothing;
     }
 
     const areaId = this._config?.area;
-    const area = areaId ? this.hass.areas[areaId] : undefined;
+    const area = areaId ? this._registries.areas[areaId] : undefined;
 
     if (!area) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${this.hass.localize("ui.card.area.area_not_found")}
+        <hui-warning>
+          ${this._i18n.localize("ui.card.area.area_not_found")}
         </hui-warning>
       `;
     }
@@ -597,18 +652,16 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
 
     const name = this._config.name || computeAreaName(area);
 
-    const primary = name;
     const secondary = this._computeSensorsDisplay();
 
     const featurePosition = this._featurePosition(this._config);
-    const features = this._displayedFeatures(this._config);
+    const features = this._featureLayout(this._config);
+    const hasFeatures = features.inline.length > 0 || features.below.length > 0;
 
     const displayType = this._config.display_type || "picture";
 
     const cameraEntityId =
-      displayType === "camera"
-        ? this._getCameraEntity(this.hass.entities, area.area_id)
-        : undefined;
+      displayType === "camera" ? this._getCameraEntity() : undefined;
 
     const ignoreAspectRatio = this.layout === "grid" || this.layout === "panel";
 
@@ -620,55 +673,79 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
       "--tile-color": color,
     };
 
+    /* the picture takes the extra height, so only the compact type reserves a row */
+    const fixedInfoHeight =
+      displayType === "compact" &&
+      this.layout === "grid" &&
+      this._config.grid_options?.rows !== "auto";
+
     return html`
-      <ha-card style=${styleMap(style)}>
-        ${displayType === "compact"
-          ? nothing
-          : html`
-              <div class="header">
-                <div
-                  class="picture"
-                  @action=${this._handleImageAction}
-                  .actionHandler=${this._hasImageAction
-                    ? actionHandler()
-                    : nothing}
-                  role=${ifDefined(this._hasImageAction ? "button" : undefined)}
-                  tabindex=${ifDefined(this._hasImageAction ? "0" : undefined)}
-                >
-                  ${(displayType === "picture" || displayType === "camera") &&
-                  (cameraEntityId || area.picture)
-                    ? html`
-                        <hui-image
-                          .cameraImage=${cameraEntityId}
-                          .cameraView=${this._config.camera_view}
-                          .image=${area.picture ? area.picture : undefined}
-                          .hass=${this.hass}
-                          fit-mode="cover"
-                          .aspectRatio=${ignoreAspectRatio
-                            ? undefined
-                            : this._config.aspect_ratio || DEFAULT_ASPECT_RATIO}
-                        ></hui-image>
-                      `
-                    : html`
-                        <ha-aspect-ratio
-                          .aspectRatio=${ignoreAspectRatio
-                            ? undefined
-                            : this._config.aspect_ratio || DEFAULT_ASPECT_RATIO}
-                        >
-                          <div class="icon-container">
-                            ${area.icon
-                              ? html`<ha-icon .icon=${area.icon}></ha-icon>`
-                              : nothing}
-                          </div>
-                        </ha-aspect-ratio>
-                      `}
+      <ha-card
+        style=${styleMap(style)}
+        role=${ifDefined(hasFeatures ? "group" : undefined)}
+        aria-labelledby=${ifDefined(hasFeatures ? "name" : undefined)}
+      >
+        ${
+          displayType === "compact"
+            ? nothing
+            : html`
+                <div class="header">
+                  <div
+                    class="picture"
+                    @action=${this._handleImageAction}
+                    .actionHandler=${
+                      this._hasImageAction ? actionHandler() : nothing
+                    }
+                    role=${ifDefined(this._hasImageAction ? "button" : undefined)}
+                    tabindex=${ifDefined(this._hasImageAction ? "0" : undefined)}
+                  >
+                    ${
+                      (displayType === "picture" || displayType === "camera") &&
+                      (cameraEntityId || area.picture)
+                        ? html`
+                            <hui-image
+                              .cameraImage=${cameraEntityId}
+                              .cameraView=${this._config.camera_view}
+                              .image=${area.picture ? area.picture : undefined}
+                              fit-mode="cover"
+                              .aspectRatio=${
+                                ignoreAspectRatio
+                                  ? undefined
+                                  : this._config.aspect_ratio ||
+                                    DEFAULT_ASPECT_RATIO
+                              }
+                            ></hui-image>
+                          `
+                        : html`
+                            <ha-aspect-ratio
+                              .aspectRatio=${
+                                ignoreAspectRatio
+                                  ? undefined
+                                  : this._config.aspect_ratio ||
+                                    DEFAULT_ASPECT_RATIO
+                              }
+                            >
+                              <div class="icon-container">
+                                ${
+                                  area.icon
+                                    ? html`<ha-icon
+                                        .icon=${area.icon}
+                                      ></ha-icon>`
+                                    : nothing
+                                }
+                              </div>
+                            </ha-aspect-ratio>
+                          `
+                    }
+                  </div>
+                  ${this._renderAlertSensors()}
                 </div>
-                ${this._renderAlertSensors()}
-              </div>
-            `}
+              `
+        }
         <ha-tile-container
           .featurePosition=${featurePosition}
           .vertical=${Boolean(this._config.vertical)}
+          .fixedInfoHeight=${fixedInfoHeight}
           .interactive=${Boolean(this._hasCardAction)}
           @action=${this._handleAction}
         >
@@ -677,27 +754,50 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
             .icon=${icon}
             .iconPath=${icon ? undefined : mdiTextureBox}
           >
-            ${displayType === "compact"
-              ? this._renderAlertSensorBadge()
-              : nothing}
+            ${
+              displayType === "compact"
+                ? this._renderAlertSensorBadge()
+                : nothing
+            }
           </ha-tile-icon>
           <ha-tile-info
             slot="info"
-            .primary=${primary}
+            class=${ifDefined(
+              this._config.vertical && fixedInfoHeight ? "twoline" : undefined
+            )}
             .secondary=${secondary}
-          ></ha-tile-info>
-          ${features.length > 0
-            ? html`
-                <hui-card-features
-                  slot="features"
-                  .hass=${this.hass}
-                  .context=${this._featureContext}
-                  .color=${this._config.color}
-                  .features=${features}
-                  .position=${featurePosition}
-                ></hui-card-features>
-              `
-            : nothing}
+          >
+            <span slot="primary" id="name">${name}</span>
+          </ha-tile-info>
+          ${
+            features.inline.length > 0
+              ? html`
+                  <hui-card-features
+                    slot="features-inline"
+                    .hass=${this.hass}
+                    .context=${this._featureContext}
+                    .color=${this._config.color}
+                    .features=${features.inline}
+                    .position=${featurePosition}
+                  ></hui-card-features>
+                `
+              : nothing
+          }
+          ${
+            features.below.length > 0
+              ? html`
+                  <hui-card-features
+                    slot="features"
+                    .columns=${features.columns}
+                    .hass=${this.hass}
+                    .context=${this._featureContext}
+                    .color=${this._config.color}
+                    .features=${features.below}
+                    .position=${"bottom"}
+                  ></hui-card-features>
+                `
+              : nothing
+          }
         </ha-tile-container>
       </ha-card>
     `;
@@ -799,6 +899,17 @@ export class HuiAreaCard extends LitElement implements LovelaceCard {
         align-items: center;
         justify-content: center;
         color: white;
+      }
+      ha-tile-info.twoline {
+        /* two wrapped lines inside the 32px ha-tile-container reserves */
+        --_tile-info-fixed-primary-line-height: var(--ha-space-4);
+      }
+      ha-tile-info.twoline > [slot="primary"] {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
       }
     `,
   ];

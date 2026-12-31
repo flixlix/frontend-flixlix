@@ -1,27 +1,31 @@
 import type { TemplateResult } from "lit";
-import { css, html, LitElement } from "lit";
+import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import type { UnsubscribeFunc } from "home-assistant-js-websocket";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import { extractSearchParam } from "../../../../common/url/search-params";
 import "../../../../components/ha-assist-pipeline-picker";
 import "../../../../components/ha-button";
 import "../../../../components/ha-checkbox";
 import type { HaCheckbox } from "../../../../components/ha-checkbox";
-import "../../../../components/ha-formfield";
-import "../../../../components/ha-textfield";
-import type { HaTextField } from "../../../../components/ha-textfield";
+import "../../../../components/ha-secure-connection-alert";
+import "../../../../components/input/ha-input";
+import type { HaInput } from "../../../../components/input/ha-input";
 import type {
   PipelineRun,
   PipelineRunOptions,
 } from "../../../../data/assist_pipeline";
 import { runDebugAssistPipeline } from "../../../../data/assist_pipeline";
+import { connectionContext } from "../../../../data/context";
 import {
   showAlertDialog,
   showPromptDialog,
 } from "../../../../dialogs/generic/show-dialog-box";
 import "../../../../layouts/hass-subpage";
 import { haStyle } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantConnection } from "../../../../types";
 import { AudioRecorder } from "../../../../util/audio-recorder";
 import { fileDownload } from "../../../../util/file_download";
 import "./assist-render-pipeline-run";
@@ -30,9 +34,12 @@ import { subscribeChatLog } from "../../../../data/chat_log";
 
 @customElement("assist-pipeline-run-debug")
 export class AssistPipelineRunDebug extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: HomeAssistantConnection;
 
   @state() private _pipelineRuns: PipelineRun[] = [];
 
@@ -40,7 +47,7 @@ export class AssistPipelineRunDebug extends LitElement {
   private _continueConversationCheckbox!: HaCheckbox;
 
   @query("#continue-conversation-text")
-  private _continueConversationTextField?: HaTextField;
+  private _continueConversationTextField?: HaInput;
 
   private _audioBuffer?: Int16Array[];
 
@@ -60,125 +67,130 @@ export class AssistPipelineRunDebug extends LitElement {
     return html`
       <hass-subpage
         .narrow=${this.narrow}
-        .hass=${this.hass}
-        .header=${this.hass.localize(
+        back-path="/config/voice-assistants/assistants"
+        .header=${this._localize(
           "ui.panel.config.voice_assistants.debug.pipeline.header"
         )}
       >
-        ${this._pipelineRuns.length > 0
-          ? html`
-              <ha-button
-                slot="toolbar-icon"
-                @click=${this._clearConversation}
-                .disabled=${!this._finished}
-                appearance="plain"
-              >
-                ${this.hass.localize("ui.common.clear")}
-              </ha-button>
-              <ha-button
-                appearance="plain"
-                slot="toolbar-icon"
-                @click=${this._downloadConversation}
-              >
-                ${this.hass.localize("ui.common.download")}
-              </ha-button>
-            `
-          : ""}
+        ${
+          this._pipelineRuns.length > 0
+            ? html`
+                <ha-button
+                  slot="toolbar-icon"
+                  @click=${this._clearConversation}
+                  .disabled=${!this._finished}
+                  appearance="plain"
+                >
+                  ${this._localize("ui.common.clear")}
+                </ha-button>
+                <ha-button
+                  appearance="plain"
+                  slot="toolbar-icon"
+                  @click=${this._downloadConversation}
+                >
+                  ${this._localize("ui.common.download")}
+                </ha-button>
+              `
+            : ""
+        }
 
         <div class="content">
           <div class="start-row">
-            ${this._pipelineRuns.length === 0
-              ? html`
-                  <ha-assist-pipeline-picker
-                    .hass=${this.hass}
-                    .value=${this._pipelineId}
-                    @value-changed=${this._pipelinePicked}
-                  ></ha-assist-pipeline-picker>
-                  <div class="start-buttons">
-                    <ha-button
-                      appearance="filled"
-                      @click=${this._runTextPipeline}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.voice_assistants.debug.pipeline.run_text_pipeline"
-                      )}
-                    </ha-button>
-                    <ha-button
-                      appearance="filled"
-                      @click=${this._runAudioPipeline}
-                      .disabled=${!window.isSecureContext ||
-                      // @ts-ignore-next-line
-                      !(window.AudioContext || window.webkitAudioContext)}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.voice_assistants.debug.pipeline.run_audio_pipeline"
-                      )}
-                    </ha-button>
-                    <ha-button
-                      appearance="filled"
-                      @click=${this._runAudioWakeWordPipeline}
-                      .disabled=${!window.isSecureContext ||
-                      // @ts-ignore-next-line
-                      !(window.AudioContext || window.webkitAudioContext)}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.voice_assistants.debug.pipeline.run_audio_with_wake"
-                      )}
-                    </ha-button>
-                  </div>
-                `
-              : this._pipelineRuns[0].init_options!.start_stage === "intent"
+            ${
+              this._pipelineRuns.length === 0
                 ? html`
-                    <ha-textfield
-                      id="continue-conversation-text"
-                      .label=${this.hass.localize(
-                        "ui.panel.config.voice_assistants.debug.pipeline.response"
-                      )}
-                      .disabled=${!this._finished}
-                      @keydown=${this._handleContinueKeyDown}
-                    ></ha-textfield>
-                    <ha-button
-                      @click=${this._runTextPipeline}
-                      .disabled=${!this._finished}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.voice_assistants.debug.pipeline.send"
-                      )}
-                    </ha-button>
-                  `
-                : this._finished
-                  ? this._pipelineRuns[0].init_options!.start_stage ===
-                    "wake_word"
-                    ? html`
-                        <ha-button
-                          appearance="filled"
-                          @click=${this._runAudioWakeWordPipeline}
-                        >
-                          ${this.hass.localize(
-                            "ui.panel.config.voice_assistants.debug.pipeline.continue_listening"
-                          )}
-                        </ha-button>
-                      `
-                    : html`<ha-button
+                    <ha-assist-pipeline-picker
+                      .value=${this._pipelineId}
+                      @value-changed=${this._pipelinePicked}
+                    ></ha-assist-pipeline-picker>
+                    ${
+                      !window.isSecureContext
+                        ? html`<ha-secure-connection-alert
+                            feature="microphone"
+                          ></ha-secure-connection-alert>`
+                        : nothing
+                    }
+                    <div class="start-buttons">
+                      <ha-button
+                        appearance="filled"
+                        @click=${this._runTextPipeline}
+                      >
+                        ${this._localize(
+                          "ui.panel.config.voice_assistants.debug.pipeline.run_text_pipeline"
+                        )}
+                      </ha-button>
+                      <ha-button
                         appearance="filled"
                         @click=${this._runAudioPipeline}
+                        .disabled=${
+                          !window.isSecureContext || !("AudioContext" in window)
+                        }
                       >
-                        ${this.hass.localize(
-                          "ui.panel.config.voice_assistants.debug.pipeline.continue_talking"
+                        ${this._localize(
+                          "ui.panel.config.voice_assistants.debug.pipeline.run_audio_pipeline"
                         )}
-                      </ha-button>`
-                  : html`
-                      <ha-formfield
-                        .label=${this.hass.localize(
-                          "ui.panel.config.voice_assistants.debug.pipeline.continue_conversation"
-                        )}
+                      </ha-button>
+                      <ha-button
+                        appearance="filled"
+                        @click=${this._runAudioWakeWordPipeline}
+                        .disabled=${
+                          !window.isSecureContext || !("AudioContext" in window)
+                        }
                       >
-                        <ha-checkbox
-                          id="continue-conversation"
-                          checked
-                        ></ha-checkbox>
-                      </ha-formfield>
-                    `}
+                        ${this._localize(
+                          "ui.panel.config.voice_assistants.debug.pipeline.run_audio_with_wake"
+                        )}
+                      </ha-button>
+                    </div>
+                  `
+                : this._pipelineRuns[0].init_options!.start_stage === "intent"
+                  ? html`
+                      <ha-input
+                        id="continue-conversation-text"
+                        .label=${this._localize(
+                          "ui.panel.config.voice_assistants.debug.pipeline.response"
+                        )}
+                        .disabled=${!this._finished}
+                        @keydown=${this._handleContinueKeyDown}
+                      ></ha-input>
+                      <ha-button
+                        @click=${this._runTextPipeline}
+                        .disabled=${!this._finished}
+                      >
+                        ${this._localize(
+                          "ui.panel.config.voice_assistants.debug.pipeline.send"
+                        )}
+                      </ha-button>
+                    `
+                  : this._finished
+                    ? this._pipelineRuns[0].init_options!.start_stage ===
+                      "wake_word"
+                      ? html`
+                          <ha-button
+                            appearance="filled"
+                            @click=${this._runAudioWakeWordPipeline}
+                          >
+                            ${this._localize(
+                              "ui.panel.config.voice_assistants.debug.pipeline.continue_listening"
+                            )}
+                          </ha-button>
+                        `
+                      : html`<ha-button
+                          appearance="filled"
+                          @click=${this._runAudioPipeline}
+                        >
+                          ${this._localize(
+                            "ui.panel.config.voice_assistants.debug.pipeline.continue_talking"
+                          )}
+                        </ha-button>`
+                    : html`
+                        <ha-checkbox id="continue-conversation" checked>
+                          ${this._localize(
+                            "ui.panel.config.voice_assistants.debug.pipeline.continue_conversation"
+                          )}
+                        </ha-checkbox>
+                      `
+            }
           </div>
 
           ${this._pipelineRuns.map((run) =>
@@ -186,7 +198,6 @@ export class AssistPipelineRunDebug extends LitElement {
               ? ""
               : html`
                   <assist-render-pipeline-run
-                    .hass=${this.hass}
                     .pipelineRun=${run}
                     .chatLog=${this._chatLog}
                   ></assist-render-pipeline-run>
@@ -217,13 +228,13 @@ export class AssistPipelineRunDebug extends LitElement {
     let text: string | null;
 
     if (textfield) {
-      text = textfield.value;
+      text = textfield.value ?? null;
     } else {
       text = await showPromptDialog(this, {
-        title: this.hass.localize(
+        title: this._localize(
           "ui.panel.config.voice_assistants.debug.pipeline.input_text"
         ),
-        confirmText: this.hass.localize(
+        confirmText: this._localize(
           "ui.panel.config.voice_assistants.debug.pipeline.run"
         ),
       });
@@ -250,6 +261,24 @@ export class AssistPipelineRunDebug extends LitElement {
     );
   }
 
+  private async _startRecorder(audioRecorder: AudioRecorder) {
+    const microphoneError = await audioRecorder.start();
+
+    if (!microphoneError) {
+      return true;
+    }
+
+    this._audioBuffer = undefined;
+    this._finished = true;
+    showAlertDialog(this, {
+      text: this._localize(
+        `ui.dialogs.voice_command.microphone_${microphoneError}`
+      ),
+    });
+
+    return false;
+  }
+
   private async _runAudioWakeWordPipeline() {
     const audioRecorder = new AudioRecorder((data) => {
       if (this._audioBuffer) {
@@ -260,7 +289,10 @@ export class AssistPipelineRunDebug extends LitElement {
     });
 
     this._audioBuffer = [];
-    await audioRecorder.start();
+
+    if (!(await this._startRecorder(audioRecorder))) {
+      return;
+    }
 
     let run: PipelineRun | undefined;
 
@@ -303,7 +335,7 @@ export class AssistPipelineRunDebug extends LitElement {
 
         // Play audio when we're done.
         if (updatedRun.stage === "done" && !updatedRun.error) {
-          const url = updatedRun.tts!.tts_output!.url;
+          const url = this._connection.hassUrl(updatedRun.tts!.tts_output!.url);
           const audio = new Audio(url);
           audio.addEventListener("ended", () => {
             if (
@@ -343,7 +375,10 @@ export class AssistPipelineRunDebug extends LitElement {
     });
 
     this._audioBuffer = [];
-    await audioRecorder.start();
+
+    if (!(await this._startRecorder(audioRecorder))) {
+      return;
+    }
 
     let run: PipelineRun | undefined;
 
@@ -383,7 +418,7 @@ export class AssistPipelineRunDebug extends LitElement {
 
         // Play audio when we're done.
         if (updatedRun.stage === "done") {
-          const url = updatedRun.tts!.tts_output!.url;
+          const url = this._connection.hassUrl(updatedRun.tts!.tts_output!.url);
           const audio = new Audio(url);
           audio.addEventListener("ended", () => {
             if (
@@ -418,7 +453,7 @@ export class AssistPipelineRunDebug extends LitElement {
     let added = false;
     try {
       await runDebugAssistPipeline(
-        this.hass,
+        this._connection.connection,
         (updatedRun) => {
           if (added) {
             this._pipelineRuns = [updatedRun, ...this._pipelineRuns.slice(1)];
@@ -440,14 +475,18 @@ export class AssistPipelineRunDebug extends LitElement {
             }
             this._chatLogSubscription = {
               conversationId,
-              unsub: subscribeChatLog(this.hass, conversationId, (chatLog) => {
-                if (chatLog) {
-                  this._chatLog = chatLog;
-                } else {
-                  this._chatLogSubscription?.unsub.then((unsub) => unsub());
-                  this._chatLogSubscription = null;
+              unsub: subscribeChatLog(
+                this._connection.connection,
+                conversationId,
+                (chatLog) => {
+                  if (chatLog) {
+                    this._chatLog = chatLog;
+                  } else {
+                    this._chatLogSubscription?.unsub.then((unsub) => unsub());
+                    this._chatLogSubscription = null;
+                  }
                 }
-              }),
+              ),
             };
             this._chatLogSubscription.unsub.catch(() => {
               this._chatLogSubscription = null;
@@ -462,7 +501,7 @@ export class AssistPipelineRunDebug extends LitElement {
       );
     } catch (err: any) {
       await showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._localize(
           "ui.panel.config.voice_assistants.debug.pipeline.error_starting"
         ),
         text: err.message || err,
@@ -471,13 +510,13 @@ export class AssistPipelineRunDebug extends LitElement {
   }
 
   private _sendAudioChunk(chunk: Int16Array) {
-    this.hass.connection.socket!.binaryType = "arraybuffer";
+    this._connection.connection.socket!.binaryType = "arraybuffer";
     // Turn into 8 bit so we can prefix our handler ID.
     const data = new Uint8Array(1 + chunk.length * 2);
     data[0] = this._pipelineRuns[0].run.runner_data.stt_binary_handler_id!;
     data.set(new Uint8Array(chunk.buffer), 1);
 
-    this.hass.connection.socket!.send(data);
+    this._connection.connection.socket!.send(data);
   }
 
   private _handleContinueKeyDown(ev) {
@@ -508,7 +547,7 @@ export class AssistPipelineRunDebug extends LitElement {
     css`
       .content {
         padding: 24px 0 32px;
-        max-width: 600px;
+        max-width: var(--ha-content-width-narrow);
         margin: 0 auto;
         direction: ltr;
       }
@@ -532,7 +571,11 @@ export class AssistPipelineRunDebug extends LitElement {
         width: 100%;
         margin-bottom: 16px;
       }
-      .start-row ha-textfield {
+      ha-secure-connection-alert {
+        width: 100%;
+        margin-bottom: 16px;
+      }
+      .start-row ha-input {
         flex: 1;
       }
       assist-render-pipeline-run {

@@ -10,18 +10,19 @@ export interface AnalyticsPreferences {
 
 export interface Analytics {
   preferences: AnalyticsPreferences;
+  onboarded: boolean;
 }
 
-export const getAnalyticsDetails = (hass: HomeAssistant) =>
-  hass.callWS<Analytics>({
+export const getAnalyticsDetails = (callWS: HomeAssistant["callWS"]) =>
+  callWS<Analytics>({
     type: "analytics",
   });
 
 export const setAnalyticsPreferences = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   preferences: AnalyticsPreferences
 ) =>
-  hass.callWS<AnalyticsPreferences>({
+  callWS<{ preferences: AnalyticsPreferences }>({
     type: "analytics/preferences",
     preferences,
   });

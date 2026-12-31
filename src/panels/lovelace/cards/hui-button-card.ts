@@ -1,17 +1,17 @@
-import { consume } from "@lit/context";
-import type {
-  HassConfig,
-  HassEntities,
-  HassEntity,
-} from "home-assistant-js-websocket";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, state } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../common/decorators/consume";
 import { computeCssColor } from "../../../common/color/compute-color";
 import { DOMAINS_TOGGLE } from "../../../common/const";
-import { transform } from "../../../common/decorators/transform";
+import {
+  consumeEntityRegistryEntry,
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
@@ -23,25 +23,20 @@ import {
 } from "../../../common/entity/state_color";
 import { isValidEntityId } from "../../../common/entity/valid_entity_id";
 import { iconColorCSS } from "../../../common/style/icon_color_css";
-import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-card";
 import "../../../components/ha-ripple";
 import { CLIMATE_HVAC_ACTION_TO_MODE } from "../../../data/climate";
 import {
   configContext,
-  entitiesContext,
-  localeContext,
-  localizeContext,
-  statesContext,
-  themesContext,
+  formattersContext,
+  uiContext,
 } from "../../../data/context";
 import type { EntityRegistryDisplayEntry } from "../../../data/entity/entity_registry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import type { FrontendLocaleData } from "../../../data/translation";
 import type { Themes } from "../../../data/ws-themes";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistant, HomeAssistantFormatters } from "../../../types";
 import { actionHandler } from "../common/directives/action-handler-directive";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
 import { findEntities } from "../common/find-entities";
 import { hasAction } from "../common/has-action";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
@@ -51,6 +46,21 @@ import type {
   LovelaceGridOptions,
 } from "../types";
 import type { ButtonCardConfig } from "./types";
+
+const EMPTY_STATE_OBJ = {
+  state: "unavailable",
+  attributes: {
+    friendly_name: "",
+  },
+  entity_id: "___.empty",
+  context: {
+    id: "",
+    parent_id: null,
+    user_id: null,
+  },
+  last_changed: "",
+  last_updated: "",
+} satisfies HassEntityState;
 
 export const getEntityDefaultButtonAction = (entityId?: string) =>
   entityId && DOMAINS_TOGGLE.has(computeDomain(entityId))
@@ -84,44 +94,38 @@ export class HuiButtonCard extends LitElement implements LovelaceCard {
     };
   }
 
-  public hass!: HomeAssistant;
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
 
   @state() private _config?: ButtonCardConfig;
 
   @state()
-  @consume<any>({ context: statesContext, subscribe: true })
-  @transform({
-    transformer: function (this: HuiButtonCard, value: HassEntities) {
-      return this._config?.entity ? value?.[this._config?.entity] : undefined;
-    },
-    watch: ["_config"],
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
   })
-  private _stateObj?: HassEntity;
+  private _themes!: Themes;
 
   @state()
-  @consume({ context: themesContext, subscribe: true })
-  _themes!: Themes;
-
-  @state()
-  @consume({ context: localizeContext, subscribe: true })
-  _localize!: LocalizeFunc;
-
-  @state()
-  @consume({ context: localeContext, subscribe: true })
-  _locale!: FrontendLocaleData;
-
-  @state()
-  @consume({ context: configContext, subscribe: true })
-  _hassConfig!: HassConfig;
-
-  @state()
-  @consume<any>({ context: entitiesContext, subscribe: true })
-  @transform<HomeAssistant["entities"], EntityRegistryDisplayEntry>({
-    transformer: function (this: HuiButtonCard, value) {
-      return this._config?.entity ? value?.[this._config?.entity] : undefined;
-    },
-    watch: ["_config"],
-  })
+  @consumeEntityRegistryEntry({ entityIdPath: ["_config", "entity"] })
   _entity?: EntityRegistryDisplayEntry;
 
   public getCardSize(): number {
@@ -170,22 +174,21 @@ export class HuiButtonCard extends LitElement implements LovelaceCard {
   }
 
   protected render() {
-    if (!this._config || !this._localize || !this._locale) {
+    if (!this._config) {
       return nothing;
     }
-    const stateObj = this._stateObj;
+    const stateObj = this._stateObj ?? undefined;
 
     if (this._config.entity && !stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
-    const name = computeLovelaceEntityName(
-      this.hass,
-      stateObj,
+    const name = this._formatters.formatEntityName(
+      stateObj || EMPTY_STATE_OBJ,
       this._config.name
     );
 
@@ -209,34 +212,41 @@ export class HuiButtonCard extends LitElement implements LovelaceCard {
         })}
       >
         <ha-ripple></ha-ripple>
-        ${this._config.show_icon
-          ? html`
-              <ha-state-icon
-                tabindex="-1"
-                data-domain=${ifDefined(
-                  stateObj ? computeStateDomain(stateObj) : undefined
-                )}
-                data-state=${ifDefined(stateObj?.state)}
-                .icon=${this._config.icon}
-                .hass=${this.hass}
-                .stateObj=${stateObj}
-                style=${styleMap({
-                  filter: stateObj ? stateColorBrightness(stateObj) : undefined,
-                  height: this._config.icon_height
-                    ? this._config.icon_height
-                    : undefined,
-                })}
-              ></ha-state-icon>
-            `
-          : nothing}
-        ${this._config.show_name
-          ? html`<span tabindex="-1" .title=${name}>${name}</span>`
-          : nothing}
-        ${this._config.show_state && stateObj
-          ? html`<span class="state">
-              ${this.hass.formatEntityState(stateObj)}
-            </span>`
-          : nothing}
+        ${
+          this._config.show_icon
+            ? html`
+                <ha-state-icon
+                  tabindex="-1"
+                  data-domain=${ifDefined(
+                    stateObj ? computeStateDomain(stateObj) : undefined
+                  )}
+                  data-state=${ifDefined(stateObj?.state)}
+                  .icon=${this._config.icon}
+                  .stateObj=${stateObj}
+                  style=${styleMap({
+                    filter: stateObj
+                      ? stateColorBrightness(stateObj)
+                      : undefined,
+                    height: this._config.icon_height
+                      ? this._config.icon_height
+                      : undefined,
+                  })}
+                ></ha-state-icon>
+              `
+            : nothing
+        }
+        ${
+          this._config.show_name
+            ? html`<span tabindex="-1" .title=${name}>${name}</span>`
+            : nothing
+        }
+        ${
+          this._config.show_state && stateObj
+            ? html`<span class="state">
+                ${this._formatters.formatEntityState(stateObj)}
+              </span>`
+            : nothing
+        }
       </ha-card>
     `;
   }
@@ -249,12 +259,9 @@ export class HuiButtonCard extends LitElement implements LovelaceCard {
     if (!changedProps.has("_themes") && !changedProps.has("_config")) {
       return;
     }
-    const oldThemes = changedProps.get("_themes") as
-      | HomeAssistant["themes"]
-      | undefined;
+    const oldThemes = changedProps.get("_themes") as Themes | undefined;
     const oldConfig = changedProps.get("_config") as
-      | ButtonCardConfig
-      | undefined;
+      ButtonCardConfig | undefined;
 
     if (
       (changedProps.has("_themes") &&
@@ -335,7 +342,7 @@ export class HuiButtonCard extends LitElement implements LovelaceCard {
   }
 
   private _computeColor(
-    stateObj: HassEntity | undefined,
+    stateObj: HassEntityState | undefined,
     config: ButtonCardConfig
   ): string | undefined {
     if (config.color) {

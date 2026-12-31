@@ -1,6 +1,9 @@
-import type { Condition } from "../../../panels/lovelace/common/validate-condition";
+import type { VisibilityCondition } from "../../../panels/lovelace/common/validate-condition";
+import type { LovelaceBadgeConfig } from "./badge";
 import type { LovelaceCardConfig } from "./card";
 import type { LovelaceStrategyConfig } from "./strategy";
+
+export const DEFAULT_SECTION_COLUMN_SPAN = 1;
 
 export const DEFAULT_SECTION_BACKGROUND_OPACITY = 50;
 
@@ -10,7 +13,7 @@ export interface LovelaceSectionBackgroundConfig {
 }
 
 export interface LovelaceBaseSectionConfig {
-  visibility?: Condition[];
+  visibility?: VisibilityCondition[];
   disabled?: boolean;
   column_span?: number;
   row_span?: number;
@@ -19,11 +22,14 @@ export interface LovelaceBaseSectionConfig {
    * @deprecated Use heading card instead.
    */
   title?: string;
+  theme?: string;
 }
 
 export interface LovelaceSectionConfig extends LovelaceBaseSectionConfig {
   type?: string;
   cards?: LovelaceCardConfig[];
+  badges?: LovelaceBadgeConfig[];
+  sections?: LovelaceSectionRawConfig[];
 }
 
 export interface LovelaceStrategySectionConfig extends LovelaceBaseSectionConfig {
@@ -31,8 +37,7 @@ export interface LovelaceStrategySectionConfig extends LovelaceBaseSectionConfig
 }
 
 export type LovelaceSectionRawConfig =
-  | LovelaceSectionConfig
-  | LovelaceStrategySectionConfig;
+  LovelaceSectionConfig | LovelaceStrategySectionConfig;
 
 export function resolveSectionBackground(
   background: boolean | LovelaceSectionBackgroundConfig | undefined
@@ -41,6 +46,12 @@ export function resolveSectionBackground(
     return background ? {} : undefined;
   }
   return background;
+}
+
+export function hasSectionBackground(
+  section: LovelaceBaseSectionConfig
+): boolean {
+  return resolveSectionBackground(section.background) !== undefined;
 }
 
 export function isStrategySection(

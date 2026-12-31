@@ -1,10 +1,10 @@
 import type {
   Connection,
-  HassEntity,
+  HassEntityState,
   UnsubscribeFunc,
 } from "home-assistant-js-websocket";
 
-export interface PersitentNotificationEntity extends HassEntity {
+export interface PersitentNotificationEntity extends HassEntityState {
   notification_id?: string;
   created_at?: string;
   title?: string;
@@ -15,8 +15,7 @@ export interface PersistentNotification {
   created_at: string;
   message: string;
   notification_id: string;
-  title: string;
-  status: "read" | "unread";
+  title: string | null;
 }
 
 export type PersistentNotifications = Record<string, PersistentNotification>;
@@ -57,6 +56,10 @@ class NotificationStream {
       for (const notificationId of Object.keys(streamMessage.notifications)) {
         delete this.notifications[notificationId];
       }
+    } else if (streamMessage.type === "current") {
+      // Sent on (re)subscribe, so it replaces what we had: notifications
+      // dismissed while disconnected must not stay behind
+      this.notifications = { ...streamMessage.notifications };
     } else {
       this.notifications = {
         ...this.notifications,

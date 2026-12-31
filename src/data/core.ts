@@ -1,4 +1,3 @@
-import type { HassConfig } from "home-assistant-js-websocket";
 import type { HomeAssistant } from "../types";
 
 export interface ConfigUpdateValues {
@@ -14,6 +13,7 @@ export interface ConfigUpdateValues {
   currency?: string | null;
   country?: string | null;
   language?: string | null;
+  update_units?: boolean;
 }
 
 export interface CheckConfigResult {
@@ -23,18 +23,18 @@ export interface CheckConfigResult {
 }
 
 export const saveCoreConfig = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   values: Partial<ConfigUpdateValues>
 ) =>
-  hass.callWS<HassConfig>({
+  callWS<undefined>({
     type: "config/core/update",
     ...values,
   });
 
-export const detectCoreConfig = (hass: HomeAssistant) =>
-  hass.callWS<Partial<ConfigUpdateValues>>({
+export const detectCoreConfig = (callWS: HomeAssistant["callWS"]) =>
+  callWS<Partial<ConfigUpdateValues>>({
     type: "config/core/detect",
   });
 
-export const checkCoreConfig = (hass: HomeAssistant) =>
-  hass.callApi<CheckConfigResult>("POST", "config/core/check_config");
+export const checkCoreConfig = (callApi: HomeAssistant["callApi"]) =>
+  callApi<CheckConfigResult>("POST", "config/core/check_config");

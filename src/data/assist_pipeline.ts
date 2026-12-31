@@ -1,5 +1,14 @@
+import type { Connection } from "home-assistant-js-websocket";
 import type { HomeAssistant } from "../types";
-import type { ConversationResult } from "./conversation";
+import type {
+  ChatLogAssistantContent,
+  ChatLogToolResult,
+  ChatLogToolResultContent,
+} from "./chat_log";
+import {
+  conversationAgentHandlesAudio,
+  type ConversationResult,
+} from "./conversation";
 import type { SpeechMetadata } from "./stt";
 
 export interface AssistPipeline {
@@ -8,7 +17,7 @@ export interface AssistPipeline {
   language: string;
   conversation_engine: string;
   conversation_language: string | null;
-  prefer_local_intents?: boolean;
+  prefer_local_intents: boolean;
   stt_engine: string | null;
   stt_language: string | null;
   tts_engine: string | null;
@@ -18,9 +27,14 @@ export interface AssistPipeline {
   wake_word_id: string | null;
 }
 
+// Core lists a conversation entity that hears and speaks itself as a pipeline.
+// The pipeline is not stored, and its ID is the entity ID.
+export const isConversationEntityPipeline = (pipeline: AssistPipeline) =>
+  pipeline.id.startsWith("conversation.");
+
 export interface AssistDevice {
   device_id: string;
-  pipeline_entity: string;
+  pipeline_entity: string | null;
 }
 
 export interface AssistPipelineMutableParams {
@@ -53,6 +67,7 @@ interface PipelineRunStartEvent extends PipelineEventBase {
     pipeline: string;
     language: string;
     conversation_id: string;
+    satellite_id?: string;
     runner_data: {
       stt_binary_handler_id: number | null;
       timeout: number;
@@ -61,12 +76,13 @@ interface PipelineRunStartEvent extends PipelineEventBase {
       token: string;
       url: string;
       mime_type: string;
+      stream_response: boolean;
     };
   };
 }
 interface PipelineRunEndEvent extends PipelineEventBase {
   type: "run-end";
-  data: Record<string, never>;
+  data: null;
 }
 
 interface PipelineErrorEvent extends PipelineEventBase {
@@ -80,14 +96,21 @@ interface PipelineErrorEvent extends PipelineEventBase {
 interface PipelineWakeWordStartEvent extends PipelineEventBase {
   type: "wake_word-start";
   data: {
-    engine: string;
-    metadata: SpeechMetadata;
+    entity_id: string;
+    metadata: Omit<SpeechMetadata, "language">;
+    timeout: number;
   };
 }
 
 interface PipelineWakeWordEndEvent extends PipelineEventBase {
   type: "wake_word-end";
-  data: { wake_word_output: { ww_id: string; timestamp: number } };
+  data: {
+    wake_word_output: {
+      wake_word_id?: string;
+      wake_word_phrase?: string;
+      timestamp?: number | null;
+    };
+  };
 }
 
 interface PipelineSTTStartEvent extends PipelineEventBase {
@@ -95,7 +118,22 @@ interface PipelineSTTStartEvent extends PipelineEventBase {
   data: {
     engine: string;
     metadata: SpeechMetadata;
+    audio_processing: {
+      requires_external_vad: boolean;
+      prefers_auto_gain_enabled: boolean;
+      prefers_noise_reduction_enabled: boolean;
+    };
   };
+}
+
+interface PipelineSTTVADStartEvent extends PipelineEventBase {
+  type: "stt-vad-start";
+  data: { timestamp: number };
+}
+
+interface PipelineSTTVADEndEvent extends PipelineEventBase {
+  type: "stt-vad-end";
+  data: { timestamp: number };
 }
 interface PipelineSTTEndEvent extends PipelineEventBase {
   type: "stt-end";
@@ -109,8 +147,11 @@ interface PipelineIntentStartEvent extends PipelineEventBase {
   data: {
     engine: string;
     language: string;
-    prefer_local_intents: boolean;
     intent_input: string;
+    conversation_id: string;
+    device_id: string | null;
+    satellite_id: string | null;
+    prefer_local_intents: boolean;
   };
 }
 
@@ -122,6 +163,7 @@ export interface ConversationChatLogAssistantDelta {
     id: string;
     tool_name: string;
     tool_args: Record<string, unknown>;
+    external: boolean;
   }[];
 }
 
@@ -130,7 +172,8 @@ export interface ConversationChatLogToolResultDelta {
   agent_id: string;
   tool_call_id: string;
   tool_name: string;
-  tool_result: unknown;
+  result: ChatLogToolResult;
+  created: string;
 }
 interface PipelineIntentProgressEvent extends PipelineEventBase {
   type: "intent-progress";
@@ -155,9 +198,10 @@ interface PipelineTTSStartEvent extends PipelineEventBase {
   type: "tts-start";
   data: {
     engine: string;
-    language: string;
-    voice: string;
+    language: string | null;
+    voice: string | null;
     tts_input: string;
+    acknowledge_override: boolean;
   };
 }
 interface PipelineTTSEndEvent extends PipelineEventBase {
@@ -179,6 +223,8 @@ export type PipelineRunEvent =
   | PipelineWakeWordStartEvent
   | PipelineWakeWordEndEvent
   | PipelineSTTStartEvent
+  | PipelineSTTVADStartEvent
+  | PipelineSTTVADEndEvent
   | PipelineSTTEndEvent
   | PipelineIntentStartEvent
   | PipelineIntentProgressEvent
@@ -226,6 +272,53 @@ export interface PipelineRun {
   tts?: PipelineTTSStartEvent["data"] &
     Partial<PipelineTTSEndEvent["data"]> & { done: boolean };
 }
+
+// Rebuild the tool calls and tool results of a run from its intent-progress
+// events, for when the chat log of the conversation is no longer available.
+export const toolContentFromEvents = (
+  events: PipelineRunEvent[]
+): (ChatLogAssistantContent | ChatLogToolResultContent)[] => {
+  const content: (ChatLogAssistantContent | ChatLogToolResultContent)[] = [];
+  let pending: ChatLogAssistantContent | undefined;
+
+  const flush = () => {
+    if (pending) {
+      content.push(pending);
+      pending = undefined;
+    }
+  };
+
+  for (const event of events) {
+    if (event.type !== "intent-progress") {
+      continue;
+    }
+    const delta = event.data.chat_log_delta;
+    if (!delta) {
+      continue;
+    }
+    if (delta.role === "tool_result") {
+      flush();
+      content.push({ ...delta, created: new Date(delta.created) });
+      continue;
+    }
+    // A delta with a role starts a new assistant message.
+    if (delta.role === "assistant") {
+      flush();
+    }
+    if (delta.tool_calls?.length) {
+      pending ??= {
+        role: "assistant",
+        agent_id: "",
+        created: new Date(event.timestamp),
+        tool_calls: [],
+      };
+      pending.tool_calls!.push(...delta.tool_calls);
+    }
+  }
+  flush();
+
+  return content;
+};
 
 export const processEvent = (
   run: PipelineRun | undefined,
@@ -312,14 +405,14 @@ export const processEvent = (
 };
 
 export const runDebugAssistPipeline = (
-  hass: HomeAssistant,
+  connection: Connection,
   callback: (run: PipelineRun) => void,
   options: PipelineRunOptions
 ) => {
   let run: PipelineRun | undefined;
 
   const unsubProm = runAssistPipeline(
-    hass,
+    connection,
     (updateEvent) => {
       run = processEvent(run, updateEvent, options);
 
@@ -338,20 +431,20 @@ export const runDebugAssistPipeline = (
 };
 
 export const runAssistPipeline = (
-  hass: HomeAssistant,
+  connection: Connection,
   callback: (event: PipelineRunEvent) => void,
   options: PipelineRunOptions
 ) =>
-  hass.connection.subscribeMessage<PipelineRunEvent>(callback, {
+  connection.subscribeMessage<PipelineRunEvent>(callback, {
     ...options,
     type: "assist_pipeline/run",
   });
 
 export const listAssistPipelineRuns = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   pipeline_id: string
 ) =>
-  hass.callWS<{
+  callWS<{
     pipeline_runs: AssistRunListing[];
   }>({
     type: "assist_pipeline/pipeline_debug/list",
@@ -359,11 +452,11 @@ export const listAssistPipelineRuns = (
   });
 
 export const getAssistPipelineRun = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   pipeline_id: string,
   pipeline_run_id: string
 ) =>
-  hass.callWS<{
+  callWS<{
     events: PipelineRunEvent[];
   }>({
     type: "assist_pipeline/pipeline_debug/get",
@@ -371,61 +464,90 @@ export const getAssistPipelineRun = (
     pipeline_run_id,
   });
 
-export const listAssistPipelines = (hass: HomeAssistant) =>
-  hass.callWS<{
+// Core only lets the conversation entity handle audio when the pipeline has
+// no speech engines
+const pipelineAgentHandlesAudio = (
+  pipeline: AssistPipeline | undefined,
+  states: HomeAssistant["states"]
+): boolean =>
+  !!pipeline &&
+  !pipeline.stt_engine &&
+  !pipeline.tts_engine &&
+  conversationAgentHandlesAudio(states[pipeline.conversation_engine]);
+
+export const pipelineHasSpeechInput = (
+  pipeline: AssistPipeline | undefined,
+  states: HomeAssistant["states"]
+): boolean =>
+  !!pipeline?.stt_engine || pipelineAgentHandlesAudio(pipeline, states);
+
+export const pipelineHasSpeechOutput = (
+  pipeline: AssistPipeline | undefined,
+  states: HomeAssistant["states"]
+): boolean =>
+  !!pipeline?.tts_engine || pipelineAgentHandlesAudio(pipeline, states);
+
+export const listAssistPipelines = (callWS: HomeAssistant["callWS"]) =>
+  callWS<{
     pipelines: AssistPipeline[];
     preferred_pipeline: string | null;
   }>({
     type: "assist_pipeline/pipeline/list",
   });
 
-export const getAssistPipeline = (hass: HomeAssistant, pipeline_id?: string) =>
-  hass.callWS<AssistPipeline>({
+export const getAssistPipeline = (
+  callWS: HomeAssistant["callWS"],
+  pipeline_id?: string
+) =>
+  callWS<AssistPipeline>({
     type: "assist_pipeline/pipeline/get",
     pipeline_id,
   });
 
 export const createAssistPipeline = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   pipeline: AssistPipelineMutableParams
 ) =>
-  hass.callWS<AssistPipeline>({
+  callWS<AssistPipeline>({
     type: "assist_pipeline/pipeline/create",
     ...pipeline,
   });
 
 export const updateAssistPipeline = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   pipeline_id: string,
   pipeline: AssistPipelineMutableParams
 ) =>
-  hass.callWS<AssistPipeline>({
+  callWS<AssistPipeline>({
     type: "assist_pipeline/pipeline/update",
     pipeline_id,
     ...pipeline,
   });
 
 export const setAssistPipelinePreferred = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   pipeline_id: string
 ) =>
-  hass.callWS({
+  callWS({
     type: "assist_pipeline/pipeline/set_preferred",
     pipeline_id,
   });
 
-export const deleteAssistPipeline = (hass: HomeAssistant, pipelineId: string) =>
-  hass.callWS<undefined>({
+export const deleteAssistPipeline = (
+  callWS: HomeAssistant["callWS"],
+  pipelineId: string
+) =>
+  callWS<undefined>({
     type: "assist_pipeline/pipeline/delete",
     pipeline_id: pipelineId,
   });
 
-export const fetchAssistPipelineLanguages = (hass: HomeAssistant) =>
-  hass.callWS<{ languages: string[] }>({
+export const fetchAssistPipelineLanguages = (callWS: HomeAssistant["callWS"]) =>
+  callWS<{ languages: string[] | null }>({
     type: "assist_pipeline/language/list",
   });
 
-export const listAssistDevices = (hass: HomeAssistant) =>
-  hass.callWS<AssistDevice[]>({
+export const listAssistDevices = (callWS: HomeAssistant["callWS"]) =>
+  callWS<AssistDevice[]>({
     type: "assist_pipeline/device/list",
   });

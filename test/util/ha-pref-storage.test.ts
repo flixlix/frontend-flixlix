@@ -10,10 +10,11 @@ describe("ha-pref-storage", () => {
   };
 
   beforeEach(() => {
-    window.localStorage = new FallbackStorage();
+    vi.stubGlobal("localStorage", new FallbackStorage());
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.resetModules();
     vi.resetAllMocks();
   });
@@ -76,7 +77,7 @@ describe("ha-pref-storage", () => {
     expect(console.warn).toHaveBeenCalledOnce();
     // eslint-disable-next-line no-console
     expect(console.warn).toHaveBeenCalledWith(
-      "Cannot store state; Are you in private mode or is your storage full?"
+      "Cannot store state; storage may be full or blocked"
     );
     // eslint-disable-next-line no-console
     expect(console.error).toHaveBeenCalledOnce();

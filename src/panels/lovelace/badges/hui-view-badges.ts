@@ -4,15 +4,17 @@ import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { repeat } from "lit/directives/repeat";
+import type { ConfigPath } from "../../../common/util/config-path";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import type { HASSDomEvent } from "../../../common/dom/fire_event";
 import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-ripple";
 import "../../../components/ha-sortable";
 import type { HaSortableOptions } from "../../../components/ha-sortable";
 import "../../../components/ha-svg-icon";
-import type { HomeAssistant } from "../../../types";
 import "../components/hui-badge-edit-mode";
-import { moveBadge } from "../editor/config-util";
-import type { LovelaceCardPath } from "../editor/lovelace-path";
+import { moveAtPath } from "../editor/lovelace-path";
 import type { Lovelace } from "../types";
 import type { HuiBadge } from "./hui-badge";
 
@@ -25,16 +27,20 @@ const BADGE_SORTABLE_OPTIONS: HaSortableOptions = {
 
 @customElement("hui-view-badges")
 export class HuiViewBadges extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public lovelace!: Lovelace;
+
+  @property({ attribute: false }) public editMode = false;
 
   @property({ attribute: false }) public badges: HuiBadge[] = [];
 
-  @property({ attribute: false }) public viewIndex!: number;
+  @property({ attribute: false }) public path!: ConfigPath;
 
   @property({ type: Boolean, attribute: "show-add-label" })
   public showAddLabel!: boolean;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
 
   @state() _dragging = false;
 
@@ -42,7 +48,7 @@ export class HuiViewBadges extends LitElement {
 
   private _checkAllHidden() {
     const allHidden =
-      !this.lovelace.editMode && this.badges.every((section) => section.hidden);
+      !this.editMode && this.badges.every((section) => section.hidden);
     this.toggleAttribute("hidden", allHidden);
   }
 
@@ -66,8 +72,12 @@ export class HuiViewBadges extends LitElement {
     );
   }
 
-  willUpdate(changedProperties: PropertyValues<typeof this>): void {
-    if (changedProperties.has("badges") || changedProperties.has("lovelace")) {
+  willUpdate(changedProperties: PropertyValues<this>): void {
+    if (
+      !this.hasUpdated ||
+      changedProperties.has("badges") ||
+      changedProperties.has("editMode")
+    ) {
       this._checkAllHidden();
     }
   }
@@ -79,27 +89,29 @@ export class HuiViewBadges extends LitElement {
     return this._badgeConfigKeys.get(badge)!;
   }
 
-  private _badgeMoved(ev) {
+  private _badgeMoved(ev: HASSDomEvent<HASSDomEvents["item-moved"]>) {
     ev.stopPropagation();
     const { oldIndex, newIndex } = ev.detail;
-    const newConfig = moveBadge(
-      this.lovelace!.config,
-      [this.viewIndex!, oldIndex],
-      [this.viewIndex!, newIndex]
+    const newConfig = moveAtPath(
+      this.lovelace.config,
+      [...this.path, oldIndex],
+      [...this.path, newIndex]
     );
-    this.lovelace!.saveConfig(newConfig);
+    this.lovelace.saveConfig(newConfig);
   }
 
-  private _badgeAdded(ev) {
+  private _badgeAdded(ev: HASSDomEvent<HASSDomEvents["item-added"]>) {
     ev.stopPropagation();
     const { index, data } = ev.detail;
-    const oldPath = data as LovelaceCardPath;
-    const newPath = [this.viewIndex!, index] as LovelaceCardPath;
-    const newConfig = moveBadge(this.lovelace!.config, oldPath, newPath);
-    this.lovelace!.saveConfig(newConfig);
+    const oldPath = data as ConfigPath;
+    const newConfig = moveAtPath(this.lovelace.config, oldPath, [
+      ...this.path,
+      index,
+    ]);
+    this.lovelace.saveConfig(newConfig);
   }
 
-  private _badgeRemoved(ev) {
+  private _badgeRemoved(ev: HASSDomEvent<HASSDomEvents["item-removed"]>) {
     ev.stopPropagation();
     // Do nothing, it's handled by the "item-added" event from the new parent.
   }
@@ -113,82 +125,85 @@ export class HuiViewBadges extends LitElement {
   }
 
   private _addBadge() {
-    fireEvent(this, "ll-create-badge");
+    fireEvent(this, "ll-create-badge", { path: this.path });
   }
 
   render() {
     if (!this.lovelace) return nothing;
 
-    const editMode = this.lovelace.editMode;
+    const editMode = this.editMode;
 
     const badges = this.badges;
 
     return html`
-      ${badges?.length > 0 || editMode
-        ? html`
-            <ha-sortable
-              .disabled=${!editMode}
-              @item-moved=${this._badgeMoved}
-              @item-added=${this._badgeAdded}
-              @item-removed=${this._badgeRemoved}
-              @drag-start=${this._dragStart}
-              @drag-end=${this._dragEnd}
-              group="badge"
-              draggable-selector="[data-sortable]"
-              .rollback=${false}
-              .options=${BADGE_SORTABLE_OPTIONS}
-              invert-swap
-            >
-              <div class="badges ${classMap({ "edit-mode": editMode })}">
-                ${repeat(
-                  badges,
-                  (badge) => this._getBadgeKey(badge),
-                  (badge, idx) => {
-                    const badgePath = [this.viewIndex, idx] as LovelaceCardPath;
-                    return html`
-                      ${editMode
-                        ? html`
-                            <hui-badge-edit-mode
-                              data-sortable
-                              .hass=${this.hass}
-                              .lovelace=${this.lovelace}
-                              .path=${badgePath}
-                              .hiddenOverlay=${this._dragging}
-                              .sortableData=${badgePath}
-                            >
-                              ${badge}
-                            </hui-badge-edit-mode>
-                          `
-                        : badge}
-                    `;
-                  }
-                )}
-                ${editMode
-                  ? html`
-                      <button
-                        class="add"
-                        @click=${this._addBadge}
-                        aria-label=${this.hass.localize(
-                          "ui.panel.lovelace.editor.section.add_badge"
-                        )}
-                        .title=${this.hass.localize(
-                          "ui.panel.lovelace.editor.section.add_badge"
-                        )}
-                      >
-                        <ha-ripple></ha-ripple>
-                        <ha-svg-icon .path=${mdiPlus}></ha-svg-icon>
-                        ${this.showAddLabel
-                          ? this.hass.localize(
+      ${
+        badges?.length > 0 || editMode
+          ? html`
+              <ha-sortable
+                .disabled=${!editMode}
+                @item-moved=${this._badgeMoved}
+                @item-added=${this._badgeAdded}
+                @item-removed=${this._badgeRemoved}
+                @drag-start=${this._dragStart}
+                @drag-end=${this._dragEnd}
+                group="badge"
+                draggable-selector="[data-sortable]"
+                .options=${BADGE_SORTABLE_OPTIONS}
+                invert-swap
+              >
+                <div class="badges ${classMap({ "edit-mode": editMode })}">
+                  ${repeat(
+                    badges,
+                    (badge) => this._getBadgeKey(badge),
+                    (badge, idx) => {
+                      if (!editMode) {
+                        return badge;
+                      }
+                      const badgePath = [...this.path, idx];
+                      return html`
+                        <hui-badge-edit-mode
+                          data-sortable
+                          .lovelace=${this.lovelace}
+                          .path=${badgePath}
+                          .hiddenOverlay=${this._dragging}
+                          .sortableData=${badgePath}
+                        >
+                          ${badge}
+                        </hui-badge-edit-mode>
+                      `;
+                    }
+                  )}
+                  ${
+                    editMode
+                      ? html`
+                          <button
+                            class="add"
+                            @click=${this._addBadge}
+                            aria-label=${this._localize(
                               "ui.panel.lovelace.editor.section.add_badge"
-                            )
-                          : nothing}
-                      </button>
-                    `
-                  : nothing}
-              </div>
-            </ha-sortable>
-          `
-        : nothing}
+                            )}
+                            .title=${this._localize(
+                              "ui.panel.lovelace.editor.section.add_badge"
+                            )}
+                          >
+                            <ha-ripple></ha-ripple>
+                            <ha-svg-icon .path=${mdiPlus}></ha-svg-icon>
+                            ${
+                              this.showAddLabel
+                                ? this._localize(
+                                    "ui.panel.lovelace.editor.section.add_badge"
+                                  )
+                                : nothing
+                            }
+                          </button>
+                        `
+                      : nothing
+                  }
+                </div>
+              </ha-sortable>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -206,27 +221,6 @@ export class HuiViewBadges extends LitElement {
       margin: 0;
     }
 
-    /* Use before and after because padding doesn't work well with scrolling */
-    .badges::before,
-    .badges::after {
-      content: "";
-      position: relative;
-      display: block;
-      min-width: var(--badge-padding, 0px);
-      height: 16px;
-      background-color: transparent;
-    }
-    .badges::before {
-      margin-left: -8px;
-      margin-inline-start: -8px;
-      margin-inline-end: 0;
-    }
-    .badges::after {
-      margin-right: -8px;
-      margin-inline-end: -8px;
-      margin-inline-start: 0;
-    }
-
     .badges > * {
       min-width: fit-content;
     }
@@ -239,6 +233,7 @@ export class HuiViewBadges extends LitElement {
     }
 
     .add {
+      order: 1;
       position: relative;
       display: flex;
       flex-direction: row;

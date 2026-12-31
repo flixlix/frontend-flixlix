@@ -1,7 +1,7 @@
 import { mdiPlus } from "@mdi/js";
 import type { PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { stopPropagation } from "../../common/dom/stop_propagation";
 import type { LocalizeFunc } from "../../common/translations/localize";
@@ -12,9 +12,11 @@ import type { HaDropdownSelectEvent } from "../ha-dropdown";
 import "../ha-dropdown-item";
 import "../ha-svg-icon";
 import "./ha-form";
+import "./ha-form-divider";
 import type { HaForm } from "./ha-form";
 import type {
   HaFormDataContainer,
+  HaFormDividerSchema,
   HaFormElement,
   HaFormOptionalActionsSchema,
   HaFormSchema,
@@ -22,11 +24,28 @@ import type {
 
 const NO_ACTIONS = [];
 
+const DIVIDER = {
+  name: "",
+  type: "divider",
+} as const satisfies HaFormDividerSchema;
+
 @customElement("ha-form-optional_actions")
 export class HaFormOptionalActions extends LitElement implements HaFormElement {
   @property({ attribute: false }) public localize?: LocalizeFunc;
 
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    if (this._form) {
+      this._form.hass = hass;
+    }
+  }
 
   @property({ attribute: false }) public data!: HaFormDataContainer;
 
@@ -47,19 +66,22 @@ export class HaFormOptionalActions extends LitElement implements HaFormElement {
     key: string
   ) => string;
 
+  @property({ attribute: false }) public context?: Record<string, any>;
+
   @state() private _displayActions?: string[];
+
+  @query("ha-form") private _form?: HaForm;
 
   public async focus() {
     await this.updateComplete;
-    this.renderRoot.querySelector("ha-form")?.focus();
+    this._form?.focus();
   }
 
   public reportValidity(): boolean {
-    const form = this.renderRoot.querySelector<HaForm>("ha-form");
-    return form ? form.reportValidity() : true;
+    return this._form ? this._form.reportValidity() : true;
   }
 
-  protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues<this>): void {
     super.updated(changedProps);
     if (changedProps.has("data")) {
       const displayActions = this._displayActions ?? NO_ACTIONS;
@@ -86,7 +108,9 @@ export class HaFormOptionalActions extends LitElement implements HaFormElement {
       schema: readonly HaFormSchema[],
       displayActions: string[]
     ): HaFormSchema[] =>
-      schema.filter((item) => displayActions.includes(item.name))
+      schema
+        .filter((item) => displayActions.includes(item.name))
+        .flatMap((item) => [DIVIDER, item])
   );
 
   public render(): TemplateResult {
@@ -109,43 +133,54 @@ export class HaFormOptionalActions extends LitElement implements HaFormElement {
     );
 
     return html`
-      ${schema.length > 0
-        ? html`
-            <ha-form
-              .hass=${this.hass}
-              .data=${this.data}
-              .schema=${schema}
-              .disabled=${this.disabled}
-              .computeLabel=${this.computeLabel}
-              .computeHelper=${this.computeHelper}
-              .localizeValue=${this.localizeValue}
-            ></ha-form>
-          `
-        : nothing}
-      ${hiddenActions.length > 0
-        ? html`
-            <ha-dropdown
-              @wa-select=${this._handleAddAction}
-              @closed=${stopPropagation}
-            >
-              <ha-button slot="trigger" appearance="filled" size="small">
-                <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
-                ${this.localize?.("ui.components.form-optional-actions.add") ||
-                "Add interaction"}
-              </ha-button>
-              ${hiddenActions.map((action) => {
-                const actionSchema = schemaMap.get(action);
-                return html`
-                  <ha-dropdown-item .value=${action}>
-                    ${this.computeLabel && actionSchema
-                      ? this.computeLabel(actionSchema)
-                      : action}
-                  </ha-dropdown-item>
-                `;
-              })}
-            </ha-dropdown>
-          `
-        : nothing}
+      ${
+        schema.length > 0
+          ? html`
+              <ha-form
+                .hass=${this._hass}
+                .data=${this.data}
+                .schema=${schema}
+                .disabled=${this.disabled}
+                .computeLabel=${this.computeLabel}
+                .computeHelper=${this.computeHelper}
+                .localizeValue=${this.localizeValue}
+                .context=${this.context}
+              ></ha-form>
+            `
+          : nothing
+      }
+      ${
+        hiddenActions.length > 0
+          ? html`
+              <ha-form-divider></ha-form-divider>
+              <ha-dropdown
+                @wa-select=${this._handleAddAction}
+                @closed=${stopPropagation}
+              >
+                <ha-button slot="trigger" appearance="filled" size="s">
+                  <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
+                  ${
+                    this.localize?.(
+                      "ui.components.form-optional-actions.add"
+                    ) || "Add interaction"
+                  }
+                </ha-button>
+                ${hiddenActions.map((action) => {
+                  const actionSchema = schemaMap.get(action);
+                  return html`
+                    <ha-dropdown-item .value=${action}>
+                      ${
+                        this.computeLabel && actionSchema
+                          ? this.computeLabel(actionSchema)
+                          : action
+                      }
+                    </ha-dropdown-item>
+                  `;
+                })}
+              </ha-dropdown>
+            `
+          : nothing
+      }
     `;
   }
 

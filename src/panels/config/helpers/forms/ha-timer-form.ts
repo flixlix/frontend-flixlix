@@ -1,22 +1,24 @@
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import { createDurationData } from "../../../../common/datetime/create_duration_data";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-checkbox";
 import "../../../../components/ha-duration-input";
 import type { HaDurationData } from "../../../../components/ha-duration-input";
-import "../../../../components/ha-formfield";
 import "../../../../components/ha-icon-picker";
 import "../../../../components/input/ha-input";
 import type { ForDict } from "../../../../data/automation";
 import type { DurationDict, Timer } from "../../../../data/timer";
 import { haStyle } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
 
 @customElement("ha-timer-form")
 class HaTimerForm extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
 
   @property({ type: Boolean }) public new = false;
 
@@ -33,6 +35,8 @@ class HaTimerForm extends LitElement {
   @state() private _duration_data!: HaDurationData | undefined;
 
   @state() private _restore!: boolean;
+
+  @query("[dialogInitialFocus]") private _focusElement?: HTMLElement;
 
   set item(item: Timer) {
     this._item = item;
@@ -52,15 +56,11 @@ class HaTimerForm extends LitElement {
   }
 
   public focus() {
-    this.updateComplete.then(() =>
-      (
-        this.shadowRoot?.querySelector("[dialogInitialFocus]") as HTMLElement
-      )?.focus()
-    );
+    this.updateComplete.then(() => this._focusElement?.focus());
   }
 
   protected render() {
-    if (!this.hass) {
+    if (!this._localize) {
       return nothing;
     }
 
@@ -70,25 +70,20 @@ class HaTimerForm extends LitElement {
           .value=${this._name}
           .configValue=${"name"}
           @input=${this._valueChanged}
-          .label=${this.hass!.localize(
-            "ui.dialogs.helper_settings.generic.name"
-          )}
+          .label=${this._localize("ui.dialogs.helper_settings.generic.name")}
           auto-validate
           required
-          .validationMessage=${this.hass!.localize(
+          .validationMessage=${this._localize(
             "ui.dialogs.helper_settings.required_error_msg"
           )}
           dialogInitialFocus
           .disabled=${this.disabled}
         ></ha-input>
         <ha-icon-picker
-          .hass=${this.hass}
           .value=${this._icon}
           .configValue=${"icon"}
           @value-changed=${this._valueChanged}
-          .label=${this.hass!.localize(
-            "ui.dialogs.helper_settings.generic.icon"
-          )}
+          .label=${this._localize("ui.dialogs.helper_settings.generic.icon")}
           .disabled=${this.disabled}
         ></ha-icon-picker>
         <ha-duration-input
@@ -97,19 +92,14 @@ class HaTimerForm extends LitElement {
           @value-changed=${this._valueChanged}
           .disabled=${this.disabled}
         ></ha-duration-input>
-        <ha-formfield
-          .label=${this.hass.localize(
-            "ui.dialogs.helper_settings.timer.restore"
-          )}
+        <ha-checkbox
+          .configValue=${"restore"}
+          .checked=${this._restore}
+          @change=${this._toggleRestore}
+          .disabled=${this.disabled}
         >
-          <ha-checkbox
-            .configValue=${"restore"}
-            .checked=${this._restore}
-            @change=${this._toggleRestore}
-            .disabled=${this.disabled}
-          >
-          </ha-checkbox>
-        </ha-formfield>
+          ${this._localize("ui.dialogs.helper_settings.timer.restore")}
+        </ha-checkbox>
       </div>
     `;
   }
@@ -171,6 +161,10 @@ class HaTimerForm extends LitElement {
         ha-duration-input {
           display: block;
           margin: 8px 0;
+        }
+        ha-checkbox {
+          min-height: 40px;
+          justify-content: center;
         }
       `,
     ];

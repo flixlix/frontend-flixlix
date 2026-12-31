@@ -2,23 +2,26 @@ import "@home-assistant/webawesome/dist/components/animation/animation";
 import "@home-assistant/webawesome/dist/components/input/input";
 import type WaInput from "@home-assistant/webawesome/dist/components/input/input";
 import { HasSlotController } from "@home-assistant/webawesome/dist/internal/slot";
+import type { ContextType } from "@lit/context";
 import { mdiClose, mdiEye, mdiEyeOff } from "@mdi/js";
 import {
-  LitElement,
-  type PropertyValues,
-  type TemplateResult,
   css,
   html,
+  LitElement,
   nothing,
+  type PropertyValues,
+  type TemplateResult,
 } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { ifDefined } from "lit/directives/if-defined";
-import memoizeOne from "memoize-one";
+import { consume } from "../../common/decorators/consume";
 import { stopPropagation } from "../../common/dom/stop_propagation";
+import { internationalizationContext } from "../../data/context";
 import "../ha-icon-button";
 import "../ha-svg-icon";
 import "../ha-tooltip";
+import { WaInputMixin, waInputStyles } from "./wa-input-mixin";
 
 export type InputType =
   | "date"
@@ -47,9 +50,8 @@ export type InputType =
  * @slot end - Content placed after the input (usually for icons or suffixes).
  * @slot label - Custom label content. Overrides the `label` property.
  * @slot hint - Custom hint content. Overrides the `hint` property.
- * @slot clear-icon - Custom clear icon. Defaults to a close icon button.
- * @slot show-password-icon - Custom show password icon. Defaults to an eye icon button.
- * @slot hide-password-icon - Custom hide password icon. Defaults to an eye-off icon button.
+ * @slot clear-button - Custom clear button. Defaults to a close icon button.
+ * @slot password-toggle-button - Custom password toggle button. Defaults to an eye or eye-off icon button.
  *
  * @csspart wa-base - The underlying wa-input base wrapper.
  * @csspart wa-hint - The underlying wa-input hint container.
@@ -74,37 +76,21 @@ export type InputType =
  * @attr {boolean} auto-validate - Validates the input on blur instead of on form submit.
  * @attr {boolean} invalid - Marks the input as invalid.
  * @attr {boolean} inset-label - Uses an inset label style where the label stays inside the input.
+ * @attr {string} input-prefix - Fixed text shown before the value. With a label, the label is inset above the prefix.
+ * @attr {string} input-suffix - Fixed text shown after the value.
  * @attr {string} validation-message - Custom validation message shown when the input is invalid.
+ * @attr {string} input-id - Sets the native input's `id` (and associated label `for`) on the inner `wa-input`.
  */
 @customElement("ha-input")
-export class HaInput extends LitElement {
+export class HaInput extends WaInputMixin(LitElement) {
   @property({ reflect: true }) appearance: "material" | "outlined" = "material";
 
   @property({ reflect: true })
   public type: InputType = "text";
 
-  @property()
-  public value?: string;
-
-  /** The input's label. */
-  @property()
-  public label = "";
-
-  /** The input's hint. */
-  @property()
-  public hint? = "";
-
   /** Adds a clear button when the input is not empty. */
   @property({ type: Boolean, attribute: "with-clear" })
   public withClear = false;
-
-  /** Placeholder text to show as a hint when the input is empty. */
-  @property()
-  public placeholder = "";
-
-  /** Makes the input readonly. */
-  @property({ type: Boolean })
-  public readonly = false;
 
   /** Adds a button to toggle the password's visibility. */
   @property({ type: Boolean, attribute: "password-toggle" })
@@ -118,21 +104,9 @@ export class HaInput extends LitElement {
   @property({ type: Boolean, attribute: "without-spin-buttons" })
   public withoutSpinButtons = false;
 
-  /** Makes the input a required field. */
-  @property({ type: Boolean, reflect: true })
-  public required = false;
-
   /** A regular expression pattern to validate input against. */
   @property()
   public pattern?: string;
-
-  /** The minimum length of input that will be considered valid. */
-  @property({ type: Number })
-  public minlength?: number;
-
-  /** The maximum length of input that will be considered valid. */
-  @property({ type: Number })
-  public maxlength?: number;
 
   /** The input's minimum value. Only applies to date and number input types. */
   @property()
@@ -146,129 +120,46 @@ export class HaInput extends LitElement {
   @property()
   public step?: number | "any";
 
-  /** Controls whether and how text input is automatically capitalized. */
-  @property()
-  // eslint-disable-next-line lit/no-native-attributes
-  public autocapitalize:
-    | "off"
-    | "none"
-    | "on"
-    | "sentences"
-    | "words"
-    | "characters"
-    | "" = "";
-
   /** Indicates whether the browser's autocorrect feature is on or off. */
   @property({ type: Boolean })
   public autocorrect = false;
 
-  /** Specifies what permission the browser has to provide assistance in filling out form field values. */
-  @property()
-  public autocomplete?: string;
-
-  /** Indicates that the input should receive focus on page load. */
-  @property({ type: Boolean })
-  // eslint-disable-next-line lit/no-native-attributes
-  public autofocus = false;
-
-  /** Used to customize the label or icon of the Enter key on virtual keyboards. */
-  @property()
-  // eslint-disable-next-line lit/no-native-attributes
-  public enterkeyhint:
-    | "enter"
-    | "done"
-    | "go"
-    | "next"
-    | "previous"
-    | "search"
-    | "send"
-    | "" = "";
-
-  /** Enables spell checking on the input. */
-  @property({ type: Boolean })
-  // eslint-disable-next-line lit/no-native-attributes
-  public spellcheck = true;
-
-  /** Tells the browser what type of data will be entered by the user. */
-  @property()
-  // eslint-disable-next-line lit/no-native-attributes
-  public inputmode:
-    | "none"
-    | "text"
-    | "decimal"
-    | "numeric"
-    | "tel"
-    | "search"
-    | "email"
-    | "url"
-    | "" = "";
-
-  /** The name of the input, submitted as a name/value pair with form data. */
-  @property()
-  public name?: string;
-
-  /** Disables the form control. */
-  @property({ type: Boolean })
-  public disabled = false;
-
-  /** Custom validation message to show when the input is invalid. */
-  @property({ attribute: "validation-message" })
-  public validationMessage? = "";
-
-  /** When true, validates the input on blur instead of on form submit. */
-  @property({ type: Boolean, attribute: "auto-validate" })
-  public autoValidate = false;
-
-  @property({ type: Boolean })
-  public invalid = false;
-
   @property({ type: Boolean, attribute: "inset-label" })
   public insetLabel = false;
 
-  @state()
-  private _invalid = false;
+  @property({ attribute: "input-prefix" })
+  public inputPrefix?: string;
+
+  @property({ attribute: "input-suffix" })
+  public inputSuffix?: string;
+
+  /** Accessible name for the input when it has no visible label. */
+  @property({ attribute: "accessible-label" })
+  public accessibleLabel?: string;
+
+  /** Sets the native input id (and label `for`) on the inner `wa-input`. */
+  @property({ attribute: "input-id" })
+  public inputId?: string;
 
   @query("wa-input")
   private _input?: WaInput;
+
+  private _startSlotResizeObserver?: ResizeObserver;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  protected i18n?: ContextType<typeof internationalizationContext>;
 
   private readonly _hasSlotController = new HasSlotController(
     this,
     "label",
     "hint",
-    "input"
+    "input",
+    "start"
   );
 
-  static shadowRootOptions: ShadowRootInit = {
-    mode: "open",
-    delegatesFocus: true,
-  };
-
-  /** Selects all the text in the input. */
-  public select(): void {
-    this._input?.select();
-  }
-
-  /** Sets the start and end positions of the text selection (0-based). */
-  public setSelectionRange(
-    selectionStart: number,
-    selectionEnd: number,
-    selectionDirection?: "forward" | "backward" | "none"
-  ): void {
-    this._input?.setSelectionRange(
-      selectionStart,
-      selectionEnd,
-      selectionDirection
-    );
-  }
-
-  /** Replaces a range of text with a new string. */
-  public setRangeText(
-    replacement: string,
-    start?: number,
-    end?: number,
-    selectMode?: "select" | "start" | "end" | "preserve"
-  ): void {
-    this._input?.setRangeText(replacement, start, end, selectMode);
+  protected get _formControl(): WaInput | undefined {
+    return this._input;
   }
 
   /** Displays the browser picker for an input element. */
@@ -286,27 +177,84 @@ export class HaInput extends LitElement {
     this._input?.stepDown();
   }
 
-  public checkValidity(): boolean {
-    return this._input?.checkValidity() ?? true;
-  }
-
-  public reportValidity(): boolean {
-    const valid = this.checkValidity();
-
-    this._invalid = !valid;
-    return valid;
-  }
-
-  protected override async firstUpdated(
-    changedProperties: PropertyValues
-  ): Promise<void> {
-    super.firstUpdated(changedProperties);
-
-    if (!this.insetLabel) {
-      // Wait for wa-input to finish its first render
-      await this._input?.updateComplete;
-      this._syncStartSlotWidth();
+  /**
+   * Copies a native input value that was written without `input`/`change` events
+   * (password-manager autofill) into the component so labels and form data update.
+   */
+  public syncFromNativeInput(): boolean {
+    const native = this._getNativeInput();
+    if (!native) {
+      return false;
     }
+
+    // Compare against wa-input, not our own value: a value set right before
+    // (like clearing the field and focusing it again) only reaches the native
+    // input on the next render, and must not be overwritten by the old text.
+    const nativeValue = native.value;
+    const currentValue = this._input ? this._input.value : this.value;
+    if ((currentValue ?? "") === nativeValue) {
+      return false;
+    }
+
+    if (this._input) {
+      this._input.value = nativeValue;
+    }
+    this._handleInput();
+    this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    return true;
+  }
+
+  public override reportValidity(): boolean {
+    this.syncFromNativeInput();
+    return super.reportValidity();
+  }
+
+  public override connectedCallback(): void {
+    super.connectedCallback();
+    this.addEventListener("focusin", this._syncFromNativeInput);
+  }
+
+  protected override updated(changedProperties: PropertyValues<this>): void {
+    super.updated(changedProperties);
+    this._syncAriaInvalid();
+    if (
+      changedProperties.has("insetLabel") ||
+      changedProperties.has("inputPrefix") ||
+      changedProperties.has("label")
+    ) {
+      this._syncStartSlot();
+    }
+  }
+
+  private get _insetLabel(): boolean {
+    return this.insetLabel || (!!this.inputPrefix && !!this.label);
+  }
+
+  private async _syncStartSlot(): Promise<void> {
+    await this._input?.updateComplete;
+    this._syncStartSlotWidth();
+    if (this._insetLabel) {
+      this._startSlotResizeObserver?.disconnect();
+    } else {
+      this._observeStartSlot();
+    }
+  }
+
+  // wa-input never sets aria-invalid on its native input. Without it, WebKit
+  // falls back to the native validity, so screen readers announce an empty
+  // required field as invalid before anything was typed.
+  private async _syncAriaInvalid(): Promise<void> {
+    await this._input?.updateComplete;
+    this._getNativeInput()?.setAttribute(
+      "aria-invalid",
+      this.invalid || this._invalid ? "true" : "false"
+    );
+  }
+
+  public override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this.removeEventListener("focusin", this._syncFromNativeInput);
+    this._startSlotResizeObserver?.disconnect();
   }
 
   protected render() {
@@ -317,6 +265,10 @@ export class HaInput extends LitElement {
     const hasHintSlot = this.hint
       ? false
       : this._hasSlotController.test("hint");
+
+    const hasStartSlot =
+      !!this.inputPrefix || this._hasSlotController.test("start");
+    const insetLabel = this._insetLabel;
 
     return html`
       <wa-input
@@ -344,11 +296,15 @@ export class HaInput extends LitElement {
         .inputmode=${this.inputmode || undefined}
         .name=${this.name}
         .disabled=${this.disabled}
+        .inputId=${this.inputId || "input"}
+        .accessibleLabel=${this.accessibleLabel ?? ""}
         class=${classMap({
+          input: true,
           invalid: this.invalid || this._invalid,
           "label-raised":
             (this.value !== undefined && this.value !== "") ||
-            (this.label && this.placeholder),
+            (this.label && this.placeholder) ||
+            (hasStartSlot && insetLabel),
           "no-label": !this.label,
           "hint-hidden":
             !this.hint &&
@@ -363,28 +319,57 @@ export class HaInput extends LitElement {
         @wa-invalid=${this._handleInvalid}
         exportparts="base:wa-base, hint:wa-hint, input:wa-input"
       >
-        ${this.label || hasLabelSlot
-          ? html`<slot name="label" slot="label"
-              >${this._renderLabel(this.label, this.required)}</slot
-            >`
-          : nothing}
+        ${
+          this.label || hasLabelSlot
+            ? html`<slot name="label" slot="label"
+                >${
+                  this.label
+                    ? this._renderLabel(this.label, this.required)
+                    : nothing
+                }</slot
+              >`
+            : nothing
+        }
         <slot name="start" slot="start" @slotchange=${this._syncStartSlotWidth}>
           ${this.renderStartDefault()}
         </slot>
+        ${
+          this.inputPrefix
+            ? html`<span
+                class=${classMap({
+                  prefix: true,
+                  inset: insetLabel && !!this.label,
+                })}
+                slot="start"
+                >${this.inputPrefix}</span
+              >`
+            : nothing
+        }
+        ${
+          this.inputSuffix
+            ? html`<span slot="end">${this.inputSuffix}</span>`
+            : nothing
+        }
         <slot name="end" slot="end"> ${this.renderEndDefault()} </slot>
-        <slot name="clear-icon" slot="clear-icon">
-          <ha-icon-button .path=${mdiClose}></ha-icon-button>
-        </slot>
-        <slot name="show-password-icon" slot="show-password-icon">
+        <slot name="clear-button" slot="clear-button">
           <ha-icon-button
-            @keydown=${stopPropagation}
-            .path=${mdiEye}
+            @click=${this._handleClearClick}
+            .label=${
+              this.i18n?.localize?.("ui.components.input.clear") || "Clear"
+            }
+            .path=${mdiClose}
           ></ha-icon-button>
         </slot>
-        <slot name="hide-password-icon" slot="hide-password-icon">
+        <slot name="password-toggle-button" slot="password-toggle-button">
           <ha-icon-button
             @keydown=${stopPropagation}
-            .path=${mdiEyeOff}
+            @click=${this._handlePasswordToggle}
+            .label=${
+              this.i18n?.localize?.(
+                `ui.components.input.${this.passwordVisible ? "hide_password" : "show_password"}`
+              ) || (this.passwordVisible ? "Hide password" : "Show password")
+            }
+            .path=${this.passwordVisible ? mdiEyeOff : mdiEye}
           ></ha-icon-button>
         </slot>
         <div
@@ -395,10 +380,12 @@ export class HaInput extends LitElement {
           role=${ifDefined(this.invalid || this._invalid ? "alert" : undefined)}
           aria-live="polite"
         >
-          ${this._invalid || this.invalid
-            ? this.validationMessage || this._input?.validationMessage
-            : this.hint ||
-              (hasHintSlot ? html`<slot name="hint"></slot>` : nothing)}
+          ${
+            this._invalid || this.invalid
+              ? this.validationMessage || this._input?.validationMessage
+              : this.hint ||
+                (hasHintSlot ? html`<slot name="hint"></slot>` : nothing)
+          }
         </div>
       </wa-input>
     `;
@@ -412,25 +399,23 @@ export class HaInput extends LitElement {
     return nothing;
   }
 
-  private _handleInput() {
-    this.value = this._input?.value ?? undefined;
-    if (this._invalid && this._input?.checkValidity()) {
-      this._invalid = false;
+  // Safari can report the start-slot width as 0 during the first render, which
+  // leaves the floating label overlapping the start icon (e.g. the magnify icon
+  // in ha-input-search). Re-sync whenever the wrapper's size changes
+  // (0 -> icon width, or hidden -> shown) so the label padding stays correct.
+  private _observeStartSlot() {
+    if (typeof ResizeObserver === "undefined") {
+      return;
     }
-  }
-
-  private _handleChange() {
-    this.value = this._input?.value ?? undefined;
-  }
-
-  private _handleBlur() {
-    if (this.autoValidate) {
-      this._invalid = !this._input?.checkValidity();
+    const startEl = this._input?.shadowRoot?.querySelector('[part~="start"]');
+    if (!startEl) {
+      return;
     }
-  }
-
-  private _handleInvalid() {
-    this._invalid = true;
+    this._startSlotResizeObserver?.disconnect();
+    this._startSlotResizeObserver = new ResizeObserver(() =>
+      this._syncStartSlotWidth()
+    );
+    this._startSlotResizeObserver.observe(startEl);
   }
 
   private _syncStartSlotWidth = () => {
@@ -438,7 +423,7 @@ export class HaInput extends LitElement {
       '[part~="start"]'
     ) as HTMLElement | null;
     const startWidth = startEl?.offsetWidth ?? 0;
-    if (startWidth > 0 && !this.insetLabel) {
+    if (startWidth > 0 && !this._insetLabel) {
       this.style.setProperty(
         "--start-slot-width",
         `calc(${startWidth}px + var(--ha-space-1))`
@@ -453,200 +438,164 @@ export class HaInput extends LitElement {
     }
   };
 
-  private _renderLabel = memoizeOne((label: string, required: boolean) => {
-    if (!required) {
-      return label;
-    }
+  private _handleClearClick() {
+    this._input?.clear();
+  }
 
-    let marker = getComputedStyle(this).getPropertyValue(
-      "--ha-input-required-marker"
-    );
+  private _handlePasswordToggle() {
+    this.passwordVisible = !this.passwordVisible;
+  }
 
-    if (!marker) {
-      marker = "*";
-    }
+  private _getNativeInput(): HTMLInputElement | undefined {
+    return this._input?.input ?? undefined;
+  }
 
-    if (marker.startsWith('"') && marker.endsWith('"')) {
-      marker = marker.slice(1, -1);
-    }
+  private _syncFromNativeInput = (): void => {
+    this.syncFromNativeInput();
+  };
 
-    if (!marker) {
-      return label;
-    }
+  static styles = [
+    waInputStyles,
+    css`
+      :host {
+        display: flex;
+        align-items: flex-start;
+        padding-top: var(--ha-input-padding-top);
+        padding-bottom: var(--ha-input-padding-bottom, var(--ha-space-2));
+        text-align: var(--ha-input-text-align, start);
+      }
+      :host([appearance="outlined"]) {
+        padding-bottom: var(--ha-input-padding-bottom);
+      }
 
-    return `${label}${marker}`;
-  });
+      wa-input::part(label) {
+        padding-inline-start: calc(
+          var(--start-slot-width, 0px) + var(--ha-space-4)
+        );
+        padding-inline-end: var(--ha-space-4);
+        padding-top: var(--ha-space-5);
+      }
 
-  static styles = css`
-    :host {
-      display: flex;
-      align-items: flex-start;
-      padding-top: var(--ha-input-padding-top);
-      padding-bottom: var(--ha-input-padding-bottom, var(--ha-space-2));
-      text-align: var(--ha-input-text-align, start);
-    }
-    :host([appearance="outlined"]) {
-      padding-bottom: var(--ha-input-padding-bottom);
-    }
-    wa-input {
-      flex: 1;
-      min-width: 0;
-      --wa-transition-fast: var(--wa-transition-normal);
-      position: relative;
-    }
+      :host([appearance="material"]:focus-within) wa-input::part(label) {
+        color: var(--primary-color);
+      }
 
-    wa-input::part(label) {
-      position: absolute;
-      top: 0;
-      font-weight: var(--ha-font-weight-normal);
-      font-family: var(--ha-font-family-body);
-      transition: all var(--wa-transition-normal) ease-in-out;
-      color: var(--secondary-text-color);
-      line-height: var(--ha-line-height-condensed);
-      z-index: 1;
-      pointer-events: none;
-      padding-inline-start: calc(
-        var(--start-slot-width, 0px) + var(--ha-space-4)
-      );
-      padding-inline-end: var(--ha-space-4);
-      padding-top: var(--ha-space-5);
-      font-size: var(--ha-font-size-m);
-    }
+      wa-input.label-raised::part(label),
+      :host(:focus-within) wa-input::part(label),
+      :host([type="date"]) wa-input::part(label),
+      :host([type="color"]) wa-input::part(label) {
+        padding-top: var(--ha-space-3);
+        font-size: var(--ha-font-size-xs);
+      }
 
-    :host([appearance="material"]:focus-within) wa-input::part(label) {
-      color: var(--primary-color);
-    }
+      wa-input::part(base) {
+        height: 56px;
+        padding: 0 var(--ha-space-4);
+      }
 
-    :host(:focus-within) wa-input.invalid::part(label),
-    wa-input.invalid:not([disabled])::part(label) {
-      color: var(--ha-color-fill-danger-loud-resting);
-    }
+      :host([appearance="outlined"]) wa-input.no-label::part(base) {
+        height: 32px;
+        padding: 0 var(--ha-space-2);
+      }
 
-    wa-input.label-raised::part(label),
-    :host(:focus-within) wa-input::part(label),
-    :host([type="date"]) wa-input::part(label) {
-      padding-top: var(--ha-space-3);
-      font-size: var(--ha-font-size-xs);
-    }
+      :host([appearance="outlined"]) wa-input::part(base) {
+        border: 1px solid var(--ha-color-border-neutral-quiet);
+        background-color: var(--card-background-color);
+        border-radius: var(--ha-border-radius-md);
+        transition: border-color var(--wa-transition-normal) ease-in-out;
+      }
 
-    wa-input::part(base) {
-      height: 56px;
-      background-color: var(--ha-color-form-background);
-      border-top-left-radius: var(--ha-border-radius-sm);
-      border-top-right-radius: var(--ha-border-radius-sm);
-      border-bottom-left-radius: var(--ha-border-radius-square);
-      border-bottom-right-radius: var(--ha-border-radius-square);
-      border: none;
-      padding: 0 var(--ha-space-4);
-      position: relative;
-      transition: background-color var(--wa-transition-normal) ease-in-out;
-    }
+      :host([appearance="material"]) ::part(base)::after {
+        content: "";
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        height: 1px;
+        background-color: var(--ha-color-border-neutral-loud);
+        transition:
+          height var(--wa-transition-normal) ease-in-out,
+          background-color var(--wa-transition-normal) ease-in-out;
+      }
 
-    :host([appearance="outlined"]) wa-input.no-label::part(base) {
-      height: 32px;
-      padding: 0 var(--ha-space-2);
-    }
+      :host([appearance="material"]:focus-within) wa-input::part(base)::after {
+        height: 2px;
+        background-color: var(--primary-color);
+      }
 
-    :host([appearance="outlined"]) wa-input::part(base) {
-      border: 1px solid var(--ha-color-border-neutral-quiet);
-      background-color: var(--card-background-color);
-      border-radius: var(--ha-border-radius-md);
-      transition: border-color var(--wa-transition-normal) ease-in-out;
-    }
+      :host([appearance="material"]:focus-within)
+        wa-input.invalid::part(base)::after,
+      :host([appearance="material"])
+        wa-input.invalid:not([disabled])::part(base)::after {
+        background-color: var(--ha-color-border-danger-normal);
+      }
 
-    :host([appearance="material"]) ::part(base)::after {
-      content: "";
-      position: absolute;
-      bottom: 0;
-      left: 0;
-      right: 0;
-      height: 1px;
-      background-color: var(--ha-color-border-neutral-loud);
-      transition:
-        height var(--wa-transition-normal) ease-in-out,
-        background-color var(--wa-transition-normal) ease-in-out;
-    }
+      wa-input::part(input) {
+        padding-top: var(--ha-space-3);
+        padding-inline-start: var(--input-padding-inline-start, 0);
+      }
 
-    :host([appearance="material"]:focus-within) wa-input::part(base)::after {
-      height: 2px;
-      background-color: var(--primary-color);
-    }
+      wa-input.no-label::part(input) {
+        padding-top: 0;
+      }
+      :host([type="color"]) wa-input::part(input) {
+        padding-top: var(--ha-space-6);
+        padding-bottom: 2px;
+        cursor: pointer;
+      }
+      :host([type="color"]) wa-input.no-label::part(input) {
+        padding: var(--ha-space-2);
+      }
+      :host([type="color"]) wa-input.no-label::part(base) {
+        padding: 0;
+      }
+      wa-input::part(input)::placeholder {
+        color: var(--ha-color-neutral-60);
+      }
 
-    :host([appearance="material"]:focus-within)
-      wa-input.invalid::part(base)::after,
-    :host([appearance="material"])
-      wa-input.invalid:not([disabled])::part(base)::after {
-      background-color: var(--ha-color-border-danger-normal);
-    }
+      wa-input::part(base):hover {
+        background-color: var(--ha-color-form-background-hover);
+      }
 
-    wa-input::part(input) {
-      padding-top: var(--ha-space-3);
-      padding-inline-start: var(--input-padding-inline-start, 0);
-    }
+      :host([appearance="outlined"]) wa-input::part(base):hover {
+        border-color: var(--ha-color-border-neutral-normal);
+      }
+      :host([appearance="outlined"]:focus-within) wa-input::part(base) {
+        border-color: var(--primary-color);
+      }
 
-    wa-input.no-label::part(input) {
-      padding-top: 0;
-    }
-    :host([type="color"]) wa-input::part(input) {
-      padding-top: var(--ha-space-6);
-      cursor: pointer;
-    }
-    :host([type="color"]) wa-input.no-label::part(input) {
-      padding: var(--ha-space-2);
-    }
-    :host([type="color"]) wa-input.no-label::part(base) {
-      padding: 0;
-    }
-    wa-input::part(input)::placeholder {
-      color: var(--ha-color-neutral-60);
-    }
+      wa-input:disabled::part(base) {
+        background-color: var(--ha-color-form-background-disabled);
+      }
 
-    :host(:focus-within) wa-input::part(base) {
-      outline: none;
-    }
+      wa-input:disabled::part(label) {
+        opacity: 0.5;
+      }
 
-    wa-input::part(base):hover {
-      background-color: var(--ha-color-form-background-hover);
-    }
+      wa-input::part(end) {
+        color: var(--ha-color-text-secondary);
+      }
 
-    :host([appearance="outlined"]) wa-input::part(base):hover {
-      border-color: var(--ha-color-border-neutral-normal);
-    }
-    :host([appearance="outlined"]:focus-within) wa-input::part(base) {
-      border-color: var(--primary-color);
-    }
+      .prefix {
+        color: var(--ha-color-text-secondary);
+      }
 
-    wa-input:disabled::part(base) {
-      background-color: var(--ha-color-form-background-disabled);
-    }
+      .prefix.inset {
+        margin: var(--ha-space-3) 0 0;
+      }
 
-    wa-input::part(hint) {
-      height: var(--ha-space-5);
-      margin-block-start: 0;
-      margin-inline-start: var(--ha-space-3);
-      font-size: var(--ha-font-size-xs);
-      display: flex;
-      align-items: center;
-      color: var(--ha-color-text-secondary);
-    }
+      ha-icon-button {
+        display: flex;
+        align-items: center;
+        color: var(--ha-color-text-secondary);
+      }
 
-    wa-input.hint-hidden::part(hint) {
-      height: 0;
-    }
-
-    .error {
-      color: var(--ha-color-on-danger-quiet);
-    }
-
-    wa-input::part(end) {
-      color: var(--ha-color-text-secondary);
-    }
-
-    :host([appearance="outlined"]) wa-input.no-label {
-      --ha-icon-button-size: 24px;
-      --mdc-icon-size: 18px;
-    }
-  `;
+      :host([appearance="outlined"]) wa-input.no-label {
+        --ha-icon-button-size: 24px;
+        --mdc-icon-size: 18px;
+      }
+    `,
+  ];
 }
 
 declare global {

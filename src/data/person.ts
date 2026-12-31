@@ -1,9 +1,14 @@
 import type {
-  HassEntity,
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityState,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 import { computeStateDomain } from "../common/entity/compute_state_domain";
+import type { EntityStatesLookup } from "../common/entity/entity_state_lookup";
+import {
+  entityStateValues,
+  getEntityState,
+} from "../common/entity/entity_state_lookup";
 
 import type { HomeAssistant } from "../types";
 
@@ -25,7 +30,7 @@ export interface PersonMutableParams {
   picture: string | null;
 }
 
-interface PersonEntityAttributes extends HassEntityAttributeBase {
+interface PersonEntityAttributes extends HassEntityStateAttributeBase {
   id?: string;
   user_id?: string;
   device_trackers?: string[];
@@ -35,63 +40,84 @@ interface PersonEntityAttributes extends HassEntityAttributeBase {
   longitude?: number;
 }
 
-export interface PersonEntity extends HassEntityBase {
+export interface PersonEntity extends HassEntityStateBase {
   attributes: PersonEntityAttributes;
 }
 
-export const fetchPersons = (hass: HomeAssistant) =>
-  hass.callWS<{
+export const fetchPersons = (callWS: HomeAssistant["callWS"]) =>
+  callWS<{
     storage: Person[];
     config: Person[];
   }>({ type: "person/list" });
 
 export const createPerson = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   values: PersonMutableParams
 ) =>
-  hass.callWS<Person>({
+  callWS<Person>({
     type: "person/create",
     ...values,
   });
 
 export const updatePerson = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   personId: string,
   updates: Partial<PersonMutableParams>
 ) =>
-  hass.callWS<Person>({
+  callWS<Person>({
     type: "person/update",
     person_id: personId,
     ...updates,
   });
 
-export const deletePerson = (hass: HomeAssistant, personId: string) =>
-  hass.callWS({
+export const deletePerson = (
+  callWS: HomeAssistant["callWS"],
+  personId: string
+) =>
+  callWS({
     type: "person/delete",
     person_id: personId,
   });
 
+export interface OwnProfileMutableParams {
+  name: string;
+  picture: string | null;
+}
+
+export const updateOwnProfile = (
+  callWS: HomeAssistant["callWS"],
+  updates: Partial<OwnProfileMutableParams>
+) =>
+  callWS<{ user_name: string; person: Person | null }>({
+    type: "person/update_own_profile",
+    ...updates,
+  });
+
 const cachedUserPerson: Record<string, string> = {};
 
-export const getUserPerson = (hass: HomeAssistant): undefined | HassEntity => {
-  if (!hass.user?.id) {
+export const getUserPerson = (
+  userId: string | undefined,
+  states: EntityStatesLookup
+): undefined | HassEntityState => {
+  if (!userId) {
     return undefined;
   }
-  const cachedPersonEntityId = cachedUserPerson[hass.user.id];
+  const cachedPersonEntityId = cachedUserPerson[userId];
   if (cachedPersonEntityId) {
-    const stateObj = hass.states[cachedPersonEntityId];
-    if (stateObj && stateObj.attributes.user_id === hass.user.id) {
+    const stateObj = getEntityState(states, cachedPersonEntityId);
+    if (stateObj && stateObj.attributes.user_id === userId) {
       return stateObj;
     }
   }
 
-  const result = Object.values(hass.states).find(
-    (state) =>
-      state.attributes.user_id === hass.user!.id &&
+  for (const state of entityStateValues(states)) {
+    if (
+      state.attributes.user_id === userId &&
       computeStateDomain(state) === "person"
-  );
-  if (result) {
-    cachedUserPerson[hass.user.id] = result.entity_id;
+    ) {
+      cachedUserPerson[userId] = state.entity_id;
+      return state;
+    }
   }
-  return result;
+  return undefined;
 };

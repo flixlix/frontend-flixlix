@@ -4,13 +4,16 @@ import {
   mdiPencil,
   mdiPlus,
 } from "@mdi/js";
+import type { ContextType } from "@lit/context";
+import type { HassEntityStates } from "home-assistant-js-websocket";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { repeat } from "lit/directives/repeat";
+import { consume } from "../../../../common/decorators/consume";
+import { preserveUnchangedEntityStatesRecord } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
-import { computeEntityNameList } from "../../../../common/entity/compute_entity_name_display";
-import { computeRTL } from "../../../../common/util/compute_rtl";
+import { computeEntityPickerDisplay } from "../../../../common/entity/compute_entity_name_display";
 import { nextRender } from "../../../../common/util/render-status";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dropdown";
@@ -19,6 +22,11 @@ import "../../../../components/ha-dropdown-item";
 import "../../../../components/ha-icon-button";
 import "../../../../components/ha-sortable";
 import "../../../../components/ha-svg-icon";
+import {
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../../../data/context";
 import type { HomeAssistant } from "../../../../types";
 import { getHeadingBadgeElementClass } from "../../create-element/create-heading-badge-element";
 import type {
@@ -38,10 +46,37 @@ declare global {
 
 @customElement("hui-heading-badges-editor")
 export class HuiHeadingBadgesEditor extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  public hass!: HomeAssistant;
 
   @property({ attribute: false })
   public badges?: LovelaceHeadingBadgeConfig[];
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: HuiHeadingBadgesEditor, states) {
+      const picked: HassEntityStates = {};
+      for (const badge of this.badges ?? []) {
+        const entityId = (badge as EntityHeadingBadgeConfig | undefined)
+          ?.entity;
+        if (entityId && states?.[entityId]) {
+          picked[entityId] = states[entityId];
+        }
+      }
+      return preserveUnchangedEntityStatesRecord(this._stateObjs, picked);
+    },
+    watch: ["badges"],
+  })
+  private _stateObjs: HassEntityStates = {};
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   private _badgesKeys = new WeakMap<LovelaceHeadingBadgeConfig, string>();
 
@@ -55,38 +90,36 @@ export class HuiHeadingBadgesEditor extends LitElement {
 
   private _getBadgeTypeLabel(type: string): string {
     return (
-      this.hass.localize(
+      this._i18n.localize(
         `ui.panel.lovelace.editor.heading-badges.types.${type}.label`
       ) || type
     );
   }
 
   protected render() {
-    if (!this.hass) {
-      return nothing;
-    }
-
     return html`
-      ${this.badges?.length
-        ? html`
-            <ha-sortable
-              handle-selector=".handle"
-              @item-moved=${this._badgeMoved}
-            >
-              <div class="badges">
-                ${repeat(
-                  this.badges.filter(Boolean),
-                  (badge) => this._getKey(badge),
-                  (badge, index) => this._renderBadgeItem(badge, index)
-                )}
-              </div>
-            </ha-sortable>
-          `
-        : nothing}
+      ${
+        this.badges?.length
+          ? html`
+              <ha-sortable
+                handle-selector=".handle"
+                @item-moved=${this._badgeMoved}
+              >
+                <div class="badges">
+                  ${repeat(
+                    this.badges.filter(Boolean),
+                    (badge) => this._getKey(badge),
+                    (badge, index) => this._renderBadgeItem(badge, index)
+                  )}
+                </div>
+              </ha-sortable>
+            `
+          : nothing
+      }
       <ha-dropdown @wa-select=${this._addBadge}>
-        <ha-button slot="trigger" appearance="filled" size="small">
+        <ha-button slot="trigger" appearance="filled" size="s">
           <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
-          ${this.hass.localize(`ui.panel.lovelace.editor.heading-badges.add`)}
+          ${this._i18n.localize(`ui.panel.lovelace.editor.heading-badges.add`)}
         </ha-button>
         ${UI_BADGE_TYPES.map(
           (type) => html`
@@ -104,27 +137,29 @@ export class HuiHeadingBadgesEditor extends LitElement {
     const entityBadge = badge as EntityHeadingBadgeConfig;
     const isWarning =
       type === "entity" &&
-      (!entityBadge.entity || !this.hass.states[entityBadge.entity]);
+      (!entityBadge.entity || !this._stateObjs[entityBadge.entity]);
 
     return html`
       <div class=${classMap({ badge: true, warning: isWarning })}>
         <div class="handle">
           <ha-svg-icon .path=${mdiDragHorizontalVariant}></ha-svg-icon>
         </div>
-        ${type === "entity"
-          ? this._renderEntityBadge(entityBadge)
-          : type === "button"
-            ? this._renderButtonBadge(badge as ButtonHeadingBadgeConfig)
-            : this._renderUnknownBadge(type)}
+        ${
+          type === "entity"
+            ? this._renderEntityBadge(entityBadge)
+            : type === "button"
+              ? this._renderButtonBadge(badge as ButtonHeadingBadgeConfig)
+              : this._renderUnknownBadge(type)
+        }
         <ha-icon-button
-          .label=${this.hass.localize(`ui.panel.lovelace.editor.badges.edit`)}
+          .label=${this._i18n.localize(`ui.panel.lovelace.editor.badges.edit`)}
           .path=${mdiPencil}
           class="edit-icon"
           .index=${index}
           @click=${this._editBadge}
         ></ha-icon-button>
         <ha-icon-button
-          .label=${this.hass.localize(`ui.panel.lovelace.editor.badges.remove`)}
+          .label=${this._i18n.localize(`ui.panel.lovelace.editor.badges.remove`)}
           .path=${mdiDelete}
           class="remove-icon"
           .index=${index}
@@ -136,7 +171,7 @@ export class HuiHeadingBadgesEditor extends LitElement {
 
   private _renderEntityBadge(badge: EntityHeadingBadgeConfig) {
     const entityId = badge.entity;
-    const stateObj = entityId ? this.hass.states[entityId] : undefined;
+    const stateObj = entityId ? this._stateObjs[entityId] : undefined;
 
     if (!entityId) {
       return html`
@@ -144,7 +179,7 @@ export class HuiHeadingBadgesEditor extends LitElement {
           <div>
             <span>${this._getBadgeTypeLabel("entity")}</span>
             <span class="secondary"
-              >${this.hass.localize(
+              >${this._i18n.localize(
                 "ui.panel.lovelace.editor.heading-badges.no_entity"
               )}</span
             >
@@ -159,7 +194,7 @@ export class HuiHeadingBadgesEditor extends LitElement {
           <div>
             <span>${entityId}</span>
             <span class="secondary"
-              >${this.hass.localize(
+              >${this._i18n.localize(
                 "ui.panel.lovelace.editor.heading-badges.entity_not_found"
               )}</span
             >
@@ -168,29 +203,27 @@ export class HuiHeadingBadgesEditor extends LitElement {
       `;
     }
 
-    const [entityName, deviceName, areaName] = computeEntityNameList(
-      stateObj,
-      [{ type: "entity" }, { type: "device" }, { type: "area" }],
-      this.hass.entities,
-      this.hass.devices,
-      this.hass.areas,
-      this.hass.floors
+    const { primary, secondary } = computeEntityPickerDisplay(
+      {
+        entities: this._registries.entities,
+        devices: this._registries.devices,
+        areas: this._registries.areas,
+        floors: this._registries.floors,
+        language: this._i18n.language,
+        translationMetadata: this._i18n.translationMetadata,
+      },
+      stateObj
     );
-
-    const isRTL = computeRTL(this.hass);
-
-    const primary = entityName || deviceName || entityId;
-    const secondary = [entityName ? deviceName : undefined, areaName]
-      .filter(Boolean)
-      .join(isRTL ? " ◂ " : " ▸ ");
 
     return html`
       <div class="badge-content">
         <div>
           <span>${primary}</span>
-          ${secondary
-            ? html`<span class="secondary">${secondary}</span>`
-            : nothing}
+          ${
+            secondary
+              ? html`<span class="secondary">${secondary}</span>`
+              : nothing
+          }
         </div>
       </div>
     `;
@@ -201,9 +234,11 @@ export class HuiHeadingBadgesEditor extends LitElement {
       <div class="badge-content">
         <div>
           <span>${this._getBadgeTypeLabel("button")}</span>
-          ${badge.text
-            ? html`<span class="secondary">${badge.text}</span>`
-            : nothing}
+          ${
+            badge.text
+              ? html`<span class="secondary">${badge.text}</span>`
+              : nothing
+          }
         </div>
       </div>
     `;

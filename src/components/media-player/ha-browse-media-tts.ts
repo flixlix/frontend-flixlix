@@ -1,11 +1,16 @@
+import type { ContextType } from "@lit/context";
 import { mdiContentCopy } from "@mdi/js";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { storage } from "../../common/decorators/storage";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import { copyToClipboard } from "../../common/util/copy-clipboard";
 import { fetchCloudStatus } from "../../data/cloud";
+import { apiContext, configContext } from "../../data/context";
 import type {
   MediaPlayerBrowseAction,
   MediaPlayerItem,
@@ -13,7 +18,6 @@ import type {
 import type { TTSEngine } from "../../data/tts";
 import { getProviderFromTTSMediaSource, getTTSEngine } from "../../data/tts";
 import { buttonLinkStyle } from "../../resources/styles";
-import type { HomeAssistant } from "../../types";
 import { showToast } from "../../util/toast";
 import "../ha-button";
 import "../ha-card";
@@ -33,11 +37,18 @@ declare global {
 
 @customElement("ha-browse-media-tts")
 class BrowseMediaTTS extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public item!: MediaPlayerItem;
 
   @property() public action!: MediaPlayerBrowseAction;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig?: ContextType<typeof configContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _language?: string;
 
@@ -58,64 +69,66 @@ class BrowseMediaTTS extends LitElement {
       <ha-card>
         <div class="card-content">
           <ha-textarea
-            autogrow
-            .label=${this.hass.localize(
-              "ui.components.media-browser.tts.message"
-            )}
-            .value=${this._message ||
-            this.hass.localize(
-              "ui.components.media-browser.tts.example_message",
-              {
-                name: this.hass.user?.name || "Alice",
-              }
-            )}
+            resize="auto"
+            .label=${this._localize("ui.components.media-browser.tts.message")}
+            .value=${
+              this._message ||
+              this._localize(
+                "ui.components.media-browser.tts.example_message",
+                {
+                  name: this._hassConfig?.user?.name || "Alice",
+                }
+              )
+            }
           >
           </ha-textarea>
-          ${this._provider?.supported_languages?.length
-            ? html` <div class="options">
-                <ha-language-picker
-                  .hass=${this.hass}
-                  .languages=${this._provider.supported_languages}
-                  .value=${this._language}
-                  required
-                  @value-changed=${this._languageChanged}
-                ></ha-language-picker>
-                <ha-tts-voice-picker
-                  .hass=${this.hass}
-                  .value=${this._voice}
-                  .engineId=${this._provider.engine_id}
-                  .language=${this._language}
-                  required
-                  @value-changed=${this._voiceChanged}
-                ></ha-tts-voice-picker>
-              </div>`
-            : nothing}
+          ${
+            this._provider?.supported_languages?.length
+              ? html` <div class="options">
+                  <ha-language-picker
+                    .languages=${this._provider.supported_languages}
+                    .value=${this._language}
+                    required
+                    @value-changed=${this._languageChanged}
+                  ></ha-language-picker>
+                  <ha-tts-voice-picker
+                    .value=${this._voice}
+                    .engineId=${this._provider.engine_id}
+                    .language=${this._language}
+                    required
+                    @value-changed=${this._voiceChanged}
+                  ></ha-tts-voice-picker>
+                </div>`
+              : nothing
+          }
         </div>
         <div class="card-actions">
           <ha-button appearance="plain" @click=${this._ttsClicked}>
-            ${this.hass.localize(
+            ${this._localize(
               `ui.components.media-browser.tts.action_${this.action}`
             )}
           </ha-button>
         </div>
       </ha-card>
-      ${this._voice
-        ? html`
-            <div class="footer">
-              ${this.hass.localize(
-                `ui.components.media-browser.tts.selected_voice_id`
-              )}
-              <code>${this._voice || "-"}</code>
-              <ha-icon-button
-                .path=${mdiContentCopy}
-                @click=${this._copyVoiceId}
-                title=${this.hass.localize(
-                  "ui.components.media-browser.tts.copy_voice_id"
+      ${
+        this._voice
+          ? html`
+              <div class="footer">
+                ${this._localize(
+                  `ui.components.media-browser.tts.selected_voice_id`
                 )}
-              ></ha-icon-button>
-            </div>
-          `
-        : nothing}
+                <code>${this._voice || "-"}</code>
+                <ha-icon-button
+                  .path=${mdiContentCopy}
+                  @click=${this._copyVoiceId}
+                  .label=${this._localize(
+                    "ui.components.media-browser.tts.copy_voice_id"
+                  )}
+                ></ha-icon-button>
+              </div>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -144,14 +157,15 @@ class BrowseMediaTTS extends LitElement {
         );
         if (provider !== this._provider?.engine_id) {
           this._provider = undefined;
-          getTTSEngine(this.hass, provider).then((engine) => {
+          getTTSEngine(this._api.callWS, provider).then((engine) => {
             this._provider = engine.provider;
             if (
               !this._language &&
               engine.provider.supported_languages?.length
             ) {
+              const config = this._hassConfig?.config;
               const langRegionCode =
-                `${this.hass.config.language}-${this.hass.config.country}`.toLowerCase();
+                `${config?.language}-${config?.country}`.toLowerCase();
               const countryLang = engine.provider.supported_languages.find(
                 (lang) => lang.toLowerCase() === langRegionCode
               );
@@ -161,14 +175,13 @@ class BrowseMediaTTS extends LitElement {
               }
               this._language = engine.provider.supported_languages?.find(
                 (lang) =>
-                  lang.substring(0, 2) ===
-                  this.hass.config.language.substring(0, 2)
+                  lang.substring(0, 2) === config?.language.substring(0, 2)
               );
             }
           });
 
           if (provider === "cloud") {
-            fetchCloudStatus(this.hass).then((status) => {
+            fetchCloudStatus(this._api.callWS).then((status) => {
               if (status.logged_in) {
                 this._language = status.prefs.tts_default_voice[0];
               }
@@ -200,7 +213,7 @@ class BrowseMediaTTS extends LitElement {
   }
 
   private async _ttsClicked(): Promise<void> {
-    const message = this.shadowRoot!.querySelector("ha-textarea")!.value;
+    const message = this.shadowRoot!.querySelector("ha-textarea")!.value ?? "";
     this._message = message;
     const item = { ...this.item };
     const query = new URLSearchParams();
@@ -224,7 +237,7 @@ class BrowseMediaTTS extends LitElement {
     ev.preventDefault();
     await copyToClipboard(this._voice);
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._localize("ui.common.copied_clipboard"),
     });
   }
 

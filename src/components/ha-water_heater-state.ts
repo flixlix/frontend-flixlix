@@ -1,51 +1,79 @@
-import { customElement, property } from "lit/decorators";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { CSSResultGroup, TemplateResult } from "lit";
 import { LitElement, css, html } from "lit";
-import type { HassEntity } from "home-assistant-js-websocket";
-import { formatNumber } from "../common/number/format_number";
+import { customElement, property, state } from "lit/decorators";
+import { consume } from "../common/decorators/consume";
+import {
+  formatNumber,
+  formatNumberWithUnit,
+} from "../common/number/format_number";
+import {
+  configContext,
+  formattersContext,
+  internationalizationContext,
+} from "../data/context";
+import type { FrontendLocaleData } from "../data/translation";
 import { haStyle } from "../resources/styles";
-import type { HomeAssistant } from "../types";
+import type { HomeAssistantConfig, HomeAssistantFormatters } from "../types";
 
 @customElement("ha-water_heater-state")
 export class HaWaterHeaterState extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: HomeAssistantFormatters;
 
-  @property({ attribute: false }) public stateObj!: HassEntity;
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: ({ locale }) => locale,
+  })
+  private _locale?: FrontendLocaleData;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig?: HomeAssistantConfig;
+
+  @property({ attribute: false }) public stateObj!: HassEntityState;
 
   protected render(): TemplateResult {
     return html`
       <div class="target">
         <span class="state-label label">
-          ${this.hass.formatEntityState(this.stateObj)}
+          ${this._formatters?.formatEntityState(this.stateObj)}
         </span>
-        <span class="label"
-          >${this._computeTarget(this.hass, this.stateObj)}</span
-        >
+        <span class="label">${this._computeTarget()}</span>
       </div>
     `;
   }
 
-  private _computeTarget(hass: HomeAssistant, stateObj: HassEntity) {
-    if (!hass || !stateObj) return null;
+  private _computeTarget() {
+    if (!this._locale || !this._hassConfig || !this.stateObj) return null;
+    const stateObj = this.stateObj;
+    const unit = this._hassConfig.config.unit_system.temperature;
     // We're using "!= null" on purpose so that we match both null and undefined.
 
     if (
       stateObj.attributes.target_temp_low != null &&
       stateObj.attributes.target_temp_high != null
     ) {
-      return `${formatNumber(
+      const low = formatNumber(
         stateObj.attributes.target_temp_low,
-        this.hass.locale
-      )} – ${formatNumber(
+        this._locale
+      );
+      const high = formatNumberWithUnit(
         stateObj.attributes.target_temp_high,
-        this.hass.locale
-      )} ${hass.config.unit_system.temperature}`;
+        unit,
+        this._locale
+      );
+      return `${low} – ${high}`;
     }
     if (stateObj.attributes.temperature != null) {
-      return `${formatNumber(
+      return formatNumberWithUnit(
         stateObj.attributes.temperature,
-        this.hass.locale
-      )} ${hass.config.unit_system.temperature}`;
+        unit,
+        this._locale
+      );
     }
 
     return "";

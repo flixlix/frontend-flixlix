@@ -1,14 +1,15 @@
 import { mdiClose, mdiDragHorizontalVariant, mdiPencil } from "@mdi/js";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { repeat } from "lit/directives/repeat";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/entity/ha-entity-picker";
 import type { HaEntityPicker } from "../../../components/entity/ha-entity-picker";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-sortable";
 import "../../../components/ha-svg-icon";
-import type { HomeAssistant } from "../../../types";
 import type { EntityConfig, LovelaceRowConfig } from "../entity-rows/types";
 
 declare global {
@@ -21,7 +22,7 @@ declare global {
 
 @customElement("hui-entities-card-row-editor")
 export class HuiEntitiesCardRowEditor extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public entities?: LovelaceRowConfig[];
 
@@ -38,18 +39,20 @@ export class HuiEntitiesCardRowEditor extends LitElement {
   }
 
   protected render() {
-    if (!this.entities || !this.hass) {
+    if (!this.entities) {
       return nothing;
     }
 
     return html`
       <h3>
-        ${this.label ||
-        `${this.hass!.localize(
-          "ui.panel.lovelace.editor.card.generic.entities"
-        )} (${this.hass!.localize(
-          "ui.panel.lovelace.editor.card.config.required"
-        )})`}
+        ${
+          this.label ||
+          `${this._localize(
+            "ui.panel.lovelace.editor.card.generic.entities"
+          )} (${this._localize(
+            "ui.panel.lovelace.editor.card.config.required"
+          )})`
+        }
       </h3>
       <ha-sortable handle-selector=".handle" @item-moved=${this._rowMoved}>
         <div class="entities">
@@ -61,34 +64,35 @@ export class HuiEntitiesCardRowEditor extends LitElement {
                 <div class="handle">
                   <ha-svg-icon .path=${mdiDragHorizontalVariant}></ha-svg-icon>
                 </div>
-                ${entityConf.type
-                  ? html`
-                      <div class="special-row">
-                        <div>
-                          <span>
-                            ${this.hass!.localize(
-                              `ui.panel.lovelace.editor.card.entities.entity_row.${entityConf.type}`
-                            )}
-                          </span>
-                          <span class="secondary"
-                            >${this.hass!.localize(
-                              "ui.panel.lovelace.editor.card.entities.edit_special_row"
-                            )}</span
-                          >
+                ${
+                  entityConf.type
+                    ? html`
+                        <div class="special-row">
+                          <div>
+                            <span>
+                              ${this._localize(
+                                `ui.panel.lovelace.editor.card.entities.entity_row.${entityConf.type}`
+                              )}
+                            </span>
+                            <span class="secondary"
+                              >${this._localize(
+                                "ui.panel.lovelace.editor.card.entities.edit_special_row"
+                              )}</span
+                            >
+                          </div>
                         </div>
-                      </div>
-                    `
-                  : html`
-                      <ha-entity-picker
-                        hide-clear-icon
-                        .hass=${this.hass}
-                        .value=${(entityConf as EntityConfig).entity}
-                        .index=${index}
-                        @value-changed=${this._valueChanged}
-                      ></ha-entity-picker>
-                    `}
+                      `
+                    : html`
+                        <ha-entity-picker
+                          hide-clear-icon
+                          .value=${(entityConf as EntityConfig).entity}
+                          .index=${index}
+                          @value-changed=${this._valueChanged}
+                        ></ha-entity-picker>
+                      `
+                }
                 <ha-icon-button
-                  .label=${this.hass!.localize(
+                  .label=${this._localize(
                     "ui.components.entity.entity-picker.clear"
                   )}
                   .path=${mdiClose}
@@ -97,7 +101,7 @@ export class HuiEntitiesCardRowEditor extends LitElement {
                   @click=${this._removeRow}
                 ></ha-icon-button>
                 <ha-icon-button
-                  .label=${this.hass!.localize(
+                  .label=${this._localize(
                     "ui.components.entity.entity-picker.edit"
                   )}
                   .path=${mdiPencil}
@@ -112,7 +116,6 @@ export class HuiEntitiesCardRowEditor extends LitElement {
       </ha-sortable>
       <ha-entity-picker
         class="add-entity"
-        .hass=${this.hass}
         @value-changed=${this._addEntity}
         add-button
       ></ha-entity-picker>

@@ -1,5 +1,4 @@
 import { fireEvent } from "../../common/dom/fire_event";
-import type { LocalizeFunc } from "../../common/translations/localize";
 import type { DataTableColumnContainer } from "./ha-data-table";
 
 export interface DataTableSettingsDialogParams {
@@ -8,9 +7,13 @@ export interface DataTableSettingsDialogParams {
     columnOrder: string[] | undefined,
     hiddenColumns: string[] | undefined
   ) => void;
+  /**
+   * Called by Restore defaults as well, for settings the dialog doesn't
+   * show, such as column widths.
+   */
+  onRestore?: () => void;
   hiddenColumns?: string[];
   columnOrder?: string[];
-  localizeFunc?: LocalizeFunc;
 }
 
 export const loadDataTableSettingsDialog = () =>

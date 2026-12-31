@@ -54,6 +54,9 @@ export class HaGridLayoutSlider extends LitElement {
   @property({ type: Number })
   public range?: number;
 
+  @property({ attribute: false })
+  public valueText?: string;
+
   @state()
   public pressed = false;
 
@@ -61,6 +64,8 @@ export class HaGridLayoutSlider extends LitElement {
   public tooltipVisible = false;
 
   private _mc?: HammerManager;
+
+  private _keyboardChanging = false;
 
   private get _range() {
     return this.range ?? this.max;
@@ -83,7 +88,7 @@ export class HaGridLayoutSlider extends LitElement {
     return Math.min(Math.max(value, this.min), this.max);
   }
 
-  protected firstUpdated(changedProperties: PropertyValues): void {
+  protected firstUpdated(changedProperties: PropertyValues<this>): void {
     super.firstUpdated(changedProperties);
     this.setupListeners();
     this.setAttribute("role", "slider");
@@ -92,12 +97,15 @@ export class HaGridLayoutSlider extends LitElement {
     }
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
-    if (changedProps.has("value")) {
+    if (changedProps.has("value") || changedProps.has("valueText")) {
       const valuenow = this._steppedValue(this.value ?? 0);
       this.setAttribute("aria-valuenow", valuenow.toString());
-      this.setAttribute("aria-valuetext", valuenow.toString());
+      this.setAttribute(
+        "aria-valuetext",
+        this.valueText ?? valuenow.toString()
+      );
     }
     if (changedProps.has("min")) {
       this.setAttribute("aria-valuemin", this.min.toString());
@@ -180,6 +188,7 @@ export class HaGridLayoutSlider extends LitElement {
 
       this.addEventListener("keydown", this._handleKeyDown);
       this.addEventListener("keyup", this._handleKeyUp);
+      this.addEventListener("blur", this._endKeyboardChange);
     }
   }
 
@@ -190,6 +199,7 @@ export class HaGridLayoutSlider extends LitElement {
     }
     this.removeEventListener("keydown", this._handleKeyDown);
     this.removeEventListener("keyup", this._handleKeyUp);
+    this.removeEventListener("blur", this._endKeyboardChange);
   }
 
   private get _tenPercentStep() {
@@ -225,12 +235,19 @@ export class HaGridLayoutSlider extends LitElement {
         this.value = this.max;
         break;
     }
+    this._keyboardChanging = true;
     fireEvent(this, "slider-moved", { value: this.value });
   }
 
   private _handleKeyUp(e: KeyboardEvent) {
     if (!A11Y_KEY_CODES.has(e.code)) return;
     e.preventDefault();
+    this._endKeyboardChange();
+  }
+
+  private _endKeyboardChange() {
+    if (!this._keyboardChanging) return;
+    this._keyboardChanging = false;
     fireEvent(this, "value-changed", { value: this.value });
   }
 
@@ -328,9 +345,11 @@ export class HaGridLayoutSlider extends LitElement {
                 ></div>
               `;
             })}
-          ${this.value !== undefined
-            ? html`<div class="handle"></div>`
-            : nothing}
+          ${
+            this.value !== undefined
+              ? html`<div class="handle"></div>`
+              : nothing
+          }
           ${this._renderTooltip()}
         </div>
       </div>
@@ -485,7 +504,7 @@ export class HaGridLayoutSlider extends LitElement {
         left 180ms ease-in-out,
         bottom 180ms ease-in-out;
       --handle-spacing: calc(2 * var(--handle-margin) + var(--handle-size));
-      --slider-tooltip-margin: 0px;
+      --slider-tooltip-margin: var(--ha-space-1);
       --slider-tooltip-range: 100%;
       --slider-tooltip-offset: 0px;
       --slider-tooltip-position: calc(

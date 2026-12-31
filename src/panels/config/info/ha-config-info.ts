@@ -8,17 +8,25 @@ import {
   mdiOpenInNew,
   mdiTshirtCrew,
 } from "@mdi/js";
-import type { CSSResultGroup, TemplateResult } from "lit";
+import type { ContextType } from "@lit/context";
+import type { CSSResultGroup, TemplateResult, PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-card";
-import "../../../components/ha-icon-next";
-import "../../../components/ha-list";
-import "../../../components/ha-list-item";
 import "../../../components/ha-logo-svg";
-import "../../../components/ha-md-list";
-import "../../../components/ha-md-list-item";
+import "../../../components/ha-svg-icon";
+import "../../../components/item/ha-list-item-button";
+import "../../../components/list/ha-list-base";
+import {
+  apiContext,
+  configContext,
+  connectionContext,
+  uiContext,
+} from "../../../data/context";
 import type { HassioHassOSInfo } from "../../../data/hassio/host";
 import { fetchHassioHassOsInfo } from "../../../data/hassio/host";
 import type { HassioInfo } from "../../../data/hassio/supervisor";
@@ -26,10 +34,11 @@ import { fetchHassioInfo } from "../../../data/hassio/supervisor";
 import { subscribeSystemHealthInfo } from "../../../data/system_health";
 import { showShortcutsDialog } from "../../../dialogs/shortcuts/show-shortcuts-dialog";
 import "../../../layouts/hass-subpage";
+import { panelIsReady } from "../../../layouts/panel-ready";
 import { mdiHomeAssistant } from "../../../resources/home-assistant-logo-svg";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../types";
-import { documentationUrl } from "../../../util/documentation-url";
+import type { Route } from "../../../types";
+import { documentationUrlForVersion } from "../../../util/documentation-url";
 
 const JS_TYPE = __BUILD__;
 const JS_VERSION = __VERSION__;
@@ -86,15 +95,32 @@ const PAGES = [
 
 @customElement("ha-config-info")
 class HaConfigInfo extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
-  @property({ attribute: false }) public showAdvanced = false;
-
   @property({ attribute: false }) public route!: Route;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: ContextType<typeof configContext>;
+
+  @state()
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: ContextType<typeof connectionContext>;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: (value) => value?.themes?.darkMode ?? false,
+  })
+  private _darkMode = false;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _osInfo?: HassioHassOSInfo;
 
@@ -103,28 +129,26 @@ class HaConfigInfo extends LitElement {
   @state() private _installationMethod?: string;
 
   protected render(): TemplateResult {
-    const hass = this.hass;
     const customUiList: { name: string; url: string; version: string }[] =
       (window as any).CUSTOM_UI_LIST || [];
 
-    const isDark = this.hass.themes?.darkMode || false;
+    const version = this._config.config.version;
 
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
         back-path="/config"
-        .header=${this.hass.localize("ui.panel.config.info.caption")}
+        .header=${this._localize("ui.panel.config.info.caption")}
       >
         <div class="content">
           <ha-card outlined class="header">
             <a
-              href=${documentationUrl(this.hass, "")}
+              href=${documentationUrlForVersion(version, "")}
               target="_blank"
               rel="noreferrer"
             >
               <ha-logo-svg
-                title=${this.hass.localize(
+                title=${this._localize(
                   "ui.panel.config.info.home_assistant_logo"
                 )}
               >
@@ -134,7 +158,7 @@ class HaConfigInfo extends LitElement {
             <ul class="versions">
               <li>
                 <span class="version-label"
-                  >${this.hass.localize(
+                  >${this._localize(
                     "ui.panel.config.info.installation_method"
                   )}</span
                 >
@@ -142,29 +166,35 @@ class HaConfigInfo extends LitElement {
               </li>
               <li>
                 <span class="version-label">Core</span>
-                <span class="version">${hass.connection.haVersion}</span>
+                <span class="version"
+                  >${this._connection.connection.haVersion}</span
+                >
               </li>
-              ${this._hassioInfo
-                ? html`
-                    <li>
-                      <span class="version-label">Supervisor</span>
-                      <span class="version"
-                        >${this._hassioInfo.supervisor}</span
-                      >
-                    </li>
-                  `
-                : nothing}
-              ${this._osInfo
-                ? html`
-                    <li>
-                      <span class="version-label">Operating System</span>
-                      <span class="version">${this._osInfo.version}</span>
-                    </li>
-                  `
-                : nothing}
+              ${
+                this._hassioInfo
+                  ? html`
+                      <li>
+                        <span class="version-label">Supervisor</span>
+                        <span class="version"
+                          >${this._hassioInfo.supervisor}</span
+                        >
+                      </li>
+                    `
+                  : nothing
+              }
+              ${
+                this._osInfo
+                  ? html`
+                      <li>
+                        <span class="version-label">Operating System</span>
+                        <span class="version">${this._osInfo.version}</span>
+                      </li>
+                    `
+                  : nothing
+              }
               <li>
                 <span class="version-label">
-                  ${this.hass.localize(
+                  ${this._localize(
                     "ui.panel.config.info.frontend_version_label"
                   )}
                 </span>
@@ -172,26 +202,26 @@ class HaConfigInfo extends LitElement {
                   ${JS_VERSION}${JS_TYPE !== "modern" ? ` · ${JS_TYPE}` : ""}
                 </span>
               </li>
-              ${this.hass.auth.external?.config.appVersion
-                ? html`
-                    <li>
-                      <span class="version-label"
-                        >${this.hass.localize(
-                          "ui.panel.config.info.external_app_version"
-                        )}</span
-                      >
-                      <span class="version"
-                        >${this.hass.auth.external?.config.appVersion}</span
-                      >
-                    </li>
-                  `
-                : nothing}
+              ${
+                this._config.auth.external?.config.appVersion
+                  ? html`
+                      <li>
+                        <span class="version-label"
+                          >${this._localize(
+                            "ui.panel.config.info.external_app_version"
+                          )}</span
+                        >
+                        <span class="version"
+                          >${this._config.auth.external?.config.appVersion}</span
+                        >
+                      </li>
+                    `
+                  : nothing
+              }
             </ul>
           </ha-card>
-          <ha-card outlined class="ohf ${isDark ? "dark" : ""}">
-            <div>
-              ${this.hass.localize("ui.panel.config.info.proud_part_of")}
-            </div>
+          <ha-card outlined class="ohf ${this._darkMode ? "dark" : ""}">
+            <div>${this._localize("ui.panel.config.info.proud_part_of")}</div>
             <a
               href="https://www.openhomefoundation.org"
               target="_blank"
@@ -202,93 +232,101 @@ class HaConfigInfo extends LitElement {
           </ha-card>
 
           <ha-card outlined class="pages">
-            <ha-md-list>
-              <ha-md-list-item type="button" @click=${this._showShortcuts}>
-                <div
+            <ha-list-base>
+              <ha-list-item-button @click=${this._showShortcuts}>
+                <ha-svg-icon
                   slot="start"
                   class="icon-background"
                   style="background-color: #9e4dd1;"
+                  .path=${mdiKeyboard}
+                ></ha-svg-icon>
+                <span slot="headline"
+                  >${this._localize("ui.panel.config.info.shortcuts")}</span
                 >
-                  <ha-svg-icon .path=${mdiKeyboard}></ha-svg-icon>
-                </div>
-                <span
-                  >${this.hass.localize("ui.panel.config.info.shortcuts")}</span
-                >
-              </ha-md-list-item>
+              </ha-list-item-button>
 
               ${PAGES.map(
                 (page) => html`
-                  <ha-md-list-item
-                    type="link"
-                    .href=${documentationUrl(this.hass, page.path)}
+                  <ha-list-item-button
+                    .href=${documentationUrlForVersion(version, page.path)}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
-                    <div
+                    <ha-svg-icon
                       slot="start"
                       class="icon-background"
-                      .style="background-color: ${page.iconColor}"
-                    >
-                      <ha-svg-icon .path=${page.iconPath}></ha-svg-icon>
-                    </div>
-                    <span>
-                      ${this.hass.localize(
+                      style=${`background-color: ${page.iconColor};`}
+                      .path=${page.iconPath}
+                    ></ha-svg-icon>
+                    <span slot="headline">
+                      ${this._localize(
                         `ui.panel.config.info.items.${page.name}`
                       )}
                     </span>
                     <ha-svg-icon slot="end" .path=${mdiOpenInNew}></ha-svg-icon>
-                  </ha-md-list-item>
+                  </ha-list-item-button>
                 `
               )}
-            </ha-md-list>
-            ${customUiList.length
-              ? html`
-                  <div class="custom-ui">
-                    ${this.hass.localize("ui.panel.config.info.custom_uis")}
-                    ${customUiList.map(
-                      (item) => html`
-                        <div>
-                          <a href=${item.url} target="_blank"> ${item.name}</a>:
-                          ${item.version}
-                        </div>
-                      `
-                    )}
-                  </div>
-                `
-              : nothing}
+            </ha-list-base>
+            ${
+              customUiList.length
+                ? html`
+                    <div class="custom-ui">
+                      ${this._localize("ui.panel.config.info.custom_uis")}
+                      ${customUiList.map(
+                        (item) => html`
+                          <div>
+                            <a
+                              href=${item.url}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              ${item.name}</a
+                            >: ${item.version}
+                          </div>
+                        `
+                      )}
+                    </div>
+                  `
+                : nothing
+            }
           </ha-card>
         </div>
       </hass-subpage>
     `;
   }
 
-  protected firstUpdated(changedProps): void {
+  protected firstUpdated(changedProps: PropertyValues<this>): void {
     super.firstUpdated(changedProps);
 
     // Legacy custom UI can be slow to register, give them time.
-    const customUI = ((window as any).CUSTOM_UI_LIST || []).length;
+    const customUICount = ((window as any).CUSTOM_UI_LIST || []).length;
     setTimeout(() => {
-      if (((window as any).CUSTOM_UI_LIST || []).length !== customUI.length) {
+      if (((window as any).CUSTOM_UI_LIST || []).length !== customUICount) {
         this.requestUpdate();
       }
     }, 2000);
 
-    if (isComponentLoaded(this.hass, "hassio")) {
+    if (isComponentLoaded(this._config.config, "hassio")) {
       this._loadSupervisorInfo();
     }
 
-    const unsubSystemHealth = subscribeSystemHealthInfo(this.hass, (info) => {
-      if (info?.homeassistant) {
-        this._installationMethod = info.homeassistant.info.installation_type;
-        unsubSystemHealth.then((unsub) => unsub());
+    const unsubSystemHealth = subscribeSystemHealthInfo(
+      this._connection.connection,
+      (info) => {
+        if (info?.homeassistant) {
+          this._installationMethod = info.homeassistant.info.installation_type;
+          unsubSystemHealth.then((unsub) => unsub());
+          panelIsReady(this);
+        }
       }
-    });
+    );
   }
 
   private async _loadSupervisorInfo(): Promise<void> {
     const [osInfo, hassioInfo] = await Promise.all([
-      fetchHassioHassOsInfo(this.hass),
-      fetchHassioInfo(this.hass),
+      fetchHassioHassOsInfo(this._api.callWS),
+      fetchHassioInfo(this._api.callWS),
     ]);
 
     this._hassioInfo = hassioInfo;
@@ -305,8 +343,8 @@ class HaConfigInfo extends LitElement {
       haStyle,
       css`
         .content {
-          padding: 28px 20px 0;
-          max-width: 1040px;
+          padding: 28px var(--ha-content-gutter) 0;
+          max-width: var(--ha-content-width-narrow);
           margin: 0 auto;
         }
 
@@ -316,8 +354,6 @@ class HaConfigInfo extends LitElement {
         }
 
         ha-card {
-          max-width: 600px;
-          margin: 0 auto;
           margin-bottom: 16px;
           padding: 16px;
         }
@@ -390,15 +426,10 @@ class HaConfigInfo extends LitElement {
           padding: 4px 0;
         }
 
-        .icon-background ha-svg-icon {
-          height: 24px;
-          width: 24px;
-          display: block;
-          padding: 8px;
-          color: #fff;
-        }
-
         .icon-background {
+          color: #fff;
+          /* 24px icon + padding = 40px circle */
+          padding: var(--ha-space-2);
           border-radius: var(--ha-border-radius-circle);
         }
 

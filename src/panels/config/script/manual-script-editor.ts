@@ -1,8 +1,8 @@
 import { mdiHelpCircleOutline } from "@mdi/js";
-import { load } from "js-yaml";
+import { load, YAML11_SCHEMA } from "js-yaml";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, query, queryAll } from "lit/decorators";
+import { customElement, query, queryAll, state } from "lit/decorators";
 import {
   any,
   array,
@@ -14,10 +14,12 @@ import {
   string,
 } from "superstruct";
 import { ensureArray } from "../../../common/array/ensure-array";
+import { consume } from "../../../common/decorators/consume";
 import { canOverrideAlphanumericInput } from "../../../common/dom/can-override-input";
 import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-markdown";
+import { configContext } from "../../../data/context";
 import type {
   Action,
   Fields,
@@ -29,11 +31,14 @@ import {
   MODES,
   normalizeScriptConfig,
 } from "../../../data/script";
-import { documentationUrl } from "../../../util/documentation-url";
-import { showToast } from "../../../util/toast";
+import { documentationUrlForVersion } from "../../../util/documentation-url";
+import { showEditorToast } from "../automation/editor-toast";
 import "../automation/action/ha-automation-action";
 import type HaAutomationAction from "../automation/action/ha-automation-action";
-import { ManualEditorMixin } from "../automation/ha-manual-editor-mixin";
+import {
+  ManualEditorMixin,
+  PASTED_CONFIG_TOAST_ID,
+} from "../automation/ha-manual-editor-mixin";
 import { showPasteReplaceDialog } from "../automation/paste-replace-dialog/show-dialog-paste-replace";
 import { manualEditorStyles, saveFabStyles } from "../automation/styles";
 import "./ha-script-fields";
@@ -47,12 +52,21 @@ const scriptConfigStruct = object({
   mode: optional(enums([typeof MODES])),
   max: optional(number()),
   fields: optional(object()),
+  variables: optional(object()),
 });
 
 @customElement("manual-script-editor")
 export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
   LitElement
 ) {
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config?.version,
+  })
+  private _haVersion?: string;
+
   @query("ha-script-fields")
   private _scriptFields?: HaScriptFields;
 
@@ -69,7 +83,7 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
       value: {
         ...this.config,
         fields: {
-          [this.hass.localize("ui.panel.config.script.editor.field.field") ||
+          [this._i18n.localize("ui.panel.config.script.editor.field.field") ||
           "field"]: {
             selector: {
               text: null,
@@ -80,7 +94,7 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
     });
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
     if (this._openFields && changedProps.has("config")) {
       this._openFields = false;
@@ -105,17 +119,17 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
       this.config.fields
         ? html`<div class="header">
               <h2 id="fields-heading" class="name">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.script.editor.field.fields"
                 )}
               </h2>
               <ha-icon-button
                 .path=${mdiHelpCircleOutline}
-                .label=${this.hass.localize(
+                .label=${this._i18n.localize(
                   "ui.panel.config.script.editor.field.link_help_fields"
                 )}
-                href=${documentationUrl(
-                  this.hass,
+                href=${documentationUrlForVersion(
+                  this._haVersion ?? "",
                   "/integrations/script/#fields"
                 )}
                 target="_blank"
@@ -129,7 +143,6 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
               .fields=${this.config.fields}
               .highlightedFields=${this.pastedConfig?.fields}
               @value-changed=${this._fieldsChanged}
-              .hass=${this.hass}
               .disabled=${this.disabled}
               .narrow=${this.narrow}
               @open-sidebar=${this.openSidebar}
@@ -141,12 +154,13 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
 
     <div class="header">
       <h2 id="sequence-heading" class="name">
-        ${this.hass.localize("ui.panel.config.script.editor.sequence")}
+        ${this._i18n.localize("ui.panel.config.script.editor.sequence")}
       </h2>
     </div>
 
     <ha-automation-action
       role="region"
+      path-key="sequence"
       aria-labelledby="sequence-heading"
       .actions=${this.config.sequence || []}
       .highlightedActions=${this.pastedConfig?.sequence}
@@ -154,7 +168,7 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
       @open-sidebar=${this.openSidebar}
       @request-close-sidebar=${this.triggerCloseSidebar}
       @close-sidebar=${this.handleCloseSidebar}
-      .hass=${this.hass}
+      .editorDirty=${this.dirty}
       .narrow=${this.narrow}
       .disabled=${this.disabled || this.saving}
       root
@@ -196,10 +210,10 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
 
     let loaded: any;
     try {
-      loaded = load(paste);
+      loaded = load(paste, { schema: YAML11_SCHEMA });
     } catch (_err: any) {
-      showToast(this, {
-        message: this.hass.localize(
+      showEditorToast(this, {
+        message: this._i18n.localize(
           "ui.panel.config.script.editor.paste_invalid_config"
         ),
         duration: 4000,
@@ -231,8 +245,9 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
 
     const actionType = getActionType(config);
     if (
-      !["sequence", "unknown"].includes(actionType) ||
-      (actionType === "sequence" && "metadata" in config)
+      !["sequence", "variables", "unknown"].includes(actionType) ||
+      (actionType === "sequence" && "metadata" in config) ||
+      (actionType === "variables" && !("sequence" in config))
     ) {
       config = { sequence: [config] };
     }
@@ -248,8 +263,8 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
     try {
       assert(normalized, scriptConfigStruct);
     } catch (_err: any) {
-      showToast(this, {
-        message: this.hass.localize(
+      showEditorToast(this, {
+        message: this._i18n.localize(
           "ui.panel.config.script.editor.paste_invalid_config"
         ),
         duration: 4000,
@@ -311,35 +326,40 @@ export class HaManualScriptEditor extends ManualEditorMixin<ScriptConfig>(
       return;
     }
 
-    if ("fields" in config) {
-      workingCopy.fields = {
-        ...workingCopy.fields,
-        ...config.fields,
-      };
-    }
+    ["fields", "variables"].forEach((key) => {
+      if (key in config) {
+        workingCopy[key] = {
+          ...workingCopy[key],
+          ...config[key],
+        };
+      }
+    });
     if ("sequence" in config) {
       workingCopy.sequence = ensureArray(workingCopy.sequence || []).concat(
         ensureArray(config.sequence)
       ) as Action[];
     }
 
-    this.showPastedToastWithUndo();
-
     fireEvent(this, "value-changed", {
       value: {
         ...workingCopy,
       },
     });
+
+    // After value-changed, so the editor is dirty and the toast is raised
+    // above the save button that appears with it.
+    this.showPastedToastWithUndo();
   }
 
   protected showPastedToastWithUndo() {
-    showToast(this, {
-      message: this.hass.localize(
+    showEditorToast(this, {
+      id: PASTED_CONFIG_TOAST_ID,
+      message: this._i18n.localize(
         "ui.panel.config.script.editor.paste_toast_message"
       ),
       duration: 4000,
       action: {
-        text: this.hass.localize("ui.common.undo"),
+        text: this._i18n.localize("ui.common.undo"),
         action: () => {
           fireEvent(this, "undo-change");
 

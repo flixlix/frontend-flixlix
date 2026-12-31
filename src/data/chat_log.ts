@@ -1,5 +1,4 @@
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { HomeAssistant } from "../types";
+import type { Connection, UnsubscribeFunc } from "home-assistant-js-websocket";
 
 export const enum ChatLogEventType {
   INITIAL_STATE = "initial_state",
@@ -37,12 +36,17 @@ export interface ChatLogAssistantContent {
   tool_calls?: any[];
 }
 
+export interface ChatLogToolResult {
+  data: Record<string, unknown>;
+  error: boolean;
+}
+
 export interface ChatLogToolResultContent {
   role: "tool_result";
   agent_id: string;
   tool_call_id: string;
   tool_name: string;
-  tool_result: any;
+  result: ChatLogToolResult;
   created: Date;
 }
 
@@ -92,7 +96,7 @@ interface ChatLogToolResultContentWire {
   agent_id: string;
   tool_call_id: string;
   tool_name: string;
-  tool_result: any;
+  result: ChatLogToolResult;
   created: string;
 }
 
@@ -125,17 +129,6 @@ interface ChatLogInitialStateEvent {
   data: ChatLogWire;
 }
 
-interface ChatLogIndexInitialStateEvent {
-  event_type: ChatLogEventType.INITIAL_STATE;
-  data: ChatLogWire[];
-}
-
-interface ChatLogCreatedEvent {
-  conversation_id: string;
-  event_type: ChatLogEventType.CREATED;
-  data: ChatLogWire;
-}
-
 interface ChatLogUpdatedEvent {
   conversation_id: string;
   event_type: ChatLogEventType.UPDATED;
@@ -145,7 +138,7 @@ interface ChatLogUpdatedEvent {
 interface ChatLogDeletedEvent {
   conversation_id: string;
   event_type: ChatLogEventType.DELETED;
-  data: ChatLogWire;
+  data: Record<string, never>;
 }
 
 interface ChatLogContentAddedEvent {
@@ -160,19 +153,14 @@ type ChatLogSubscriptionEvent =
   | ChatLogDeletedEvent
   | ChatLogContentAddedEvent;
 
-type ChatLogIndexSubscriptionEvent =
-  | ChatLogIndexInitialStateEvent
-  | ChatLogCreatedEvent
-  | ChatLogDeletedEvent;
-
 export const subscribeChatLog = (
-  hass: HomeAssistant,
+  connection: Connection,
   conversationId: string,
   callback: (chatLog: ChatLog | null) => void
 ): Promise<UnsubscribeFunc> => {
   let chatLog: ChatLog | null = null;
 
-  return hass.connection.subscribeMessage<ChatLogSubscriptionEvent>(
+  return connection.subscribeMessage<ChatLogSubscriptionEvent>(
     (event) => {
       if (event.event_type === ChatLogEventType.INITIAL_STATE) {
         chatLog = processChatLog(event.data);
@@ -196,33 +184,6 @@ export const subscribeChatLog = (
     {
       type: "conversation/chat_log/subscribe",
       conversation_id: conversationId,
-    }
-  );
-};
-
-export const subscribeChatLogIndex = (
-  hass: HomeAssistant,
-  callback: (chatLogs: ChatLog[]) => void
-): Promise<UnsubscribeFunc> => {
-  let chatLogs: ChatLog[] = [];
-
-  return hass.connection.subscribeMessage<ChatLogIndexSubscriptionEvent>(
-    (event) => {
-      if (event.event_type === ChatLogEventType.INITIAL_STATE) {
-        chatLogs = event.data.map(processChatLog);
-        callback(chatLogs);
-      } else if (event.event_type === ChatLogEventType.CREATED) {
-        chatLogs = [...chatLogs, processChatLog(event.data)];
-        callback(chatLogs);
-      } else if (event.event_type === ChatLogEventType.DELETED) {
-        chatLogs = chatLogs.filter(
-          (chatLog) => chatLog.conversation_id !== event.conversation_id
-        );
-        callback(chatLogs);
-      }
-    },
-    {
-      type: "conversation/chat_log/subscribe_index",
     }
   );
 };

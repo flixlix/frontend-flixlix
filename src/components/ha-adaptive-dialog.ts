@@ -1,15 +1,24 @@
 import { mdiClose } from "@mdi/js";
+import type { ContextType } from "@lit/context";
+import { createContext, provide } from "@lit/context";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../common/decorators/consume";
 import { listenMediaQuery } from "../common/dom/media_query";
-import type { HomeAssistant } from "../types";
+import { internationalizationContext } from "../data/context";
 import "./ha-bottom-sheet";
 import "./ha-dialog-header";
 import "./ha-icon-button";
 import "./ha-dialog";
 import type { DialogWidth } from "./ha-dialog";
 
-type DialogSheetMode = "dialog" | "bottom-sheet";
+export type DialogSheetMode = "dialog" | "bottom-sheet";
+
+export const adaptiveDialogModeContext =
+  createContext<DialogSheetMode>("adaptiveDialogMode");
+
+export const ADAPTIVE_DIALOG_MEDIA_QUERY =
+  "(max-width: 870px), (max-height: 500px)";
 
 /**
  * Home Assistant adaptive dialog component
@@ -53,7 +62,9 @@ type DialogSheetMode = "dialog" | "bottom-sheet";
  * @attr {("above"|"below")} header-subtitle-position - Position of the subtitle relative to the title. Defaults to "below".
  * @attr {boolean} flexcontent - Makes the content body a flex container.
  * @attr {boolean} without-header - Hides the default header.
+ * @attr {boolean} hide-close-button - Hides the default close button.
  * @attr {boolean} allow-mode-change - When set, the component can switch between dialog and bottom-sheet modes as the viewport changes.
+ * @prop {string} accessibleLabel - Accessible name for dialogs that put their title in a slot.
  *
  * @event opened - Fired when the dialog/sheet is shown.
  * @event closed - Fired after the dialog/sheet is hidden.
@@ -76,8 +87,6 @@ type DialogSheetMode = "dialog" | "bottom-sheet";
  */
 @customElement("ha-adaptive-dialog")
 export class HaAdaptiveDialog extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: "aria-labelledby" })
   public ariaLabelledBy?: string;
 
@@ -99,6 +108,9 @@ export class HaAdaptiveDialog extends LitElement {
   @property({ attribute: "header-title" })
   public headerTitle?: string;
 
+  @property({ attribute: false })
+  public accessibleLabel?: string;
+
   @property({ attribute: "header-subtitle" })
   public headerSubtitle?: string;
 
@@ -111,10 +123,27 @@ export class HaAdaptiveDialog extends LitElement {
   @property({ type: Boolean, attribute: "without-header" })
   public withoutHeader = false;
 
+  @property({ type: Boolean, attribute: "hide-close-button" })
+  public hideCloseButton = false;
+
   @property({ type: Boolean, reflect: true, attribute: "flexcontent" })
   public flexContent = false;
 
-  @state() private _mode: DialogSheetMode = "dialog";
+  /**
+   * As a bottom sheet, the content reaches the sides and the bottom of the
+   * screen, under a notch, a status bar or the home indicator there, and
+   * keeps clear of them itself.
+   */
+  @property({ type: Boolean, reflect: true, attribute: "edge-to-edge" })
+  public edgeToEdge = false;
+
+  @provide({ context: adaptiveDialogModeContext })
+  @state()
+  public mode: DialogSheetMode = "dialog";
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  protected _i18n?: ContextType<typeof internationalizationContext>;
 
   private _unsubMediaQuery?: () => void;
 
@@ -123,14 +152,60 @@ export class HaAdaptiveDialog extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     this._unsubMediaQuery = listenMediaQuery(
-      "(max-width: 870px), (max-height: 500px)",
+      ADAPTIVE_DIALOG_MEDIA_QUERY,
       (matches) => {
         if (!this._modeSet || this.allowModeChange) {
-          this._mode = matches ? "bottom-sheet" : "dialog";
+          this.mode = matches ? "bottom-sheet" : "dialog";
           this._modeSet = true;
         }
       }
     );
+  }
+
+  protected get _defaultAriaLabelledBy() {
+    return (
+      this.ariaLabelledBy ||
+      (this.headerTitle !== undefined ? "ha-dialog-title" : undefined)
+    );
+  }
+
+  protected _renderCloseButton(
+    slotName: "navigationIcon" | "headerNavigationIcon"
+  ) {
+    if (this.hideCloseButton) {
+      return html`<span slot=${slotName}></span>`;
+    }
+
+    return html`
+      <slot name="headerNavigationIcon" slot=${slotName}>
+        <ha-icon-button
+          data-dialog="close"
+          .label=${this._i18n?.localize?.("ui.common.close") ?? "Close"}
+          .path=${mdiClose}
+        ></ha-icon-button>
+      </slot>
+    `;
+  }
+
+  protected _renderHeaderContent() {
+    return html`
+      <ha-dialog-header .subtitlePosition=${this.headerSubtitlePosition}>
+        ${this._renderCloseButton("navigationIcon")}
+        ${
+          this.headerTitle !== undefined
+            ? html`<span slot="title" class="title" id="ha-dialog-title">
+                ${this.headerTitle}
+              </span>`
+            : html`<slot name="headerTitle" slot="title"></slot>`
+        }
+        ${
+          this.headerSubtitle !== undefined
+            ? html`<span slot="subtitle">${this.headerSubtitle}</span>`
+            : html`<slot name="headerSubtitle" slot="subtitle"></slot>`
+        }
+        <slot name="headerActionItems" slot="actionItems"></slot>
+      </ha-dialog-header>
+    `;
   }
 
   disconnectedCallback() {
@@ -141,53 +216,25 @@ export class HaAdaptiveDialog extends LitElement {
   }
 
   render() {
-    if (this._mode === "bottom-sheet") {
+    if (this.mode === "bottom-sheet") {
       return html`
         <ha-bottom-sheet
-          .ariaLabelledBy=${this.ariaLabelledBy ||
-          (this.headerTitle !== undefined ? "ha-dialog-title" : undefined)}
+          .accessibleLabel=${this.accessibleLabel ?? this.headerTitle}
+          .ariaLabelledBy=${this.ariaLabelledBy}
           .ariaDescribedBy=${this.ariaDescribedBy}
           .flexContent=${this.flexContent}
-          .hass=${this.hass}
           .open=${this.open}
           .preventScrimClose=${this.preventScrimClose}
         >
-          ${!this.withoutHeader
-            ? html`
-                <slot name="header" slot="header">
-                  <ha-dialog-header
-                    .subtitlePosition=${this.headerSubtitlePosition}
+          ${
+            !this.withoutHeader
+              ? html`
+                  <slot name="header" slot="header"
+                    >${this._renderHeaderContent()}</slot
                   >
-                    <slot name="headerNavigationIcon" slot="navigationIcon">
-                      <ha-icon-button
-                        data-dialog="close"
-                        .label=${this.hass?.localize("ui.common.close") ??
-                        "Close"}
-                        .path=${mdiClose}
-                      ></ha-icon-button>
-                    </slot>
-                    ${this.headerTitle !== undefined
-                      ? html`<span
-                          slot="title"
-                          class="title"
-                          id="ha-dialog-title"
-                        >
-                          ${this.headerTitle}
-                        </span>`
-                      : html`<slot name="headerTitle" slot="title"></slot>`}
-                    ${this.headerSubtitle !== undefined
-                      ? html`<span slot="subtitle"
-                          >${this.headerSubtitle}</span
-                        >`
-                      : html`<slot
-                          name="headerSubtitle"
-                          slot="subtitle"
-                        ></slot>`}
-                    <slot name="headerActionItems" slot="actionItems"></slot>
-                  </ha-dialog-header>
-                </slot>
-              `
-            : nothing}
+                `
+              : nothing
+          }
           <slot></slot>
           <slot name="footer" slot="footer"></slot>
         </ha-bottom-sheet>
@@ -196,7 +243,6 @@ export class HaAdaptiveDialog extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this.open}
         .type=${this.type}
         .width=${this.width}
@@ -204,18 +250,13 @@ export class HaAdaptiveDialog extends LitElement {
         .ariaLabelledBy=${this.ariaLabelledBy}
         .ariaDescribedBy=${this.ariaDescribedBy}
         .headerTitle=${this.headerTitle}
+        .accessibleLabel=${this.accessibleLabel}
         .headerSubtitle=${this.headerSubtitle}
         .headerSubtitlePosition=${this.headerSubtitlePosition}
         .flexContent=${this.flexContent}
         .withoutHeader=${this.withoutHeader}
       >
-        <slot name="headerNavigationIcon" slot="headerNavigationIcon">
-          <ha-icon-button
-            data-dialog="close"
-            .label=${this.hass.localize("ui.common.close")}
-            .path=${mdiClose}
-          ></ha-icon-button>
-        </slot>
+        ${this._renderCloseButton("headerNavigationIcon")}
         <slot name="headerTitle" slot="headerTitle"></slot>
         <slot name="headerSubtitle" slot="headerSubtitle"></slot>
         <slot name="headerActionItems" slot="headerActionItems"></slot>
@@ -240,6 +281,13 @@ export class HaAdaptiveDialog extends LitElement {
             --dialog-content-padding,
             0 var(--ha-space-6) var(--ha-space-6) var(--ha-space-6)
           );
+        }
+        :host([edge-to-edge]) ha-bottom-sheet {
+          --ha-bottom-sheet-padding: 0;
+        }
+        :host([edge-to-edge]) ha-dialog-header {
+          padding-left: var(--safe-area-inset-left);
+          padding-right: var(--safe-area-inset-right);
         }
       `,
     ];

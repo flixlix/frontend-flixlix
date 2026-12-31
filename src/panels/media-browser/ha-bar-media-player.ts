@@ -12,27 +12,36 @@ import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { until } from "lit/directives/until";
+import { MediaProgressController } from "../../common/controllers/media-progress-controller";
+import { consume } from "../../common/decorators/consume";
+import { consumeEntityState } from "../../common/decorators/consume-context-entry";
+import type {
+  HASSDomCurrentTargetEvent,
+  HASSDomEvent,
+  HASSDomTargetEvent,
+} from "../../common/dom/fire_event";
 import { fireEvent } from "../../common/dom/fire_event";
 import { computeDomain } from "../../common/entity/compute_domain";
-import { computeStateDomain } from "../../common/entity/compute_state_domain";
-import { computeStateName } from "../../common/entity/compute_state_name";
+import { computeEntityPickerDisplay } from "../../common/entity/compute_entity_name_display";
 import { supportsFeature } from "../../common/entity/supports-feature";
 import { debounce } from "../../common/util/debounce";
-import {
-  startMediaProgressInterval,
-  stopMediaProgressInterval,
-} from "../../common/util/media-progress";
 import { VolumeSliderController } from "../../common/util/volume-slider";
 import "../../components/ha-button";
 import "../../components/ha-domain-icon";
 import "../../components/ha-dropdown";
-import "../../components/ha-dropdown-item";
 import "../../components/ha-icon-button";
 import "../../components/ha-slider";
+import type { HaSlider } from "../../components/ha-slider";
 import "../../components/ha-spinner";
 import "../../components/ha-state-icon";
 import "../../components/ha-svg-icon";
-import { UNAVAILABLE } from "../../data/entity/entity";
+import "../../components/media-player/ha-media-player-picker";
+import {
+  apiContext,
+  connectionContext,
+  internationalizationContext,
+  registriesContext,
+} from "../../data/context";
 import type {
   ControlButton,
   MediaPlayerEntity,
@@ -45,20 +54,20 @@ import {
   computeMediaControls,
   computeMediaDescription,
   formatMediaTime,
-  getCurrentProgress,
   handleMediaControlClick,
+  removeSecondaryStopControl,
   setMediaPlayerVolume,
 } from "../../data/media-player";
 import type { ResolvedMediaSource } from "../../data/media_source";
 import { showAlertDialog } from "../../dialogs/generic/show-dialog-box";
-import { SubscribeMixin } from "../../mixins/subscribe-mixin";
-import type { HomeAssistant } from "../../types";
-import type { HaSlider } from "../../components/ha-slider";
+import type {
+  HomeAssistantApi,
+  HomeAssistantConnection,
+  HomeAssistantInternationalization,
+  HomeAssistantRegistries,
+} from "../../types";
 import "../lovelace/components/hui-marquee";
-import {
-  BrowserMediaPlayer,
-  ERR_UNSUPPORTED_MEDIA,
-} from "./browser-media-player";
+import { BrowserMediaPlayer } from "./browser-media-player";
 
 declare global {
   interface HASSDomEvents {
@@ -67,16 +76,12 @@ declare global {
 }
 
 @customElement("ha-bar-media-player")
-export class BarMediaPlayer extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
+export class BarMediaPlayer extends LitElement {
   @property({ attribute: false }) public entityId!: string;
 
   @property({ type: Boolean, reflect: true }) public narrow = false;
 
   @query(".progress-slider") private _progressBar?: HaSlider;
-
-  @query("#CurrentProgress") private _currentProgress?: HTMLElement;
 
   @query(".volume-slider") private _volumeSlider?: HaSlider;
 
@@ -86,9 +91,35 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
 
   @state() private _browserPlayer?: BrowserMediaPlayer;
 
+  @state()
+  @consumeEntityState({ entityIdPath: ["entityId"] })
+  private _entityStateObj?: MediaPlayerEntity | null;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: HomeAssistantRegistries;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ hassUrl }) => hassUrl,
+  })
+  private _hassUrl!: HomeAssistantConnection["hassUrl"];
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
   private _volumeValue = 0;
 
-  private _progressInterval?: number;
+  private _progressController = new MediaProgressController(this, {
+    getStateObj: () => this._stateObj,
+    getSlider: () => this._progressBar,
+  });
 
   private _browserPlayerVolume = 0.8;
 
@@ -101,37 +132,20 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
   private _volumeController = new VolumeSliderController({
     getSlider: () => this._volumeSlider,
     step: this._volumeStep,
-    onSetVolume: (value) => this._setVolume(value),
+    onSetVolume: (value) => {
+      // The final value is set right away, so drop the pending update from
+      // the input events before it, or the same value is sent twice
+      this._debouncedVolumeSet.cancel();
+      this._setVolume(value);
+    },
     onSetVolumeDebounced: (value) => this._debouncedVolumeSet(value),
     onValueUpdated: (value) => {
       this._volumeValue = value;
     },
   });
 
-  public connectedCallback(): void {
-    super.connectedCallback();
-
-    const stateObj = this._stateObj;
-
-    if (!stateObj) {
-      return;
-    }
-
-    if (
-      this._showProgressBar &&
-      stateObj.state === "playing" &&
-      !this._progressInterval
-    ) {
-      this._progressInterval = startMediaProgressInterval(
-        this._progressInterval,
-        () => this._updateProgressBar()
-      );
-    }
-  }
-
   public disconnectedCallback(): void {
     super.disconnectedCallback();
-    this._progressInterval = stopMediaProgressInterval(this._progressInterval);
     this._tearDownBrowserPlayer();
   }
 
@@ -155,25 +169,20 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
       throw Error("Only browser supported");
     }
     this._tearDownBrowserPlayer();
-    try {
-      this._browserPlayer = new BrowserMediaPlayer(
-        this.hass,
-        item,
-        resolved,
-        this._browserPlayerVolume,
-        () => this.requestUpdate("_browserPlayer")
-      );
-    } catch (err: any) {
-      if (err.message === ERR_UNSUPPORTED_MEDIA) {
+    this._browserPlayer = new BrowserMediaPlayer(
+      item,
+      resolved,
+      this._browserPlayerVolume,
+      () => this.requestUpdate("_browserPlayer"),
+      () => {
+        this._tearDownBrowserPlayer();
         showAlertDialog(this, {
-          text: this.hass.localize(
+          text: this._i18n.localize(
             "ui.components.media-browser.media_not_supported"
           ),
         });
-      } else {
-        throw err;
       }
-    }
+    );
     this._newMediaExpected = false;
   }
 
@@ -199,7 +208,10 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     }
 
     const controls: ControlButton[] | undefined = !this.narrow
-      ? computeMediaControls(stateObj, true)
+      ? removeSecondaryStopControl(
+          stateObj,
+          computeMediaControls(stateObj, true)
+        )
       : (stateObj.state === "playing" &&
             (supportsFeature(stateObj, MediaPlayerEntityFeature.PAUSE) ||
               supportsFeature(stateObj, MediaPlayerEntityFeature.STOP))) ||
@@ -244,16 +256,16 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
         })}
         @click=${this._openMoreInfo}
       >
-        ${mediaArt
-          ? html`<img alt="" src=${this.hass.hassUrl(mediaArt)} />`
-          : ""}
+        ${mediaArt ? html`<img alt="" src=${this._hassUrl(mediaArt)} />` : ""}
         <div class="media-info">
           <hui-marquee
-            .text=${mediaTitleClean ||
-            mediaDescription ||
-            (stateObj.state !== "playing" && stateObj.state !== "on"
-              ? this.hass.localize(`ui.card.media_player.nothing_playing`)
-              : "")}
+            .text=${
+              mediaTitleClean ||
+              mediaDescription ||
+              (stateObj.state !== "playing" && stateObj.state !== "on"
+                ? this._i18n.localize(`ui.card.media_player.nothing_playing`)
+                : "")
+            }
             .active=${this._marqueeActive}
             @mouseover=${this._marqueeMouseOver}
             @mouseleave=${this._marqueeMouseLeave}
@@ -264,73 +276,82 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
         </div>
       </div>
       <div
-        class="controls-progress ${stateObj.state === "buffering"
-          ? "buffering"
-          : ""}"
+        class="controls-progress ${
+          stateObj.state === "buffering" ? "buffering" : ""
+        }"
       >
-        ${stateObj.state === "buffering"
-          ? html`<ha-spinner></ha-spinner> `
-          : html`
-              <div class="controls">
-                ${controls === undefined
-                  ? ""
-                  : controls.map(
-                      (control) => html`
-                        <ha-icon-button
-                          .label=${this.hass.localize(
-                            `ui.card.media_player.${control.action}`
-                          )}
-                          .path=${control.icon}
-                          action=${control.action}
-                          @click=${this._handleControlClick}
-                        >
-                        </ha-icon-button>
-                      `
-                    )}
-              </div>
-              ${stateObj.attributes.media_duration === Infinity
-                ? nothing
-                : this.narrow
-                  ? html`<ha-slider
-                      class="progress-slider"
-                      min="0"
-                      max=${stateObj.attributes.media_duration || 0}
-                      step="1"
-                      .value=${getCurrentProgress(stateObj)}
-                      .withTooltip=${false}
-                      size="small"
-                      aria-label=${this.hass.localize(
-                        "ui.card.media_player.track_position"
-                      )}
-                      ?disabled=${isBrowser ||
-                      !supportsFeature(stateObj, MediaPlayerEntityFeature.SEEK)}
-                      @change=${this._handleMediaSeekChanged}
-                    ></ha-slider>`
-                  : html`
-                      <div class="progress">
-                        <div id="CurrentProgress"></div>
-                        <ha-slider
+        ${
+          stateObj.state === "buffering"
+            ? html`<ha-spinner></ha-spinner> `
+            : html`
+                <div class="controls">
+                  ${
+                    controls === undefined
+                      ? ""
+                      : controls.map(
+                          (control) => html`
+                            <ha-icon-button
+                              .label=${this._i18n.localize(
+                                `ui.card.media_player.${control.action}`
+                              )}
+                              .path=${control.icon}
+                              action=${control.action}
+                              @click=${this._handleControlClick}
+                            >
+                            </ha-icon-button>
+                          `
+                        )
+                  }
+                </div>
+                ${
+                  stateObj.attributes.media_duration === Infinity
+                    ? nothing
+                    : this.narrow
+                      ? html`<ha-slider
                           class="progress-slider"
                           min="0"
                           max=${stateObj.attributes.media_duration || 0}
                           step="1"
-                          .value=${getCurrentProgress(stateObj)}
                           .withTooltip=${false}
-                          size="small"
-                          aria-label=${this.hass.localize(
+                          size="s"
+                          .accessibleLabel=${this._i18n.localize(
                             "ui.card.media_player.track_position"
                           )}
-                          ?disabled=${isBrowser ||
-                          !supportsFeature(
+                          ?disabled=${!supportsFeature(
                             stateObj,
                             MediaPlayerEntityFeature.SEEK
                           )}
                           @change=${this._handleMediaSeekChanged}
-                        ></ha-slider>
-                        <div>${mediaDuration}</div>
-                      </div>
-                    `}
-            `}
+                        ></ha-slider>`
+                      : html`
+                          <div class="progress">
+                            <div id="CurrentProgress">
+                              ${formatMediaTime(
+                                this._progressController.progress
+                              )}
+                            </div>
+                            <ha-slider
+                              class="progress-slider"
+                              min="0"
+                              max=${stateObj.attributes.media_duration || 0}
+                              step="1"
+                              .withTooltip=${false}
+                              size="s"
+                              .accessibleLabel=${this._i18n.localize(
+                                "ui.card.media_player.track_position"
+                              )}
+                              ?disabled=${!supportsFeature(
+                                stateObj,
+                                MediaPlayerEntityFeature.SEEK
+                              )}
+                              @change=${this._handleMediaSeekChanged}
+                            ></ha-slider>
+                            <div>${mediaDuration}</div>
+                          </div>
+                        `
+                }
+              `
+        }
       </div>
       ${this._renderChoosePlayer(stateObj, this._volumeValue)}
     `;
@@ -352,6 +373,7 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
                 <ha-icon-button
                   slot="trigger"
                   .path=${mdiVolumeHigh}
+                  .label=${this._i18n.localize("ui.card.media_player.volume")}
                 ></ha-icon-button>
                 <div
                   class="volume-slider-container"
@@ -378,58 +400,46 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
           : ""
       }
 
-          <ha-dropdown
+          <ha-media-player-picker
             class="player-menu"
-            placement="top-end"
-            .distance=${8}
-            @wa-select=${this._handlePlayerSelect}
+            .value=${this.entityId}
+            @value-changed=${this._handlePlayerSelect}
           >
-            ${
-              this.narrow
-                ? html`
-                    <ha-icon-button slot="trigger">
-                      ${this._renderIcon(isBrowser, stateObj)}
-                    </ha-icon-button>
-                  `
-                : html`
-                    <ha-button slot="trigger">
-                      <span slot="start">
-                        ${this._renderIcon(isBrowser, stateObj)}
-                      </span>
-                      ${this.narrow
-                        ? nothing
-                        : isBrowser
-                          ? this.hass.localize(
-                              "ui.components.media-browser.web-browser"
-                            )
-                          : stateObj
-                            ? computeStateName(stateObj)
-                            : this.entityId}
-                      <ha-svg-icon
-                        slot="end"
-                        .path=${mdiChevronDown}
-                      ></ha-svg-icon>
-                    </ha-button>
-                  `
-            }
-            <ha-dropdown-item
-              .selected=${isBrowser}
-              .value=${BROWSER_PLAYER}
-            >
-              ${this.hass.localize("ui.components.media-browser.web-browser")}
-            </ha-dropdown-item>
-            ${this._mediaPlayerEntities.map(
-              (source) => html`
-                <ha-dropdown-item
-                  .selected=${source.entity_id === this.entityId}
-                  .disabled=${source.state === UNAVAILABLE}
-                  .value=${source.entity_id}
-                >
-                  ${computeStateName(source)}
-                </ha-dropdown-item>
-              `
-            )}
-          </ha-dropdown>
+            <ha-button slot="field">
+              <span slot="start">${this._renderIcon(isBrowser, stateObj)}</span>
+              ${
+                isBrowser
+                  ? this._i18n.localize(
+                      "ui.components.media-browser.this_device"
+                    )
+                  : stateObj
+                    ? (() => {
+                        const { primary, secondary } =
+                          computeEntityPickerDisplay(
+                            {
+                              ...this._registries,
+                              language: this._i18n.language,
+                              translationMetadata:
+                                this._i18n.translationMetadata,
+                            },
+                            stateObj
+                          );
+                        return html`<div class="player-label">
+                          <div>${primary}</div>
+                          ${
+                            secondary
+                              ? html`<div class="player-secondary">
+                                  ${secondary}
+                                </div>`
+                              : nothing
+                          }
+                        </div>`;
+                      })()
+                    : this.entityId
+              }
+              <ha-svg-icon slot="end" .path=${mdiChevronDown}></ha-svg-icon>
+            </ha-button>
+          </ha-media-player-picker>
         </div>
       </div>
 
@@ -441,15 +451,10 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
       return html`<ha-svg-icon .path=${mdiMonitor}></ha-svg-icon>`;
     }
     if (stateObj) {
-      return html`
-        <ha-state-icon .hass=${this.hass} .stateObj=${stateObj}></ha-state-icon>
-      `;
+      return html` <ha-state-icon .stateObj=${stateObj}></ha-state-icon> `;
     }
     return html`
-      <ha-domain-icon
-        .hass=${this.hass}
-        .domain=${computeDomain(this.entityId)}
-      ></ha-domain-icon>
+      <ha-domain-icon .domain=${computeDomain(this.entityId)}></ha-domain-icon>
     `;
   }
 
@@ -457,21 +462,17 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     super.willUpdate(changedProps);
     if (changedProps.has("entityId")) {
       this._tearDownBrowserPlayer();
+      this._newMediaExpected = false;
     }
-    if (!changedProps.has("hass") || this.entityId === BROWSER_PLAYER) {
+    if (
+      !changedProps.has("_entityStateObj") ||
+      this.entityId === BROWSER_PLAYER
+    ) {
       return;
     }
     // Reset new media expected if media player state changes
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-    if (
-      !oldHass ||
-      oldHass.states[this.entityId] !== this.hass.states[this.entityId]
-    ) {
-      this._newMediaExpected = false;
-    }
-    if (changedProps.has("hass")) {
-      this._updateVolumeValueFromState(this._stateObj);
-    }
+    this._newMediaExpected = false;
+    this._updateVolumeValueFromState(this._stateObj);
   }
 
   protected updated(changedProps: PropertyValues) {
@@ -481,35 +482,13 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
       if (!changedProps.has("_browserPlayer")) {
         return;
       }
-    } else {
-      const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-      if (oldHass && oldHass.states[this.entityId] === this._stateObj) {
-        return;
-      }
+      this._updateVolumeValueFromState(this._stateObj);
+    } else if (changedProps.has("_entityStateObj")) {
+      // A new entityId only resolves its state after willUpdate
+      this._updateVolumeValueFromState(this._stateObj);
     }
 
-    const stateObj = this._stateObj;
-
-    if (this.entityId === BROWSER_PLAYER) {
-      this._updateVolumeValueFromState(stateObj);
-    }
-
-    this._updateProgressBar();
     this._syncVolumeSlider();
-
-    if (this._showProgressBar && stateObj?.state === "playing") {
-      this._progressInterval = startMediaProgressInterval(
-        this._progressInterval,
-        () => this._updateProgressBar()
-      );
-    } else if (
-      this._progressInterval &&
-      (!this._showProgressBar || stateObj?.state !== "playing")
-    ) {
-      this._progressInterval = stopMediaProgressInterval(
-        this._progressInterval
-      );
-    }
   }
 
   private get _stateObj(): MediaPlayerEntity | undefined {
@@ -518,7 +497,7 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
         ? this._browserPlayer.toStateObj()
         : BrowserMediaPlayer.idleStateObj();
     }
-    return this.hass!.states[this.entityId] as MediaPlayerEntity | undefined;
+    return this._entityStateObj ?? undefined;
   }
 
   private _tearDownBrowserPlayer() {
@@ -533,54 +512,6 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
       return;
     }
     fireEvent(this, "hass-more-info", { entityId: this.entityId });
-  }
-
-  private get _showProgressBar() {
-    if (!this.hass) {
-      return false;
-    }
-
-    const stateObj = this._stateObj;
-
-    return (
-      stateObj &&
-      (stateObj.state === "playing" || stateObj.state === "paused") &&
-      "media_duration" in stateObj.attributes &&
-      "media_position" in stateObj.attributes
-    );
-  }
-
-  private get _mediaPlayerEntities() {
-    return Object.values(this.hass!.states).filter(
-      (entity) =>
-        computeStateDomain(entity) === "media_player" &&
-        supportsFeature(entity, MediaPlayerEntityFeature.BROWSE_MEDIA) &&
-        !this.hass.entities[entity.entity_id]?.hidden
-    );
-  }
-
-  private _updateProgressBar(): void {
-    const stateObj = this._stateObj;
-
-    if (!this._progressBar || !stateObj) {
-      return;
-    }
-
-    if (!stateObj.attributes.media_duration) {
-      this._progressBar.value = 0;
-      if (this._currentProgress) {
-        this._currentProgress.innerHTML = "";
-      }
-      return;
-    }
-
-    const currentProgress = getCurrentProgress(stateObj);
-    this._progressBar.max = stateObj.attributes.media_duration;
-    this._progressBar.value = currentProgress;
-
-    if (this._currentProgress) {
-      this._currentProgress.innerHTML = formatMediaTime(currentProgress);
-    }
   }
 
   private _updateVolumeValueFromState(stateObj?: MediaPlayerEntity): void {
@@ -601,14 +532,15 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     this._volumeSlider.value = this._volumeValue;
   }
 
-  private _handleControlClick(e: MouseEvent): void {
-    const action = (e.currentTarget! as HTMLElement).getAttribute("action")!;
-
+  private _handleControlClick(
+    e: MouseEvent & HASSDomCurrentTargetEvent<HTMLElement>
+  ): void {
+    const action = e.currentTarget.getAttribute("action")!;
     if (!this._browserPlayer) {
       handleMediaControlClick(
-        this.hass!,
+        this._api.callService,
         this._stateObj!,
-        (e.currentTarget as HTMLElement).getAttribute("action")!
+        e.currentTarget.getAttribute("action")!
       );
       return;
     }
@@ -619,13 +551,20 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     }
   }
 
-  private _handleMediaSeekChanged(e: Event): void {
-    if (this.entityId === BROWSER_PLAYER || !this._stateObj) {
+  private _handleMediaSeekChanged(e: HASSDomTargetEvent<HaSlider>): void {
+    if (!this._stateObj) {
       return;
     }
 
-    const newValue = (e.target as HaSlider).value;
-    this.hass.callService("media_player", "media_seek", {
+    const newValue = e.target.value;
+    this._progressController.seek(newValue);
+
+    if (this.entityId === BROWSER_PLAYER) {
+      this._browserPlayer?.seek(newValue);
+      return;
+    }
+
+    this._api.callService("media_player", "media_seek", {
       entity_id: this._stateObj.entity_id,
       seek_position: newValue,
     });
@@ -643,8 +582,12 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     }
   }
 
-  private _handlePlayerSelect(ev: CustomEvent): void {
-    const entityId = (ev.detail.item as any).value;
+  private _handlePlayerSelect(ev: HASSDomEvent<{ value: string }>): void {
+    ev.stopPropagation();
+    const { value: entityId } = ev.detail;
+    if (!entityId) {
+      return;
+    }
     fireEvent(this, "player-picked", { entityId });
   }
 
@@ -655,7 +598,7 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
       this._browserPlayer.setVolume(volume);
       return;
     }
-    setMediaPlayerVolume(this.hass, this.entityId, volume);
+    setMediaPlayerVolume(this._api.callService, this.entityId, volume);
   }
 
   static styles = css`
@@ -711,6 +654,26 @@ export class BarMediaPlayer extends SubscribeMixin(LitElement) {
     .secondary,
     .progress {
       color: var(--secondary-text-color);
+    }
+
+    .player-label {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--ha-space-1);
+      max-width: 120px;
+    }
+
+    .player-label > div {
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .player-secondary {
+      font-size: var(--ha-font-size-s);
+      color: color-mix(in srgb, currentColor 70%, transparent);
     }
 
     .choose-player {

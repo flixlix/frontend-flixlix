@@ -1,26 +1,34 @@
 import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
-import type { GridSourceTypeEnergyPreference } from "../../../data/energy";
-import { getEnergyDataCollection } from "../../../data/energy";
+import {
+  DEFAULT_ENERGY_COLLECTION_KEY,
+  getEnergyDataCollection,
+  hasCombinableEnergySources,
+} from "../../../data/energy";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
-import type { LovelaceStrategyConfig } from "../../../data/lovelace/config/strategy";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
 import type { HomeAssistant } from "../../../types";
-import { DEFAULT_ENERGY_COLLECTION_KEY } from "../constants";
+import type { EnergyViewStrategyConfig } from "./energy-cards";
+import { isEnergyCardVisible } from "./energy-cards";
 import { shouldShowFloorsAndAreas } from "./show-floors-and-areas";
 import {
   LARGE_SCREEN_CONDITION,
   SMALL_SCREEN_CONDITION,
-} from "../../lovelace/strategies/helpers/screen-conditions";
+} from "../../lovelace/strategies/helpers/view-columns-conditions";
+import type { LovelaceStrategyDependency } from "../../lovelace/strategies/types";
+import { getResourceDevices } from "../../../data/energy-resources";
 
 @customElement("energy-view-strategy")
 export class EnergyViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [];
+
   static async generate(
-    _config: LovelaceStrategyConfig,
+    _config: EnergyViewStrategyConfig,
     hass: HomeAssistant
   ): Promise<LovelaceViewConfig> {
     const collectionKey =
       _config.collection_key || DEFAULT_ENERGY_COLLECTION_KEY;
+    const hidden = _config.hidden_cards;
 
     const view: LovelaceViewConfig = {
       type: "sections",
@@ -39,7 +47,13 @@ export class EnergyViewStrategy extends ReactiveElement {
       },
     };
 
-    const energyCollection = getEnergyDataCollection(hass, {
+    const energyCollection = getEnergyDataCollection(hass.connection, {
+      callWS: hass.callWS,
+      entities: hass.entities,
+      states: hass.states,
+      locale: hass.locale,
+      config: hass.config,
+      panelUrl: hass.panelUrl,
       key: collectionKey,
     });
     if (!energyCollection.prefs) {
@@ -50,32 +64,24 @@ export class EnergyViewStrategy extends ReactiveElement {
     // No energy sources available
     if (
       !prefs ||
-      (prefs.device_consumption.length === 0 &&
-        prefs.energy_sources.length === 0)
+      (getResourceDevices(prefs, "electricity").length === 0 &&
+        prefs.sources.length === 0)
     ) {
       return view;
     }
 
-    const hasGrid = prefs.energy_sources.find(
-      (source): source is GridSourceTypeEnergyPreference =>
-        source.type === "grid" &&
-        (!!source.stat_energy_from || !!source.stat_energy_to)
-    );
-    const hasReturn = prefs.energy_sources.some(
-      (source) => source.type === "grid" && !!source.stat_energy_to
-    );
-    const hasSolar = prefs.energy_sources.some(
-      (source) => source.type === "solar"
-    );
-    const hasBattery = prefs.energy_sources.some(
-      (source) => source.type === "battery"
-    );
+    if (hasCombinableEnergySources(prefs, ["grid", "solar", "battery"])) {
+      view.footer!.card!.show_combine_sources = true;
+      energyCollection.setDefaultCombineSources(false);
+    }
 
     const mainCards: LovelaceCardConfig[] = [];
     const gaugeCards: LovelaceCardConfig[] = [];
     const sidebarSection = view.sidebar!.sections![0];
 
-    if (hasGrid || hasBattery || hasSolar) {
+    if (
+      isEnergyCardVisible("electricity", "energy-distribution", prefs, hidden)
+    ) {
       const distributionCard = {
         title: hass.localize("ui.panel.energy.cards.energy_distribution_title"),
         type: "energy-distribution",
@@ -90,40 +96,81 @@ export class EnergyViewStrategy extends ReactiveElement {
       });
     }
 
-    // Only include if we have a grid source & return.
-    if (hasReturn) {
-      const card = {
-        type: "energy-grid-neutrality-gauge",
+    // Only include if we have both grid import and export configured
+    if (
+      isEnergyCardVisible("electricity", "energy-grid-balance", prefs, hidden)
+    ) {
+      const gridResultCard = {
+        type: "energy-grid-balance",
         collection_key: collectionKey,
       };
-      gaugeCards.push(card);
+      sidebarSection.cards!.push(gridResultCard);
+      view.sections!.push({
+        type: "grid",
+        column_span: 1,
+        visibility: [SMALL_SCREEN_CONDITION],
+        cards: [gridResultCard],
+      });
     }
 
-    // Only include if we have a solar source.
-    if (hasSolar) {
-      if (hasReturn) {
-        const card = {
-          type: "energy-solar-consumed-gauge",
-          collection_key: collectionKey,
-        };
-        gaugeCards.push(card);
-      }
-      if (hasGrid) {
-        const card = {
-          type: "energy-self-sufficiency-gauge",
-          collection_key: collectionKey,
-        };
-        gaugeCards.push(card);
-      }
+    // Only include if we have a grid source & return.
+    if (
+      isEnergyCardVisible(
+        "electricity",
+        "energy-grid-neutrality-gauge",
+        prefs,
+        hidden
+      )
+    ) {
+      gaugeCards.push({
+        type: "energy-grid-neutrality-gauge",
+        collection_key: collectionKey,
+      });
+    }
+
+    // Only include if we have a solar source & return.
+    if (
+      isEnergyCardVisible(
+        "electricity",
+        "energy-solar-consumed-gauge",
+        prefs,
+        hidden
+      )
+    ) {
+      gaugeCards.push({
+        type: "energy-solar-consumed-gauge",
+        collection_key: collectionKey,
+      });
+    }
+
+    // Only include if we have a solar source & grid.
+    if (
+      isEnergyCardVisible(
+        "electricity",
+        "energy-self-sufficiency-gauge",
+        prefs,
+        hidden
+      )
+    ) {
+      gaugeCards.push({
+        type: "energy-self-sufficiency-gauge",
+        collection_key: collectionKey,
+      });
     }
 
     // Only include if we have a grid
-    if (hasGrid) {
-      const card = {
+    if (
+      isEnergyCardVisible(
+        "electricity",
+        "energy-carbon-consumed-gauge",
+        prefs,
+        hidden
+      )
+    ) {
+      gaugeCards.push({
         type: "energy-carbon-consumed-gauge",
         collection_key: collectionKey,
-      };
-      gaugeCards.push(card);
+      });
     }
 
     if (gaugeCards.length) {
@@ -153,7 +200,9 @@ export class EnergyViewStrategy extends ReactiveElement {
     });
 
     // Only include if we have a grid or battery.
-    if (hasGrid || hasBattery) {
+    if (
+      isEnergyCardVisible("electricity", "energy-usage-graph", prefs, hidden)
+    ) {
       mainCards.push({
         title: hass.localize("ui.panel.energy.cards.energy_usage_graph_title"),
         type: "energy-usage-graph",
@@ -163,7 +212,9 @@ export class EnergyViewStrategy extends ReactiveElement {
     }
 
     // Only include if we have a solar source.
-    if (hasSolar) {
+    if (
+      isEnergyCardVisible("electricity", "energy-solar-graph", prefs, hidden)
+    ) {
       mainCards.push({
         title: hass.localize("ui.panel.energy.cards.energy_solar_graph_title"),
         type: "energy-solar-graph",
@@ -172,25 +223,29 @@ export class EnergyViewStrategy extends ReactiveElement {
       });
     }
 
-    if (hasGrid || hasSolar || hasBattery) {
+    if (
+      isEnergyCardVisible("electricity", "energy-sources-table", prefs, hidden)
+    ) {
       mainCards.push({
         title: hass.localize(
           "ui.panel.energy.cards.energy_sources_table_title"
         ),
         type: "energy-sources-table",
         collection_key: collectionKey,
-        types: ["grid", "solar", "battery"],
+        types: ["grid", "solar", "battery", "home"],
         grid_options: { columns: 36 },
       });
     }
 
-    // Only include if we have at least 1 device in the config.
-    if (prefs.device_consumption.length) {
-      const showFloorsAndAreas = shouldShowFloorsAndAreas(
-        prefs.device_consumption,
-        hass,
-        (d) => d.stat_consumption
-      );
+    // Device cards: each only included if we have at least 1 device configured.
+    if (
+      isEnergyCardVisible(
+        "electricity",
+        "energy-devices-detail-graph",
+        prefs,
+        hidden
+      )
+    ) {
       mainCards.push({
         title: hass.localize(
           "ui.panel.energy.cards.energy_devices_detail_graph_title"
@@ -199,6 +254,10 @@ export class EnergyViewStrategy extends ReactiveElement {
         collection_key: collectionKey,
         grid_options: { columns: 36 },
       });
+    }
+    if (
+      isEnergyCardVisible("electricity", "energy-devices-graph", prefs, hidden)
+    ) {
       mainCards.push({
         title: hass.localize(
           "ui.panel.energy.cards.energy_devices_graph_title"
@@ -207,6 +266,13 @@ export class EnergyViewStrategy extends ReactiveElement {
         collection_key: collectionKey,
         grid_options: { columns: 36 },
       });
+    }
+    if (isEnergyCardVisible("electricity", "energy-sankey", prefs, hidden)) {
+      const showFloorsAndAreas = shouldShowFloorsAndAreas(
+        getResourceDevices(prefs, "electricity"),
+        hass,
+        (d) => d.stat_consumption
+      );
       mainCards.push({
         title: hass.localize("ui.panel.energy.cards.energy_sankey_title"),
         type: "energy-sankey",

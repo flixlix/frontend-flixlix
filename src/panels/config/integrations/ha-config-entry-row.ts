@@ -8,6 +8,7 @@ import {
   mdiDotsVertical,
   mdiDownload,
   mdiHandExtendedOutline,
+  mdiHeartPulse,
   mdiPlayCircleOutline,
   mdiPlus,
   mdiProgressHelper,
@@ -16,40 +17,48 @@ import {
   mdiRenameBox,
   mdiShapeOutline,
   mdiStopCircleOutline,
+  mdiTextBoxOutline,
   mdiWrench,
 } from "@mdi/js";
-import type { PropertyValues, TemplateResult } from "lit";
+import type { ContextType } from "@lit/context";
+import type { TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import memoizeOne from "memoize-one";
-import { computeDeviceNameDisplay } from "../../../common/entity/compute_device_name";
-import { caseInsensitiveStringCompare } from "../../../common/string/compare";
+import { consume } from "../../../common/decorators/consume";
+import { navigate } from "../../../common/navigate";
+import { formatListWithAnds } from "../../../common/string/format-list";
 import { copyToClipboard } from "../../../common/util/copy-clipboard";
 import "../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
+import "../../../components/item/ha-list-item-button";
+import "../../../components/item/ha-row-item";
+import "../../../components/list/ha-list-base";
 import {
   deleteApplicationCredential,
   fetchApplicationCredentialsConfigEntry,
 } from "../../../data/application_credential";
 import { getSignedPath } from "../../../data/auth";
-import type {
-  ConfigEntry,
-  DisableConfigEntryResult,
-  SubEntry,
-} from "../../../data/config_entries";
+import type { DisableConfigEntryResult } from "../../../data/config_entries";
 import {
   deleteConfigEntry,
   disableConfigEntry,
   enableConfigEntry,
   ERROR_STATES,
-  getSubEntries,
   RECOVERABLE_STATES,
   reloadConfigEntry,
   updateConfigEntry,
 } from "../../../data/config_entries";
-import type { DeviceRegistryEntry } from "../../../data/device/device_registry";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+  uiContext,
+} from "../../../data/context";
+import { groupDevicesByParent } from "../../../data/device/device_registry";
+import { showConfigEntryHealthDialog } from "./show-dialog-config-entry-health";
 import type { DiagnosticInfo } from "../../../data/diagnostics";
 import { getConfigEntryDiagnosticsDownloadUrl } from "../../../data/diagnostics";
 import type { EntityRegistryEntry } from "../../../data/entity/entity_registry";
@@ -57,14 +66,14 @@ import type { IntegrationManifest } from "../../../data/integration";
 import {
   domainToName,
   fetchIntegrationManifest,
-  integrationsWithPanel,
+  getConfigPanelPath,
 } from "../../../data/integration";
 import { showConfigEntrySystemOptionsDialog } from "../../../dialogs/config-entry-system-options/show-dialog-config-entry-system-options";
 import { showConfigFlowDialog } from "../../../dialogs/config-flow/show-dialog-config-flow";
 import { showOptionsFlowDialog } from "../../../dialogs/config-flow/show-dialog-options-flow";
 import { showSubConfigFlowDialog } from "../../../dialogs/config-flow/show-dialog-sub-config-flow";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantUI } from "../../../types";
 import { documentationUrl } from "../../../util/documentation-url";
 import { fileDownload } from "../../../util/file_download";
 import { showToast } from "../../../util/toast";
@@ -74,13 +83,13 @@ import {
   showPromptDialog,
 } from "../../lovelace/custom-card-helpers";
 import "./ha-config-entry-device-row";
-import { renderConfigEntryError } from "./ha-config-integration-page";
+import type { ConfigEntryData } from "./ha-config-integration-page";
 import "./ha-config-sub-entry-row";
+import { renderConfigEntryError } from "./render-config-entry-error";
+import { offerMarketplaceUninstall } from "./offer-marketplace-uninstall";
 
 @customElement("ha-config-entry-row")
 export class HaConfigEntryRow extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean, reflect: true }) public narrow = false;
 
   @property({ attribute: false }) public manifest?: IntegrationManifest;
@@ -89,24 +98,37 @@ export class HaConfigEntryRow extends LitElement {
 
   @property({ attribute: false }) public entities!: EntityRegistryEntry[];
 
-  @property({ attribute: false }) public entry!: ConfigEntry;
+  @property({ attribute: false }) public data!: ConfigEntryData;
+
+  /** The loaded integrations that lose this integration with this entry. */
+  @property({ attribute: false }) public dependents?: IntegrationManifest[];
 
   @state() private _expanded = true;
 
   @state() private _devicesExpanded = true;
 
-  @state() private _subEntries?: SubEntry[];
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
-  protected willUpdate(changedProperties: PropertyValues): void {
-    if (changedProperties.has("entry")) {
-      this._fetchSubEntries();
-    }
-  }
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ panels }) => panels,
+  })
+  private _panels!: HomeAssistantUI["panels"];
+
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: ContextType<typeof configContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   protected render() {
-    const item = this.entry;
+    const item = this.data.entry;
 
-    let stateText: Parameters<typeof this.hass.localize> | undefined;
+    let stateText: Parameters<typeof this._i18n.localize> | undefined;
     let stateTextExtra: TemplateResult | string | undefined;
     let icon: string = mdiAlertCircle;
 
@@ -124,28 +146,30 @@ export class HaConfigEntryRow extends LitElement {
       stateText = [
         `ui.panel.config.integrations.config_entry.state.${item.state}`,
       ];
-      stateTextExtra = renderConfigEntryError(this.hass, item);
+      stateTextExtra = renderConfigEntryError(this._i18n, item);
     }
 
-    const devices = this._getDevices();
-    const services = this._getServices();
     const entities = this._getEntities();
+    const ownDevices = [...this.data.devices, ...this.data.services];
 
-    const ownDevices = [...devices, ...services].filter(
-      (device) =>
-        !device.config_entries_subentries[item.entry_id].length ||
-        device.config_entries_subentries[item.entry_id][0] === null
-    );
+    const allDevices = [
+      ...this.data.devices,
+      ...this.data.subEntries.flatMap((s) => s.devices),
+    ];
+    const allServices = [
+      ...this.data.services,
+      ...this.data.subEntries.flatMap((s) => s.services),
+    ];
 
     const statusLine: (TemplateResult | string)[] = [];
 
     if (item.disabled_by) {
       statusLine.push(
-        this.hass.localize(
+        this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable.disabled_cause",
           {
             cause:
-              this.hass.localize(
+              this._i18n.localize(
                 `ui.panel.config.integrations.config_entry.disable.disabled_by.${item.disabled_by}`
               ) || item.disabled_by,
           }
@@ -153,15 +177,15 @@ export class HaConfigEntryRow extends LitElement {
       );
       if (item.state === "failed_unload") {
         statusLine.push(`.
-        ${this.hass.localize(
+        ${this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable_restart_confirm"
         )}.`);
       }
-    } else if (!devices.length && !services.length && entities.length) {
+    } else if (!allDevices.length && !allServices.length && entities.length) {
       statusLine.push(
         html`<a
-          href=${`/config/entities/?historyBack=1&config_entry=${item.entry_id}`}
-          >${this.hass.localize(
+          href=${`/config/entities?historyBack=1&config_entry=${item.entry_id}`}
+          >${this._i18n.localize(
             "ui.panel.config.integrations.config_entry.entities",
             { count: entities.length }
           )}</a
@@ -169,164 +193,211 @@ export class HaConfigEntryRow extends LitElement {
       );
     }
 
-    const configPanel = this._configPanel(item.domain, this.hass.panels);
+    const configPanel = this._configPanel(item.domain, this._panels);
 
-    const subEntries = this._subEntries || [];
+    const subEntries = this.data.subEntries;
 
-    return html`<ha-md-list>
-      <ha-md-list-item
-        class=${classMap({
-          config_entry: true,
-          "state-not-loaded": item!.state === "not_loaded",
-          "state-failed-unload": item!.state === "failed_unload",
-          "state-setup": item!.state === "setup_in_progress",
-          "state-error": ERROR_STATES.includes(item!.state),
-          "state-disabled": item.disabled_by !== null,
-          "has-subentries": this._expanded && subEntries.length > 0,
-        })}
-      >
-        ${subEntries.length || ownDevices.length
-          ? html`<ha-icon-button
-              class="expand-button ${classMap({ expanded: this._expanded })}"
-              .path=${mdiChevronDown}
-              slot="start"
-              @click=${this._toggleExpand}
-            ></ha-icon-button>`
-          : nothing}
+    return html` <div
+      class=${classMap({
+        "config-entry-wrapper": true,
+        "state-not-loaded": !item.disabled_by && item.state === "not_loaded",
+        "state-failed-unload": item!.state === "failed_unload",
+        "state-setup": item!.state === "setup_in_progress",
+        "state-error": ERROR_STATES.includes(item!.state),
+        "state-disabled": item.disabled_by !== null,
+      })}
+    >
+      <ha-row-item>
+        ${
+          subEntries.length || ownDevices.length
+            ? html`<ha-icon-button
+                class="expand-button ${classMap({ expanded: this._expanded })}"
+                .path=${mdiChevronDown}
+                .label=${this._i18n.localize(
+                  this._expanded ? "ui.common.collapse" : "ui.common.expand"
+                )}
+                slot="start"
+                @click=${this._toggleExpand}
+              ></ha-icon-button>`
+            : nothing
+        }
         <div slot="headline">
-          ${item.title || domainToName(this.hass.localize, item.domain)}
+          ${item.title || domainToName(this._i18n.localize, item.domain)}
         </div>
         <div slot="supporting-text">
           <div>${statusLine}</div>
-          ${stateText
-            ? html`
-                <div class="message">
-                  <ha-svg-icon .path=${icon}></ha-svg-icon>
-                  <div>
-                    ${this.hass.localize(...stateText)}${stateTextExtra
-                      ? html`: ${stateTextExtra}`
-                      : nothing}
-                  </div>
-                </div>
-              `
-            : nothing}
-        </div>
-        ${item.disabled_by === "user"
-          ? html`<ha-button slot="end" @click=${this._handleEnable}>
-              ${this.hass.localize("ui.common.enable")}
-            </ha-button>`
-          : configPanel && !stateText
-            ? html`<ha-icon-button
-                .path=${mdiCogOutline}
-                .label=${this.hass.localize(
-                  "ui.panel.config.integrations.config_entry.configure"
-                )}
-                slot="end"
-                class="link"
-                href=${`/${configPanel}?config_entry=${item.entry_id}`}
-              >
-              </ha-icon-button>`
-            : item.supports_options
+          ${
+            stateText
               ? html`
-                  <ha-icon-button
-                    slot="end"
-                    @click=${this._showOptions}
-                    .path=${mdiCogOutline}
-                    .label=${this.hass.localize(
-                      "ui.panel.config.integrations.config_entry.configure"
-                    )}
-                  >
-                  </ha-icon-button>
+                  <div class="message">
+                    <ha-svg-icon .path=${icon}></ha-svg-icon>
+                    <div>
+                      ${this._i18n.localize(...stateText)}${
+                        stateTextExtra ? html`: ${stateTextExtra}` : nothing
+                      }
+                    </div>
+                  </div>
                 `
-              : nothing}
+              : nothing
+          }
+        </div>
+        ${
+          item.disabled_by === "user"
+            ? html`<ha-button slot="end" @click=${this._handleEnable}>
+                ${this._i18n.localize("ui.common.enable")}
+              </ha-button>`
+            : configPanel && !stateText
+              ? html`<ha-icon-button
+                  .path=${mdiCogOutline}
+                  .label=${this._i18n.localize(
+                    "ui.panel.config.integrations.config_entry.configure"
+                  )}
+                  slot="end"
+                  class="link"
+                  href=${`/${configPanel}?config_entry=${item.entry_id}`}
+                >
+                </ha-icon-button>`
+              : item.supports_options
+                ? html`
+                    <ha-icon-button
+                      slot="end"
+                      @click=${this._showOptions}
+                      .path=${mdiCogOutline}
+                      .label=${this._i18n.localize(
+                        "ui.panel.config.integrations.config_entry.configure"
+                      )}
+                    >
+                    </ha-icon-button>
+                  `
+                : nothing
+        }
         <ha-dropdown slot="end" @wa-select=${this._handleMenuAction}>
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this._i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
-          ${devices.length
-            ? html`
-                <a
-                  href=${devices.length === 1
-                    ? `/config/devices/device/${devices[0].id}`
-                    : `/config/devices/dashboard?historyBack=1&config_entry=${item.entry_id}`}
-                >
-                  <ha-dropdown-item value="devices">
-                    <ha-svg-icon .path=${mdiDevices} slot="icon"></ha-svg-icon>
-                    ${this.hass.localize(
-                      `ui.panel.config.integrations.config_entry.devices`,
-                      { count: devices.length }
+          ${
+            allDevices.length
+              ? html`
+                  <a
+                    href=${
+                      allDevices.length === 1
+                        ? `/config/devices/device/${allDevices[0].id}`
+                        : `/config/devices/dashboard?historyBack=1&config_entry=${item.entry_id}&status=disabled`
+                    }
+                  >
+                    <ha-dropdown-item value="devices">
+                      <ha-svg-icon
+                        .path=${mdiDevices}
+                        slot="icon"
+                      ></ha-svg-icon>
+                      ${this._i18n.localize(
+                        `ui.panel.config.integrations.config_entry.devices`,
+                        { count: allDevices.length }
+                      )}
+                      <ha-icon-next slot="details"></ha-icon-next>
+                    </ha-dropdown-item>
+                  </a>
+                `
+              : nothing
+          }
+          ${
+            allServices.length
+              ? html`
+                  <a
+                    href=${
+                      allServices.length === 1
+                        ? `/config/devices/device/${allServices[0].id}`
+                        : `/config/devices/dashboard?historyBack=1&config_entry=${item.entry_id}&status=disabled`
+                    }
+                  >
+                    <ha-dropdown-item value="services">
+                      <ha-svg-icon
+                        .path=${mdiHandExtendedOutline}
+                        slot="icon"
+                      ></ha-svg-icon>
+                      ${this._i18n.localize(
+                        `ui.panel.config.integrations.config_entry.services`,
+                        { count: allServices.length }
+                      )}
+                      <ha-icon-next slot="details"></ha-icon-next>
+                    </ha-dropdown-item>
+                  </a>
+                `
+              : nothing
+          }
+          ${
+            entities.length
+              ? html`
+                  <a
+                    href=${`/config/entities?historyBack=1&config_entry=${item.entry_id}`}
+                  >
+                    <ha-dropdown-item value="entities">
+                      <ha-svg-icon
+                        .path=${mdiShapeOutline}
+                        slot="icon"
+                      ></ha-svg-icon>
+                      ${this._i18n.localize(
+                        `ui.panel.config.integrations.config_entry.entities`,
+                        { count: entities.length }
+                      )}
+                      <ha-icon-next slot="details"></ha-icon-next>
+                    </ha-dropdown-item>
+                  </a>
+                `
+              : nothing
+          }
+          ${
+            ERROR_STATES.includes(item.state)
+              ? html`
+                  <a
+                    href=${`/config/logs?search=${encodeURIComponent(item.domain)}`}
+                  >
+                    <ha-dropdown-item value="logs">
+                      <ha-svg-icon
+                        slot="icon"
+                        .path=${mdiTextBoxOutline}
+                      ></ha-svg-icon>
+                      ${this._i18n.localize("ui.panel.config.logs.caption")}
+                      <ha-icon-next slot="details"></ha-icon-next>
+                    </ha-dropdown-item>
+                  </a>
+                `
+              : nothing
+          }
+          <ha-dropdown-item value="health">
+            <ha-svg-icon slot="icon" .path=${mdiHeartPulse}></ha-svg-icon>
+            ${this._i18n.localize(
+              "ui.panel.config.integrations.config_entry.health.menu"
+            )}
+          </ha-dropdown-item>
+          ${
+            !item.disabled_by &&
+            RECOVERABLE_STATES.includes(item.state) &&
+            item.supports_unload &&
+            item.source !== "system"
+              ? html`
+                  <ha-dropdown-item value="reload">
+                    <ha-svg-icon slot="icon" .path=${mdiReload}></ha-svg-icon>
+                    ${this._i18n.localize(
+                      "ui.panel.config.integrations.config_entry.reload"
                     )}
-                    <ha-icon-next slot="details"></ha-icon-next>
                   </ha-dropdown-item>
-                </a>
-              `
-            : nothing}
-          ${services.length
-            ? html`
-                <a
-                  href=${services.length === 1
-                    ? `/config/devices/device/${services[0].id}`
-                    : `/config/devices/dashboard?historyBack=1&config_entry=${item.entry_id}`}
-                >
-                  <ha-dropdown-item value="services">
-                    <ha-svg-icon
-                      .path=${mdiHandExtendedOutline}
-                      slot="icon"
-                    ></ha-svg-icon>
-                    ${this.hass.localize(
-                      `ui.panel.config.integrations.config_entry.services`,
-                      { count: services.length }
-                    )}
-                    <ha-icon-next slot="details"></ha-icon-next>
-                  </ha-dropdown-item>
-                </a>
-              `
-            : nothing}
-          ${entities.length
-            ? html`
-                <a
-                  href=${`/config/entities?historyBack=1&config_entry=${item.entry_id}`}
-                >
-                  <ha-dropdown-item value="entities">
-                    <ha-svg-icon
-                      .path=${mdiShapeOutline}
-                      slot="icon"
-                    ></ha-svg-icon>
-                    ${this.hass.localize(
-                      `ui.panel.config.integrations.config_entry.entities`,
-                      { count: entities.length }
-                    )}
-                    <ha-icon-next slot="details"></ha-icon-next>
-                  </ha-dropdown-item>
-                </a>
-              `
-            : nothing}
-          ${!item.disabled_by &&
-          RECOVERABLE_STATES.includes(item.state) &&
-          item.supports_unload &&
-          item.source !== "system"
-            ? html`
-                <ha-dropdown-item value="reload">
-                  <ha-svg-icon slot="icon" .path=${mdiReload}></ha-svg-icon>
-                  ${this.hass.localize(
-                    "ui.panel.config.integrations.config_entry.reload"
-                  )}
-                </ha-dropdown-item>
-              `
-            : nothing}
+                `
+              : nothing
+          }
 
           <ha-dropdown-item value="rename">
             <ha-svg-icon slot="icon" .path=${mdiRenameBox}></ha-svg-icon>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.integrations.config_entry.rename"
             )}
           </ha-dropdown-item>
 
           <ha-dropdown-item value="copy">
             <ha-svg-icon slot="icon" .path=${mdiContentCopy}></ha-svg-icon>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.integrations.config_entry.copy"
             )}
           </ha-dropdown-item>
@@ -335,7 +406,7 @@ export class HaConfigEntryRow extends LitElement {
             (flowType) =>
               html`<ha-dropdown-item value="subentry_${flowType}">
                 <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   `component.${item.domain}.config_subentries.${flowType}.initiate_flow.user`
                 )}
               </ha-dropdown-item>`
@@ -343,194 +414,168 @@ export class HaConfigEntryRow extends LitElement {
 
           <wa-divider></wa-divider>
 
-          ${this.diagnosticHandler && item.state === "loaded"
-            ? html`
-                <a
-                  href=${getConfigEntryDiagnosticsDownloadUrl(item.entry_id)}
-                  target="_blank"
-                  @click=${this._signUrl}
-                >
-                  <ha-dropdown-item value="diagnostics">
-                    <ha-svg-icon slot="icon" .path=${mdiDownload}></ha-svg-icon>
-                    ${this.hass.localize(
-                      "ui.panel.config.integrations.config_entry.download_diagnostics"
+          ${
+            this.diagnosticHandler && item.state === "loaded"
+              ? html`
+                  <a
+                    href=${getConfigEntryDiagnosticsDownloadUrl(item.entry_id)}
+                    target="_blank"
+                    rel="noreferrer"
+                    @click=${this._signUrl}
+                  >
+                    <ha-dropdown-item value="diagnostics">
+                      <ha-svg-icon
+                        slot="icon"
+                        .path=${mdiDownload}
+                      ></ha-svg-icon>
+                      ${this._i18n.localize(
+                        "ui.panel.config.integrations.config_entry.download_diagnostics"
+                      )}
+                    </ha-dropdown-item>
+                  </a>
+                `
+              : nothing
+          }
+          ${
+            !item.disabled_by &&
+            item.supports_reconfigure &&
+            item.source !== "system"
+              ? html`
+                  <ha-dropdown-item value="reconfigure">
+                    <ha-svg-icon slot="icon" .path=${mdiWrench}></ha-svg-icon>
+                    ${this._i18n.localize(
+                      "ui.panel.config.integrations.config_entry.reconfigure"
                     )}
                   </ha-dropdown-item>
-                </a>
-              `
-            : nothing}
-          ${!item.disabled_by &&
-          item.supports_reconfigure &&
-          item.source !== "system"
-            ? html`
-                <ha-dropdown-item value="reconfigure">
-                  <ha-svg-icon slot="icon" .path=${mdiWrench}></ha-svg-icon>
-                  ${this.hass.localize(
-                    "ui.panel.config.integrations.config_entry.reconfigure"
-                  )}
-                </ha-dropdown-item>
-              `
-            : nothing}
+                `
+              : nothing
+          }
 
           <ha-dropdown-item value="system_options">
             <ha-svg-icon slot="icon" .path=${mdiCogOutline}></ha-svg-icon>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.integrations.config_entry.system_options"
             )}
           </ha-dropdown-item>
-          ${item.disabled_by === "user"
-            ? html`
-                <ha-dropdown-item value="enable">
-                  <ha-svg-icon
-                    slot="icon"
-                    .path=${mdiPlayCircleOutline}
-                  ></ha-svg-icon>
-                  ${this.hass.localize("ui.common.enable")}
-                </ha-dropdown-item>
-              `
-            : item.source !== "system"
+          ${
+            item.disabled_by === "user"
               ? html`
-                  <ha-dropdown-item variant="danger" value="disable">
+                  <ha-dropdown-item value="enable">
                     <ha-svg-icon
                       slot="icon"
-                      .path=${mdiStopCircleOutline}
+                      .path=${mdiPlayCircleOutline}
                     ></ha-svg-icon>
-                    ${this.hass.localize("ui.common.disable")}
+                    ${this._i18n.localize("ui.common.enable")}
                   </ha-dropdown-item>
                 `
-              : nothing}
-          ${item.source !== "system"
-            ? html`
-                <ha-dropdown-item variant="danger" value="delete">
-                  <ha-svg-icon slot="icon" .path=${mdiDelete}></ha-svg-icon>
-                  ${this.hass.localize(
-                    "ui.panel.config.integrations.config_entry.delete"
-                  )}
-                </ha-dropdown-item>
-              `
-            : nothing}
-        </ha-dropdown>
-      </ha-md-list-item>
-      ${this._expanded
-        ? subEntries.length
-          ? html`${ownDevices.length
-              ? html`<ha-md-list class="devices">
-                  <ha-md-list-item
-                    @click=${this._toggleOwnDevices}
-                    type="button"
-                    class="toggle-devices-row ${classMap({
-                      expanded: this._devicesExpanded,
-                    })}"
-                  >
-                    <ha-icon-button
-                      class="expand-button ${classMap({
-                        expanded: this._devicesExpanded,
-                      })}"
-                      .path=${mdiChevronDown}
-                      slot="start"
-                    >
-                    </ha-icon-button>
-                    ${this.hass.localize(
-                      "ui.panel.config.integrations.config_entry.devices_without_subentry"
+              : item.source !== "system"
+                ? html`
+                    <ha-dropdown-item variant="danger" value="disable">
+                      <ha-svg-icon
+                        slot="icon"
+                        .path=${mdiStopCircleOutline}
+                      ></ha-svg-icon>
+                      ${this._i18n.localize("ui.common.disable")}
+                    </ha-dropdown-item>
+                  `
+                : nothing
+          }
+          ${
+            item.source !== "system"
+              ? html`
+                  <ha-dropdown-item variant="danger" value="delete">
+                    <ha-svg-icon slot="icon" .path=${mdiDelete}></ha-svg-icon>
+                    ${this._i18n.localize(
+                      "ui.panel.config.integrations.config_entry.delete"
                     )}
-                  </ha-md-list-item>
-                  ${this._devicesExpanded
-                    ? ownDevices.map(
-                        (device) =>
-                          html`<ha-config-entry-device-row
-                            .hass=${this.hass}
-                            .narrow=${this.narrow}
-                            .entry=${item}
-                            .device=${device}
-                            .entities=${entities}
-                          ></ha-config-entry-device-row>`
-                      )
-                    : nothing}
-                </ha-md-list>`
-              : nothing}
-            ${subEntries.map(
-              (subEntry) => html`
-                <ha-config-sub-entry-row
-                  .hass=${this.hass}
-                  .narrow=${this.narrow}
-                  .manifest=${this.manifest}
-                  .diagnosticHandler=${this.diagnosticHandler}
-                  .entities=${this.entities}
-                  .entry=${item}
-                  .subEntry=${subEntry}
-                  data-entry-id=${item.entry_id}
-                ></ha-config-sub-entry-row>
-              `
-            )}`
-          : html`
-              ${ownDevices.map(
-                (device) =>
-                  html`<ha-config-entry-device-row
-                    .hass=${this.hass}
-                    .narrow=${this.narrow}
-                    .entry=${item}
-                    .device=${device}
-                    .entities=${entities}
-                  ></ha-config-entry-device-row>`
-              )}
-            `
-        : nothing}
-    </ha-md-list>`;
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
+        </ha-dropdown>
+      </ha-row-item>
+      <ha-list-base>
+        ${
+          this._expanded
+            ? subEntries.length
+              ? html`${
+                  ownDevices.length
+                    ? html`<div class="devices">
+                        <ha-list-item-button
+                          @click=${this._toggleOwnDevices}
+                          class="toggle-devices-row ${classMap({
+                            expanded: this._devicesExpanded,
+                          })}"
+                        >
+                          <ha-svg-icon
+                            class="expand-icon ${classMap({
+                              expanded: this._devicesExpanded,
+                            })}"
+                            .path=${mdiChevronDown}
+                            slot="start"
+                          ></ha-svg-icon>
+                          <span slot="headline"
+                            >${this._i18n.localize(
+                              "ui.panel.config.integrations.config_entry.devices_without_subentry"
+                            )}</span
+                          >
+                        </ha-list-item-button>
+                        ${
+                          this._devicesExpanded
+                            ? groupDevicesByParent(ownDevices).map(
+                                ({ device, isChild, isLastChild }) =>
+                                  html`<ha-config-entry-device-row
+                                    .narrow=${this.narrow}
+                                    .entry=${item}
+                                    .device=${device}
+                                    .entities=${entities}
+                                    .isChild=${isChild}
+                                    .isLastChild=${isLastChild}
+                                  ></ha-config-entry-device-row>`
+                              )
+                            : nothing
+                        }
+                      </div>`
+                    : nothing
+                }
+                ${subEntries.map(
+                  (subEntryData) => html`
+                    <ha-config-sub-entry-row
+                      .narrow=${this.narrow}
+                      .manifest=${this.manifest}
+                      .diagnosticHandler=${this.diagnosticHandler}
+                      .entities=${this.entities}
+                      .entry=${item}
+                      .data=${subEntryData}
+                      data-entry-id=${item.entry_id}
+                    ></ha-config-sub-entry-row>
+                  `
+                )}`
+              : html`
+                  ${groupDevicesByParent(ownDevices).map(
+                    ({ device, isChild, isLastChild }) =>
+                      html`<ha-config-entry-device-row
+                        .narrow=${this.narrow}
+                        .entry=${item}
+                        .device=${device}
+                        .entities=${entities}
+                        .isChild=${isChild}
+                        .isLastChild=${isLastChild}
+                      ></ha-config-entry-device-row>`
+                  )}
+                `
+            : nothing
+        }
+      </ha-list-base>
+    </div>`;
   }
 
-  private async _fetchSubEntries() {
-    this._subEntries = this.entry.num_subentries
-      ? (await getSubEntries(this.hass, this.entry.entry_id)).sort((a, b) =>
-          caseInsensitiveStringCompare(
-            a.title,
-            b.title,
-            this.hass.locale.language
-          )
-        )
-      : undefined;
-  }
-
-  private _configPanel = memoizeOne(
-    (domain: string, panels: HomeAssistant["panels"]): string | undefined =>
-      Object.values(panels).find(
-        (panel) => panel.config_panel_domain === domain
-      )?.url_path || integrationsWithPanel[domain]
-  );
+  private _configPanel = memoizeOne(getConfigPanelPath);
 
   private _getEntities = (): EntityRegistryEntry[] =>
     this.entities.filter(
-      (entity) => entity.config_entry_id === this.entry.entry_id
+      (entity) => entity.config_entry_id === this.data.entry.entry_id
     );
-
-  private _getDevices = (): DeviceRegistryEntry[] =>
-    Object.values(this.hass.devices)
-      .filter(
-        (device) =>
-          device.config_entries.includes(this.entry.entry_id) &&
-          device.entry_type !== "service"
-      )
-      .sort((a, b) =>
-        caseInsensitiveStringCompare(
-          computeDeviceNameDisplay(a, this.hass),
-          computeDeviceNameDisplay(b, this.hass),
-          this.hass.locale.language
-        )
-      );
-
-  private _getServices = (): DeviceRegistryEntry[] =>
-    Object.values(this.hass.devices)
-      .filter(
-        (device) =>
-          device.config_entries.includes(this.entry.entry_id) &&
-          device.entry_type === "service"
-      )
-      .sort((a, b) =>
-        caseInsensitiveStringCompare(
-          computeDeviceNameDisplay(a, this.hass),
-          computeDeviceNameDisplay(b, this.hass),
-          this.hass.locale.language
-        )
-      );
 
   private _toggleExpand() {
     this._expanded = !this._expanded;
@@ -545,6 +590,14 @@ export class HaConfigEntryRow extends LitElement {
     const value = ev.detail.item.value;
     if (value === "reload") {
       this._handleReload();
+      return;
+    }
+    if (value === "health") {
+      showConfigEntryHealthDialog(this, {
+        entry: this.data.entry,
+        entities: this._getEntities(),
+        manifest: this.manifest,
+      });
       return;
     }
     if (value === "rename") {
@@ -583,7 +636,7 @@ export class HaConfigEntryRow extends LitElement {
   };
 
   private _showOptions() {
-    showOptionsFlowDialog(this, this.entry, { manifest: this.manifest });
+    showOptionsFlowDialog(this, this.data.entry, { manifest: this.manifest });
   }
 
   // Return an application credentials id for this config entry to prompt the
@@ -591,8 +644,9 @@ export class HaConfigEntryRow extends LitElement {
   // if the integration isn't loaded or there is some other error.
   private async _applicationCredentialForRemove(entryId: string) {
     try {
-      return (await fetchApplicationCredentialsConfigEntry(this.hass, entryId))
-        .application_credentials_id;
+      return (
+        await fetchApplicationCredentialsConfigEntry(this._api.callWS, entryId)
+      ).application_credentials_id;
     } catch (_err: any) {
       // We won't prompt the user to remove credentials
       return null;
@@ -601,34 +655,34 @@ export class HaConfigEntryRow extends LitElement {
 
   private async _removeApplicationCredential(applicationCredentialsId: string) {
     const confirmed = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.integrations.config_entry.application_credentials.delete_title"
       ),
-      text: html`${this.hass.localize(
+      text: html`${this._i18n.localize(
           "ui.panel.config.integrations.config_entry.application_credentials.delete_prompt"
         )},
         <br />
         <br />
-        ${this.hass.localize(
+        ${this._i18n.localize(
           "ui.panel.config.integrations.config_entry.application_credentials.delete_detail"
         )}
         <br />
         <br />
         <a
           href=${documentationUrl(
-            this.hass,
+            this._hassConfig,
             "/integrations/application_credentials/"
           )}
           target="_blank"
           rel="noreferrer"
         >
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.integrations.config_entry.application_credentials.learn_more"
           )}
         </a>`,
       destructive: true,
-      confirmText: this.hass.localize("ui.common.remove"),
-      dismissText: this.hass.localize(
+      confirmText: this._i18n.localize("ui.common.remove"),
+      dismissText: this._i18n.localize(
         "ui.panel.config.integrations.config_entry.application_credentials.dismiss"
       ),
     });
@@ -636,10 +690,13 @@ export class HaConfigEntryRow extends LitElement {
       return;
     }
     try {
-      await deleteApplicationCredential(this.hass, applicationCredentialsId);
+      await deleteApplicationCredential(
+        this._api.callWS,
+        applicationCredentialsId
+      );
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.integrations.config_entry.application_credentials.delete_error_title"
         ),
         text: err.message,
@@ -648,12 +705,20 @@ export class HaConfigEntryRow extends LitElement {
   }
 
   private _handleReload = async () => {
-    const result = await reloadConfigEntry(this.hass, this.entry.entry_id);
+    const result = await reloadConfigEntry(
+      this._api.callApi,
+      this.data.entry.entry_id
+    );
     const locale_key = result.require_restart
       ? "reload_restart_confirm"
       : "reload_confirm";
-    showAlertDialog(this, {
-      text: this.hass.localize(
+    // The row can move between sections when the entry state changes on reload
+    const host =
+      (this.isConnected
+        ? this
+        : document.querySelector<HTMLElement>("home-assistant")) ?? this;
+    showToast(host, {
+      message: this._i18n.localize(
         `ui.panel.config.integrations.config_entry.${locale_key}`
       ),
     });
@@ -661,35 +726,37 @@ export class HaConfigEntryRow extends LitElement {
 
   private _handleReconfigure = async () => {
     showConfigFlowDialog(this, {
-      startFlowHandler: this.entry.domain,
-      showAdvanced: this.hass.userData?.showAdvanced,
-      manifest: await fetchIntegrationManifest(this.hass, this.entry.domain),
-      entryId: this.entry.entry_id,
+      startFlowHandler: this.data.entry.domain,
+      manifest: await fetchIntegrationManifest(
+        this._api,
+        this.data.entry.domain
+      ),
+      entryId: this.data.entry.entry_id,
       navigateToResult: true,
     });
   };
 
   private _handleCopy = async () => {
-    await copyToClipboard(this.entry.entry_id);
+    await copyToClipboard(this.data.entry.entry_id);
     showToast(this, {
       message:
-        this.hass?.localize("ui.common.copied_clipboard") ||
+        this._i18n.localize("ui.common.copied_clipboard") ||
         "Copied to clipboard",
     });
   };
 
   private _handleRename = async () => {
     const newName = await showPromptDialog(this, {
-      title: this.hass.localize("ui.panel.config.integrations.rename_dialog"),
-      defaultValue: this.entry.title,
-      inputLabel: this.hass.localize(
+      title: this._i18n.localize("ui.panel.config.integrations.rename_dialog"),
+      defaultValue: this.data.entry.title,
+      inputLabel: this._i18n.localize(
         "ui.panel.config.integrations.rename_input_label"
       ),
     });
     if (newName === null) {
       return;
     }
-    await updateConfigEntry(this.hass, this.entry.entry_id, {
+    await updateConfigEntry(this._api.callWS, this.data.entry.entry_id, {
       title: newName,
     });
   };
@@ -698,25 +765,25 @@ export class HaConfigEntryRow extends LitElement {
     const anchor = ev.currentTarget;
     ev.preventDefault();
     const signedUrl = await getSignedPath(
-      this.hass,
+      this._api.callWS,
       anchor.getAttribute("href")
     );
     fileDownload(signedUrl.path);
   }
 
   private _handleDisable = async () => {
-    const entryId = this.entry.entry_id;
+    const entryId = this.data.entry.entry_id;
 
     const confirmed = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.integrations.config_entry.disable_confirm_title",
-        { title: this.entry.title }
+        { title: this.data.entry.title }
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.integrations.config_entry.disable_confirm_text"
       ),
-      confirmText: this.hass!.localize("ui.common.disable"),
-      dismissText: this.hass!.localize("ui.common.cancel"),
+      confirmText: this._i18n.localize("ui.common.disable"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       destructive: true,
     });
 
@@ -725,10 +792,10 @@ export class HaConfigEntryRow extends LitElement {
     }
     let result: DisableConfigEntryResult;
     try {
-      result = await disableConfigEntry(this.hass, entryId);
+      result = await disableConfigEntry(this._api.callWS, entryId);
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable_error"
         ),
         text: err.message,
@@ -737,7 +804,7 @@ export class HaConfigEntryRow extends LitElement {
     }
     if (result.require_restart) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable_restart_confirm"
         ),
       });
@@ -745,14 +812,14 @@ export class HaConfigEntryRow extends LitElement {
   };
 
   private _handleEnable = async () => {
-    const entryId = this.entry.entry_id;
+    const entryId = this.data.entry.entry_id;
 
     let result: DisableConfigEntryResult;
     try {
-      result = await enableConfigEntry(this.hass, entryId);
+      result = await enableConfigEntry(this._api.callWS, entryId);
     } catch (err: any) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.integrations.config_entry.disable_error"
         ),
         text: err.message,
@@ -762,7 +829,7 @@ export class HaConfigEntryRow extends LitElement {
 
     if (result.require_restart) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.integrations.config_entry.enable_restart_confirm"
         ),
       });
@@ -770,51 +837,92 @@ export class HaConfigEntryRow extends LitElement {
   };
 
   private _handleDelete = async () => {
-    const entryId = this.entry.entry_id;
+    const entryId = this.data.entry.entry_id;
 
     const applicationCredentialsId =
       await this._applicationCredentialForRemove(entryId);
 
+    const text = this._i18n.localize(
+      "ui.panel.config.integrations.config_entry.delete_confirm_text"
+    );
     const confirmed = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.integrations.config_entry.delete_confirm_title",
-        { title: this.entry.title }
+        { title: this.data.entry.title }
       ),
-      text: this.hass.localize(
-        "ui.panel.config.integrations.config_entry.delete_confirm_text"
-      ),
-      confirmText: this.hass!.localize("ui.common.delete"),
-      dismissText: this.hass!.localize("ui.common.cancel"),
+      text: this.dependents?.length
+        ? html`${text}<br /><br />${this._i18n.localize(
+              "ui.panel.config.integrations.config_entry.delete_confirm_dependents",
+              {
+                count: this.dependents.length,
+                integrations: formatListWithAnds(
+                  this._i18n.locale,
+                  this.dependents.map((manifest) =>
+                    domainToName(this._i18n.localize, manifest.domain, manifest)
+                  )
+                ),
+                name: domainToName(
+                  this._i18n.localize,
+                  this.data.entry.domain,
+                  this.manifest
+                ),
+              }
+            )}`
+        : text,
+      confirmText: this._i18n.localize("ui.common.delete"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       destructive: true,
     });
 
     if (!confirmed) {
       return;
     }
-    const result = await deleteConfigEntry(this.hass, entryId);
+    const result = await deleteConfigEntry(this._api, entryId);
 
-    if (result.require_restart) {
-      showAlertDialog(this, {
-        text: this.hass.localize(
-          "ui.panel.config.integrations.config_entry.restart_confirm"
-        ),
-      });
+    const restartAlert = result.require_restart
+      ? showAlertDialog(this, {
+          text: this._i18n.localize(
+            "ui.panel.config.integrations.config_entry.restart_confirm"
+          ),
+        })
+      : undefined;
+    const credentialPrompt = applicationCredentialsId
+      ? this._removeApplicationCredential(applicationCredentialsId)
+      : undefined;
+
+    // Only a custom integration can come from the Marketplace
+    if (this.manifest?.is_built_in) {
+      return;
     }
-    if (applicationCredentialsId) {
-      this._removeApplicationCredential(applicationCredentialsId);
+
+    // Asked after what deleting the entry asked, uninstalling can take this
+    // row away with the dialogs it opened
+    await Promise.all([restartAlert, credentialPrompt]);
+    if (
+      await offerMarketplaceUninstall(
+        this,
+        this._api.callWS,
+        this._i18n.localize,
+        this._i18n.loadBackendTranslation,
+        this._hassConfig.config,
+        this.data.entry.domain
+      )
+    ) {
+      // Nothing of the integration is left to show on its page
+      navigate("/config/integrations/dashboard", { replace: true });
     }
   };
 
   private _handleSystemOptions = () => {
     showConfigEntrySystemOptionsDialog(this, {
-      entry: this.entry,
+      entry: this.data.entry,
       manifest: this.manifest,
     });
   };
 
   private _addSubEntry = (flowType: string) => {
-    showSubConfigFlowDialog(this, this.entry, flowType, {
-      startFlowHandler: this.entry.entry_id,
+    showSubConfigFlowDialog(this, this.data.entry, flowType, {
+      startFlowHandler: this.data.entry.entry_id,
     });
   };
 
@@ -842,24 +950,33 @@ export class HaConfigEntryRow extends LitElement {
       .expand-button.expanded {
         transform: rotate(180deg);
       }
-      ha-md-list {
+      .expand-icon {
+        transition: transform 150ms cubic-bezier(0.4, 0, 0.2, 1);
+      }
+      .expand-icon.expanded {
+        transform: rotate(180deg);
+      }
+      .config-entry-wrapper {
         border: 1px solid var(--divider-color);
         border-radius: var(--ha-card-border-radius, var(--ha-border-radius-lg));
-        padding: 0;
+        background-color: var(--card-background-color);
       }
       :host([narrow]) {
         margin-left: -12px;
         margin-right: -12px;
       }
-      ha-md-list.devices {
+      .devices {
+        border: 1px solid var(--divider-color);
+        border-radius: var(--ha-card-border-radius, var(--ha-border-radius-lg));
         margin: 16px;
         margin-top: 0;
+        background-color: var(--card-background-color);
+      }
+      ha-icon-button {
+        color: var(--ha-color-fill-neutral-loud-resting);
       }
       ha-icon-button.link {
-        color: var(
-          --md-list-item-trailing-icon-color,
-          var(--md-sys-color-on-surface-variant, #49454f)
-        );
+        color: var(--ha-color-text-secondary);
       }
       .toggle-devices-row {
         overflow: hidden;
@@ -871,6 +988,47 @@ export class HaConfigEntryRow extends LitElement {
       }
       ha-dropdown a {
         text-decoration: none;
+      }
+      .state-error {
+        --state-message-color: var(--ha-color-on-danger-normal);
+        background-color: var(--ha-color-fill-danger-quiet-resting);
+      }
+      .state-failed-unload {
+        --state-message-color: var(--ha-color-on-warning-normal);
+      }
+      .state-not-loaded {
+        --state-message-color: var(--ha-color-text-primary);
+      }
+      .state-failed-unload,
+      .state-not-loaded {
+        background-color: var(--ha-color-fill-warning-quiet-resting);
+      }
+      .state-setup {
+        --state-message-color: var(--ha-color-text-secondary);
+      }
+      .state-disabled [slot="headline"],
+      .state-disabled [slot="supporting-text"] {
+        color: var(--ha-color-text-disabled);
+      }
+      .message {
+        display: flex;
+        align-items: center;
+        gap: var(--ha-space-2);
+        font-weight: var(--ha-font-weight-bold);
+      }
+      .message ha-svg-icon {
+        flex-shrink: 0;
+        color: var(--state-message-color);
+      }
+      .message div {
+        flex: 1;
+        white-space: normal;
+        overflow-wrap: break-word;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 7;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
     `,
   ];

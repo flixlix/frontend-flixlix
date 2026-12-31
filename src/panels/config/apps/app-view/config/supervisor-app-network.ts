@@ -2,11 +2,11 @@ import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../../common/decorators/consume";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import "../../../../../components/buttons/ha-progress-button";
 import "../../../../../components/ha-alert";
 import "../../../../../components/ha-card";
-import "../../../../../components/ha-formfield";
 import "../../../../../components/ha-form/ha-form";
 import type { HaFormSchema } from "../../../../../components/ha-form/types";
 import type {
@@ -14,53 +14,70 @@ import type {
   HassioAddonSetOptionParams,
 } from "../../../../../data/hassio/addon";
 import { setHassioAddonOption } from "../../../../../data/hassio/addon";
+import {
+  apiContext,
+  internationalizationContext,
+} from "../../../../../data/context";
 import { extractApiErrorMessage } from "../../../../../data/hassio/common";
+import { DirtyStateProviderMixin } from "../../../../../mixins/dirty-state-provider-mixin";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
-import { suggestSupervisorAppRestart } from "../dialogs/suggestSupervisorAppRestart";
+import type {
+  HomeAssistantApi,
+  HomeAssistantInternationalization,
+} from "../../../../../types";
 import { supervisorAppsStyle } from "../../resources/supervisor-apps-style";
+import { suggestSupervisorAppRestart } from "../dialogs/suggestSupervisorAppRestart";
 
 @customElement("supervisor-app-network")
-class SupervisorAppNetwork extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
+class SupervisorAppNetwork extends DirtyStateProviderMixin<
+  Record<string, number | null>
+>()(LitElement) {
   @property({ attribute: false }) public addon!: HassioAddonDetails;
 
   @property({ type: Boolean }) public disabled = false;
 
-  @state() private _showOptional = false;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
-  @state() private _configHasChanged = false;
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  @state() private _showOptional = false;
 
   @state() private _error?: string;
 
-  @state() private _config?: Record<string, any>;
+  @state() private _config?: Record<string, number | null>;
 
   protected render() {
     if (!this._config) {
       return nothing;
     }
 
-    const hasHiddenOptions = Object.keys(this._config).find(
-      (entry) => this._config![entry] === null
+    const config = this._config;
+
+    const hasHiddenOptions = Object.keys(config).find(
+      (entry) => config[entry] === null
     );
 
     return html`
       <ha-card
         outlined
-        .header=${this.hass.localize(
+        .header=${this._i18n.localize(
           "ui.panel.config.apps.configuration.network.header"
         )}
       >
         <div class="card-content">
           <p>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.apps.configuration.network.introduction"
             )}
           </p>
-          ${this._error
-            ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-            : nothing}
+          ${
+            this._error
+              ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+              : nothing
+          }
 
           <ha-form
             .disabled=${this.disabled}
@@ -71,20 +88,18 @@ class SupervisorAppNetwork extends LitElement {
             .schema=${this._createSchema(this._config, this._showOptional)}
           ></ha-form>
         </div>
-        ${hasHiddenOptions
-          ? html`<ha-formfield
-              class="show-optional"
-              .label=${this.hass.localize(
-                "ui.panel.config.apps.configuration.network.show_disabled"
-              )}
-            >
-              <ha-switch
+        ${
+          hasHiddenOptions
+            ? html`<ha-switch
                 @change=${this._toggleOptional}
                 .checked=${this._showOptional}
-              >
-              </ha-switch>
-            </ha-formfield>`
-          : nothing}
+                class="show-optional"
+                >${this._i18n.localize(
+                  "ui.panel.config.apps.configuration.network.show_disabled"
+                )}</ha-switch
+              >`
+            : nothing
+        }
         <div class="card-actions">
           <ha-progress-button
             variant="danger"
@@ -92,22 +107,22 @@ class SupervisorAppNetwork extends LitElement {
             .disabled=${this.disabled}
             @click=${this._resetTapped}
           >
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.apps.configuration.network.reset_defaults"
             )}
           </ha-progress-button>
           <ha-progress-button
             @click=${this._saveTapped}
-            .disabled=${!this._configHasChanged || this.disabled}
+            .disabled=${!this.isDirtyState || this.disabled}
           >
-            ${this.hass.localize("ui.common.save")}
+            ${this._i18n.localize("ui.common.save")}
           </ha-progress-button>
         </div>
       </ha-card>
     `;
   }
 
-  protected willUpdate(changedProperties: PropertyValues): void {
+  protected willUpdate(changedProperties: PropertyValues<this>): void {
     super.willUpdate(changedProperties);
     if (changedProperties.has("addon")) {
       this._setNetworkConfig();
@@ -115,7 +130,10 @@ class SupervisorAppNetwork extends LitElement {
   }
 
   private _createSchema = memoizeOne(
-    (config: Record<string, number>, showOptional: boolean): HaFormSchema[] =>
+    (
+      config: Record<string, number | null>,
+      showOptional: boolean
+    ): HaFormSchema[] =>
       (showOptional
         ? Object.keys(config)
         : Object.keys(config).filter((entry) => config[entry] !== null)
@@ -135,18 +153,20 @@ class SupervisorAppNetwork extends LitElement {
   private _computeLabel = (_: HaFormSchema): string => "";
 
   private _computeHelper = (item: HaFormSchema): string =>
-    this.addon.translations[this.hass.language]?.network?.[item.name] ||
+    this.addon.translations[this._i18n.language]?.network?.[item.name] ||
     this.addon.translations.en?.network?.[item.name] ||
     this.addon.network_description?.[item.name] ||
     item.name;
 
   private _setNetworkConfig(): void {
-    this._config = this.addon.network || {};
+    const config = this.addon.network || {};
+    this._config = config;
+    this._initDirtyTracking({ type: "shallow" }, config);
   }
 
-  private async _configChanged(ev: CustomEvent): Promise<void> {
-    this._configHasChanged = true;
+  private _configChanged(ev: CustomEvent): void {
     this._config = ev.detail.value;
+    this._updateDirtyState(ev.detail.value);
   }
 
   private async _resetTapped(ev: CustomEvent): Promise<void> {
@@ -160,8 +180,8 @@ class SupervisorAppNetwork extends LitElement {
     };
 
     try {
-      await setHassioAddonOption(this.hass, this.addon.slug, data);
-      this._configHasChanged = false;
+      await setHassioAddonOption(this._api.callWS, this.addon.slug, data);
+      this._markDirtyStateClean();
       const eventdata = {
         success: true,
         response: undefined,
@@ -170,13 +190,18 @@ class SupervisorAppNetwork extends LitElement {
       button.actionSuccess();
       fireEvent(this, "hass-api-called", eventdata);
       if (this.addon?.state === "started") {
-        await suggestSupervisorAppRestart(this, this.hass, this.addon);
+        await suggestSupervisorAppRestart(
+          this,
+          this._i18n.localize,
+          this._api.callWS,
+          this.addon
+        );
       }
     } catch (err: any) {
-      this._error = this.hass.localize(
+      this._error = this._i18n.localize(
         "ui.panel.config.apps.dashboard.failed_to_reset",
         {
-          error: extractApiErrorMessage(err),
+          error: extractApiErrorMessage(err, this._i18n.localize),
         }
       );
       button.actionError();
@@ -188,14 +213,14 @@ class SupervisorAppNetwork extends LitElement {
   }
 
   private async _saveTapped(ev: CustomEvent): Promise<void> {
-    if (!this._configHasChanged || this.disabled) {
+    if (!this.isDirtyState || this.disabled) {
       return;
     }
 
     const button = ev.currentTarget as any;
 
     this._error = undefined;
-    const networkconfiguration = {};
+    const networkconfiguration: Record<string, number | null> = {};
     Object.entries(this._config!).forEach(([key, value]) => {
       networkconfiguration[key] = value ?? null;
     });
@@ -205,8 +230,8 @@ class SupervisorAppNetwork extends LitElement {
     };
 
     try {
-      await setHassioAddonOption(this.hass, this.addon.slug, data);
-      this._configHasChanged = false;
+      await setHassioAddonOption(this._api.callWS, this.addon.slug, data);
+      this._markDirtyStateClean();
       const eventdata = {
         success: true,
         response: undefined,
@@ -215,13 +240,18 @@ class SupervisorAppNetwork extends LitElement {
       button.actionSuccess();
       fireEvent(this, "hass-api-called", eventdata);
       if (this.addon?.state === "started") {
-        await suggestSupervisorAppRestart(this, this.hass, this.addon);
+        await suggestSupervisorAppRestart(
+          this,
+          this._i18n.localize,
+          this._api.callWS,
+          this.addon
+        );
       }
     } catch (err: any) {
-      this._error = this.hass.localize(
+      this._error = this._i18n.localize(
         "ui.panel.config.apps.dashboard.failed_to_save",
         {
-          error: extractApiErrorMessage(err),
+          error: extractApiErrorMessage(err, this._i18n.localize),
         }
       );
       button.actionError();

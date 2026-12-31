@@ -1,14 +1,19 @@
-import type { PropertyValues, TemplateResult } from "lit";
+import type { ContextType } from "@lit/context";
+import type { HassEntityStates } from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../common/decorators/consume";
 import type { HASSDomEvent } from "../../../../common/dom/fire_event";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { computeDomain } from "../../../../common/entity/compute_domain";
-import { computeEntityNameList } from "../../../../common/entity/compute_entity_name_display";
+import {
+  computeEntityPickerDisplay,
+  computeEntitySearchLabels,
+} from "../../../../common/entity/compute_entity_name_display";
 import type { LocalizeFunc } from "../../../../common/translations/localize";
-import { computeRTL } from "../../../../common/util/compute_rtl";
 import "../../../../components/data-table/ha-data-table";
 import type {
   DataTableColumnContainer,
@@ -17,6 +22,12 @@ import type {
 } from "../../../../components/data-table/ha-data-table";
 import "../../../../components/entity/state-badge";
 import "../../../../components/ha-relative-time";
+import {
+  configContext,
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../../../data/context";
 import { domainToName } from "../../../../data/integration";
 import type { HomeAssistant } from "../../../../types";
 
@@ -30,44 +41,66 @@ interface EntityPickerTableRowData extends DataTableRowData {
   entity_id: string;
   stateObj: any;
   name: string;
-  entity_name?: string;
-  device_name?: string;
-  area_name?: string;
+  entity_name: string | null;
+  device_name: string | null;
+  parent_device_name: string | null;
+  area_name: string | null;
   domain_name: string;
   last_changed: string;
 }
 
 @customElement("hui-entity-picker-table")
 export class HuiEntityPickerTable extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
 
   @property({ type: Array }) public entities?: string[];
 
-  protected firstUpdated(_changedProperties: PropertyValues): void {
+  @state()
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: HassEntityStates;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => Boolean(value?.userData?.showEntityIdPicker),
+  })
+  private _showEntityId = false;
+
+  protected firstUpdated(_changedProperties: PropertyValues<this>): void {
     super.firstUpdated(_changedProperties);
-    this.hass.loadBackendTranslation("title");
+    this._i18n.loadBackendTranslation("title");
   }
 
   private _data = memoizeOne(
     (
       states: HomeAssistant["states"],
+      entityRegistry: HomeAssistant["entities"],
+      devices: HomeAssistant["devices"],
+      areas: HomeAssistant["areas"],
+      floors: HomeAssistant["floors"],
       localize: LocalizeFunc,
       entities?: string[]
     ): EntityPickerTableRowData[] =>
       (entities || Object.keys(states)).map<EntityPickerTableRowData>(
         (entity) => {
-          const stateObj = this.hass.states[entity];
+          const stateObj = states[entity];
 
-          const [entityName, deviceName, areaName] = computeEntityNameList(
-            stateObj,
-            [{ type: "entity" }, { type: "device" }, { type: "area" }],
-            this.hass.entities,
-            this.hass.devices,
-            this.hass.areas,
-            this.hass.floors
-          );
+          const { entityName, deviceName, parentDeviceName, areaName } =
+            computeEntitySearchLabels(stateObj, {
+              entities: entityRegistry,
+              devices,
+              areas,
+              floors,
+            });
           const name = [deviceName, entityName].filter(Boolean).join(" ");
           const domain = computeDomain(entity);
 
@@ -78,6 +111,7 @@ export class HuiEntityPickerTable extends LitElement {
             name: name,
             entity_name: entityName,
             device_name: deviceName,
+            parent_device_name: parentDeviceName,
             area_name: areaName,
             domain_name: domainToName(localize, domain),
             last_changed: stateObj!.last_changed,
@@ -86,33 +120,38 @@ export class HuiEntityPickerTable extends LitElement {
       )
   );
 
-  protected render(): TemplateResult {
+  protected render() {
+    if (!this._states) {
+      return nothing;
+    }
+
     const data = this._data(
-      this.hass.states,
-      this.hass.localize,
+      this._states,
+      this._registries.entities,
+      this._registries.devices,
+      this._registries.areas,
+      this._registries.floors,
+      this._i18n.localize,
       this.entities
     );
 
-    const showEntityId = Boolean(this.hass.userData?.showEntityIdPicker);
-
     const columns = this._columns(
       this.narrow,
-      computeRTL(this.hass),
-      showEntityId
+      this._showEntityId,
+      this._i18n.localize
     );
 
     return html`
       <ha-data-table
-        class=${showEntityId ? "show-entity-id" : ""}
-        .hass=${this.hass}
+        class=${this._showEntityId ? "show-entity-id" : ""}
         selectable
         .id=${"entity_id"}
         .columns=${columns}
         .data=${data}
-        .searchLabel=${this.hass.localize(
+        .searchLabel=${this._i18n.localize(
           "ui.panel.lovelace.unused_entities.search"
         )}
-        .noDataText=${this.hass.localize(
+        .noDataText=${this._i18n.localize(
           "ui.panel.lovelace.unused_entities.no_data"
         )}
         @selection-changed=${this._handleSelectionChanged}
@@ -121,53 +160,55 @@ export class HuiEntityPickerTable extends LitElement {
   }
 
   private _columns = memoizeOne(
-    (narrow: boolean, isRTL: boolean, showEntityId: boolean) => {
+    (narrow: boolean, showEntityId: boolean, localize: LocalizeFunc) => {
       const columns: DataTableColumnContainer = {
         icon: {
           title: "",
-          label: this.hass!.localize(
-            "ui.panel.lovelace.unused_entities.state_icon"
-          ),
+          label: localize("ui.panel.lovelace.unused_entities.state_icon"),
           type: "icon",
           template: (entity) => html`
             <state-badge
               @click=${this._handleEntityClicked}
-              .hass=${this.hass!}
               .stateObj=${entity.stateObj}
             ></state-badge>
           `,
         },
         name: {
-          title: this.hass!.localize(
-            "ui.panel.lovelace.unused_entities.entity"
-          ),
+          title: localize("ui.panel.lovelace.unused_entities.entity"),
           sortable: true,
           filterable: true,
           flex: 2,
           main: true,
           direction: "asc",
           template: (entity: any) => {
-            const primary =
-              entity.entity_name || entity.device_name || entity.entity_id;
-            const secondary = [
-              entity.area_name,
-              entity.entity_name ? entity.device_name : undefined,
-            ]
-              .filter(Boolean)
-              .join(isRTL ? " ◂ " : " ▸ ");
+            const { primary, secondary } = computeEntityPickerDisplay(
+              {
+                entities: this._registries.entities,
+                devices: this._registries.devices,
+                areas: this._registries.areas,
+                floors: this._registries.floors,
+                language: this._i18n.language,
+                translationMetadata: this._i18n.translationMetadata,
+              },
+              entity.stateObj
+            );
             return html`
               <div @click=${this._handleEntityClicked} style="cursor: pointer;">
                 ${primary}
-                ${secondary
-                  ? html`<div class="secondary">${secondary}</div>`
-                  : nothing}
-                ${narrow && showEntityId
-                  ? html`
-                      <div class="secondary" style=${ENTITY_ID_STYLE}>
-                        ${entity.entity_id}
-                      </div>
-                    `
-                  : nothing}
+                ${
+                  secondary
+                    ? html`<div class="secondary">${secondary}</div>`
+                    : nothing
+                }
+                ${
+                  narrow && showEntityId
+                    ? html`
+                        <div class="secondary" style=${ENTITY_ID_STYLE}>
+                          ${entity.entity_id}
+                        </div>
+                      `
+                    : nothing
+                }
               </div>
             `;
           },
@@ -186,6 +227,12 @@ export class HuiEntityPickerTable extends LitElement {
         hidden: true,
       };
 
+      columns.parent_device_name = {
+        title: "parent_device_name",
+        filterable: true,
+        hidden: true,
+      };
+
       columns.area_name = {
         title: "area_name",
         filterable: true,
@@ -193,31 +240,26 @@ export class HuiEntityPickerTable extends LitElement {
       };
 
       columns.entity_id = {
-        title: this.hass!.localize(
-          "ui.panel.lovelace.unused_entities.entity_id"
-        ),
+        title: localize("ui.panel.lovelace.unused_entities.entity_id"),
         sortable: true,
         filterable: true,
         hidden: narrow || !showEntityId,
       };
 
       columns.domain_name = {
-        title: this.hass!.localize("ui.panel.lovelace.unused_entities.domain"),
+        title: localize("ui.panel.lovelace.unused_entities.domain"),
         sortable: true,
         filterable: true,
         hidden: narrow || showEntityId,
       };
 
       columns.last_changed = {
-        title: this.hass!.localize(
-          "ui.panel.lovelace.unused_entities.last_changed"
-        ),
+        title: localize("ui.panel.lovelace.unused_entities.last_changed"),
         type: "numeric",
         sortable: true,
         hidden: narrow,
         template: (entity) => html`
           <ha-relative-time
-            .hass=${this.hass!}
             .datetime=${entity.last_changed}
             capitalize
           ></ha-relative-time>
@@ -259,5 +301,8 @@ export class HuiEntityPickerTable extends LitElement {
 declare global {
   interface HTMLElementTagNameMap {
     "hui-entity-picker-table": HuiEntityPickerTable;
+  }
+  interface HASSDomEvents {
+    "selected-changed": { selectedEntities: string[] };
   }
 }

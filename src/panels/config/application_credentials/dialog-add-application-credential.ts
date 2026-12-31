@@ -1,13 +1,14 @@
 import { mdiOpenInNew } from "@mdi/js";
-import type { CSSResultGroup } from "lit";
+import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
 import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-alert";
 import "../../../components/ha-button";
 import "../../../components/ha-dialog";
 import "../../../components/ha-dialog-footer";
-import "../../../components/ha-fade-in";
+import "../../../components/animation/ha-fade-in";
 import "../../../components/ha-generic-picker";
 import "../../../components/ha-markdown";
 import type { PickerComboBoxItem } from "../../../components/ha-picker-combo-box";
@@ -21,12 +22,29 @@ import {
   createApplicationCredential,
   fetchApplicationCredentialsConfig,
 } from "../../../data/application_credential";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+} from "../../../data/context";
 import type { IntegrationManifest } from "../../../data/integration";
 import { domainToName } from "../../../data/integration";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type {
+  HomeAssistantApi,
+  HomeAssistantConfig,
+  HomeAssistantInternationalization,
+} from "../../../types";
 import { documentationUrl } from "../../../util/documentation-url";
 import type { AddApplicationCredentialDialogParams } from "./show-dialog-add-application-credential";
+
+interface CredentialFormState {
+  domain: string;
+  name: string;
+  clientId: string;
+  clientSecret: string;
+}
 
 interface Domain {
   id: string;
@@ -34,8 +52,19 @@ interface Domain {
 }
 
 @customElement("dialog-add-application-credential")
-export class DialogAddApplicationCredential extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class DialogAddApplicationCredential extends DirtyStateProviderMixin<CredentialFormState>()(
+  LitElement
+) {
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _loading = false;
 
@@ -76,16 +105,23 @@ export class DialogAddApplicationCredential extends LitElement {
     this._error = undefined;
     this._loading = false;
     this._open = true;
-    this._fetchConfig();
+    this._initDirtyTracking({ type: "shallow" }, this._currentState());
+  }
+
+  protected updated(changedProps: PropertyValues) {
+    super.updated(changedProps);
+    if (changedProps.has("_params") && this._params) {
+      this._fetchConfig();
+    }
   }
 
   private async _fetchConfig() {
-    this._config = await fetchApplicationCredentialsConfig(this.hass);
+    this._config = await fetchApplicationCredentialsConfig(this._api.callWS);
     this._domains = Object.keys(this._config.integrations).map((domain) => ({
       id: domain,
-      name: domainToName(this.hass.localize, domain),
+      name: domainToName(this._i18n.localize, domain),
     }));
-    await this.hass.loadBackendTranslation("application_credentials");
+    await this._i18n.loadBackendTranslation("application_credentials");
     this._updateDescription();
   }
 
@@ -94,179 +130,187 @@ export class DialogAddApplicationCredential extends LitElement {
       return nothing;
     }
     const selectedDomainName = this._params.selectedDomain
-      ? domainToName(this.hass.localize, this._domain!)
+      ? domainToName(this._i18n.localize, this._domain!)
       : "";
+    const documentationLink = this._manifest?.is_built_in
+      ? documentationUrl(this._hassConfig, `/integrations/${this._domain}`)
+      : this._manifest?.documentation;
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         @closed=${this._abortDialog}
-        .preventScrimClose=${!!this._domain ||
-        !!this._name ||
-        !!this._clientId ||
-        !!this._clientSecret}
-        .headerTitle=${this.hass.localize(
+        .preventScrimClose=${this.isDirtyState}
+        .headerTitle=${this._i18n.localize(
           "ui.panel.config.application_credentials.editor.caption"
         )}
       >
-        ${!this._config
-          ? html`<ha-fade-in .delay=${500}>
-              <ha-spinner size="large"></ha-spinner>
-            </ha-fade-in>`
-          : html`<div>
-                ${this._error
-                  ? html`<ha-alert alert-type="error"
-                      >${this._error}</ha-alert
-                    > `
-                  : nothing}
-                ${this._params.selectedDomain && !this._description
-                  ? html`<p>
-                      ${this.hass.localize(
-                        "ui.panel.config.application_credentials.editor.missing_credentials",
-                        {
-                          integration: selectedDomainName,
-                        }
-                      )}
-                      ${this._manifest?.is_built_in ||
-                      this._manifest?.documentation
-                        ? html`<a
-                            href=${this._manifest.is_built_in
-                              ? documentationUrl(
-                                  this.hass,
-                                  `/integrations/${this._domain}`
-                                )
-                              : this._manifest.documentation}
+        ${
+          !this._config
+            ? html`<ha-fade-in .delay=${500}>
+                <ha-spinner size="large"></ha-spinner>
+              </ha-fade-in>`
+            : html`<div>
+                  ${
+                    this._error
+                      ? html`<ha-alert alert-type="error"
+                          >${this._error}</ha-alert
+                        > `
+                      : nothing
+                  }
+                  ${
+                    this._params.selectedDomain && !this._description
+                      ? html`<p>
+                          ${this._i18n.localize(
+                            "ui.panel.config.application_credentials.editor.missing_credentials",
+                            {
+                              integration: selectedDomainName,
+                            }
+                          )}
+                          ${
+                            documentationLink
+                              ? html`<a
+                                  href=${documentationLink}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  ${this._i18n.localize(
+                                    "ui.panel.config.application_credentials.editor.missing_credentials_domain_link",
+                                    {
+                                      integration: selectedDomainName,
+                                    }
+                                  )}
+                                  <ha-svg-icon
+                                    .path=${mdiOpenInNew}
+                                  ></ha-svg-icon>
+                                </a>`
+                              : nothing
+                          }
+                        </p>`
+                      : nothing
+                  }
+                  ${
+                    !this._params.selectedDomain || !this._description
+                      ? html`<p>
+                          ${this._i18n.localize(
+                            "ui.panel.config.application_credentials.editor.description"
+                          )}
+                          <a
+                            href=${documentationUrl(
+                              this._hassConfig,
+                              "/integrations/application_credentials"
+                            )}
                             target="_blank"
                             rel="noreferrer"
                           >
-                            ${this.hass.localize(
-                              "ui.panel.config.application_credentials.editor.missing_credentials_domain_link",
-                              {
-                                integration: selectedDomainName,
-                              }
+                            ${this._i18n.localize(
+                              "ui.panel.config.application_credentials.editor.view_documentation"
                             )}
                             <ha-svg-icon .path=${mdiOpenInNew}></ha-svg-icon>
-                          </a>`
-                        : nothing}
-                    </p>`
-                  : nothing}
-                ${!this._params.selectedDomain || !this._description
-                  ? html`<p>
-                      ${this.hass.localize(
-                        "ui.panel.config.application_credentials.editor.description"
-                      )}
-                      <a
-                        href=${documentationUrl(
-                          this.hass!,
-                          "/integrations/application_credentials"
-                        )}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        ${this.hass!.localize(
-                          "ui.panel.config.application_credentials.editor.view_documentation"
-                        )}
-                        <ha-svg-icon .path=${mdiOpenInNew}></ha-svg-icon>
-                      </a>
-                    </p>`
-                  : nothing}
-                ${this._params.selectedDomain
-                  ? nothing
-                  : html`<ha-generic-picker
-                      name="domain"
-                      .hass=${this.hass}
-                      .label=${this.hass.localize(
-                        "ui.panel.config.application_credentials.editor.domain"
-                      )}
-                      .value=${this._domain}
-                      .invalid=${this._invalid && !this._domain}
-                      .getItems=${this._getDomainItems}
-                      required
-                      .disabled=${!this._domains}
-                      .valueRenderer=${this._domainRenderer}
-                      @value-changed=${this._handleDomainPicked}
-                      .errorMessage=${this.hass.localize(
-                        "ui.common.error_required"
-                      )}
-                    ></ha-generic-picker>`}
-                ${this._description
-                  ? html`<ha-markdown
-                      breaks
-                      .content=${this._description}
-                    ></ha-markdown>`
-                  : nothing}
-                <ha-input
-                  class="name"
-                  name="name"
-                  .label=${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.name"
-                  )}
-                  .value=${this._name}
-                  .invalid=${this._invalid && !this._name}
-                  required
-                  @input=${this._handleValueChanged}
-                  .validationMessage=${this.hass.localize(
-                    "ui.common.error_required"
-                  )}
-                  dialogInitialFocus
-                ></ha-input>
-                <ha-input
-                  class="clientId"
-                  name="clientId"
-                  .label=${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.client_id"
-                  )}
-                  .value=${this._clientId}
-                  .invalid=${this._invalid && !this._clientId}
-                  required
-                  @input=${this._handleValueChanged}
-                  .validationMessage=${this.hass.localize(
-                    "ui.common.error_required"
-                  )}
-                  dialogInitialFocus
-                  .hint=${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.client_id_helper"
-                  )}
-                ></ha-input>
-                <ha-input
-                  type="password"
-                  password-toggle
-                  .label=${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.client_secret"
-                  )}
-                  name="clientSecret"
-                  .value=${this._clientSecret}
-                  .invalid=${this._invalid && !this._clientSecret}
-                  required
-                  @input=${this._handleValueChanged}
-                  .validationMessage=${this.hass.localize(
-                    "ui.common.error_required"
-                  )}
-                  .hint=${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.client_secret_helper"
-                  )}
-                ></ha-input>
-              </div>
+                          </a>
+                        </p>`
+                      : nothing
+                  }
+                  ${
+                    this._params.selectedDomain
+                      ? nothing
+                      : html`<ha-generic-picker
+                          name="domain"
+                          .label=${this._i18n.localize(
+                            "ui.panel.config.application_credentials.editor.domain"
+                          )}
+                          .value=${this._domain}
+                          .invalid=${this._invalid && !this._domain}
+                          .getItems=${this._getDomainItems}
+                          required
+                          .disabled=${!this._domains}
+                          .valueRenderer=${this._domainRenderer}
+                          @value-changed=${this._handleDomainPicked}
+                          .errorMessage=${this._i18n.localize(
+                            "ui.common.error_required"
+                          )}
+                        ></ha-generic-picker>`
+                  }
+                  ${
+                    this._description
+                      ? html`<ha-markdown
+                          breaks
+                          .content=${this._description}
+                        ></ha-markdown>`
+                      : nothing
+                  }
+                  <ha-input
+                    class="name"
+                    name="name"
+                    .label=${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.name"
+                    )}
+                    .value=${this._name}
+                    .invalid=${this._invalid && !this._name}
+                    required
+                    @input=${this._handleValueChanged}
+                    .validationMessage=${this._i18n.localize(
+                      "ui.common.error_required"
+                    )}
+                    dialogInitialFocus
+                  ></ha-input>
+                  <ha-input
+                    class="clientId"
+                    name="clientId"
+                    .label=${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.client_id"
+                    )}
+                    .value=${this._clientId}
+                    .invalid=${this._invalid && !this._clientId}
+                    required
+                    @input=${this._handleValueChanged}
+                    .validationMessage=${this._i18n.localize(
+                      "ui.common.error_required"
+                    )}
+                    dialogInitialFocus
+                    .hint=${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.client_id_helper"
+                    )}
+                  ></ha-input>
+                  <ha-input
+                    type="password"
+                    password-toggle
+                    .label=${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.client_secret"
+                    )}
+                    name="clientSecret"
+                    .value=${this._clientSecret}
+                    .invalid=${this._invalid && !this._clientSecret}
+                    required
+                    @input=${this._handleValueChanged}
+                    .validationMessage=${this._i18n.localize(
+                      "ui.common.error_required"
+                    )}
+                    .hint=${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.client_secret_helper"
+                    )}
+                  ></ha-input>
+                </div>
 
-              <ha-dialog-footer slot="footer">
-                <ha-button
-                  appearance="plain"
-                  slot="secondaryAction"
-                  @click=${this._closeDialog}
-                  .disabled=${this._loading}
-                >
-                  ${this.hass.localize("ui.common.cancel")}
-                </ha-button>
-                <ha-button
-                  slot="primaryAction"
-                  @click=${this._addApplicationCredential}
-                  .loading=${this._loading}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.application_credentials.editor.add"
-                  )}
-                </ha-button>
-              </ha-dialog-footer>`}
+                <ha-dialog-footer slot="footer">
+                  <ha-button
+                    appearance="plain"
+                    slot="secondaryAction"
+                    @click=${this._closeDialog}
+                    .disabled=${this._loading}
+                  >
+                    ${this._i18n.localize("ui.common.cancel")}
+                  </ha-button>
+                  <ha-button
+                    slot="primaryAction"
+                    @click=${this._addApplicationCredential}
+                    .loading=${this._loading}
+                  >
+                    ${this._i18n.localize(
+                      "ui.panel.config.application_credentials.editor.add"
+                    )}
+                  </ha-button>
+                </ha-dialog-footer>`
+        }
       </ha-dialog>
     `;
   }
@@ -285,6 +329,7 @@ export class DialogAddApplicationCredential extends LitElement {
     ev.stopPropagation();
     this._domain = ev.detail.value;
     this._updateDescription();
+    this._updateDirtyState(this._currentState());
   }
 
   private async _updateDescription() {
@@ -292,12 +337,12 @@ export class DialogAddApplicationCredential extends LitElement {
       return;
     }
 
-    await this.hass.loadBackendTranslation(
+    await this._i18n.loadBackendTranslation(
       "application_credentials",
       this._domain
     );
     const info = this._config!.integrations[this._domain];
-    this._description = this.hass.localize(
+    this._description = this._i18n.localize(
       `component.${this._domain}.application_credentials.description`,
       info.description_placeholders
     );
@@ -308,6 +353,16 @@ export class DialogAddApplicationCredential extends LitElement {
     const name = (ev.target as any).name;
     const value = (ev.target as any).value;
     this[`_${name}`] = value;
+    this._updateDirtyState(this._currentState());
+  }
+
+  private _currentState(): CredentialFormState {
+    return {
+      domain: this._domain || "",
+      name: this._name || "",
+      clientId: this._clientId || "",
+      clientSecret: this._clientSecret || "",
+    };
   }
 
   private _abortDialog() {
@@ -336,7 +391,7 @@ export class DialogAddApplicationCredential extends LitElement {
     let applicationCredential: ApplicationCredential;
     try {
       applicationCredential = await createApplicationCredential(
-        this.hass,
+        this._api.callWS,
         this._domain,
         this._clientId,
         this._clientSecret,

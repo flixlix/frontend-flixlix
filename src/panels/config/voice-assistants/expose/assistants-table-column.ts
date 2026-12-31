@@ -1,12 +1,10 @@
 import { html, nothing } from "lit";
-import type { HomeAssistant } from "../../../../types";
 import type { DataTableColumnData } from "../../../../components/data-table/ha-data-table";
 import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "./expose-assistant-icon";
 
 export function getAssistantsTableColumn<T>(
   localize: LocalizeFunc,
-  hass: HomeAssistant,
   availableAssistants: string[],
   entitiesToCheck?: any[],
   supportedEntities?: Record<
@@ -25,25 +23,26 @@ export function getAssistantsTableColumn<T>(
     maxWidth: "112px",
     valueColumn: "assistants_sortable_key",
     template: (entry: any) =>
-      html`${entry.assistants.length !== 0
-        ? html`<div style="display: flex; gap: var(--ha-space-1);">
-            ${availableAssistants.map((vaId) => {
-              const supported =
-                !supportedEntities?.[vaId] ||
-                supportedEntities[vaId].includes(entry.entity_id);
-              const manual = entry.manAssistants?.includes(vaId);
-              return getAssistantsTableColumnIcon(
-                entry.entity_id,
-                entry.assistants.includes(vaId),
-                vaId,
-                hass,
-                entitiesToCheck,
-                manual,
-                !supported
-              );
-            })}
-          </div>`
-        : nothing}`,
+      html`${
+        entry.assistants.length !== 0
+          ? html`<div style="display: flex; gap: var(--ha-space-1);">
+              ${availableAssistants.map((vaId) => {
+                const supported =
+                  !supportedEntities?.[vaId] ||
+                  supportedEntities[vaId].includes(entry.entity_id);
+                const manual = entry.manAssistants?.includes(vaId);
+                return getAssistantsTableColumnIcon(
+                  entry.entity_id,
+                  entry.assistants.includes(vaId),
+                  vaId,
+                  entitiesToCheck,
+                  manual,
+                  !supported
+                );
+              })}
+            </div>`
+          : nothing
+      }`,
   };
 }
 
@@ -51,7 +50,6 @@ export const getAssistantsTableColumnIcon = (
   id: string,
   show: boolean,
   vaId: string,
-  hass: HomeAssistant,
   entitiesToCheck?: any[],
   manual?: boolean,
   unsupported?: boolean
@@ -63,7 +61,6 @@ export const getAssistantsTableColumnIcon = (
     ? html`<voice-assistants-expose-assistant-icon
         .id=${id}
         .assistant=${vaId}
-        .hass=${hass}
         .manual=${manual ?? false}
         .unsupported=${unsupported ?? false}
       ></voice-assistants-expose-assistant-icon>`

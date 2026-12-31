@@ -1,29 +1,32 @@
 import { mdiHelpCircleOutline } from "@mdi/js";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import memoizeOne from "memoize-one";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { HASSDomTargetEvent } from "../../../common/dom/fire_event";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { isEmptyEntityDomainFilter } from "../../../common/entity/entity_domain_filter";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
-import "../../../components/ha-card";
 import "../../../components/ha-button";
-import "../../../components/ha-md-list-item";
+import "../../../components/ha-card";
 import "../../../components/ha-switch";
 import type { HaSwitch } from "../../../components/ha-switch";
+import "../../../components/item/ha-list-item-switch";
+import type { HaListItemSwitch } from "../../../components/item/ha-list-item-switch";
+import "../../../components/voice-assistant-brand-icon";
 import type { CloudStatusLoggedIn } from "../../../data/cloud";
 import { updateCloudPref } from "../../../data/cloud";
+import { apiContext, statesContext } from "../../../data/context";
 import type { ExposeEntitySettings } from "../../../data/expose";
 import {
   getExposeNewEntities,
   setExposeNewEntities,
 } from "../../../data/expose";
-import type { HomeAssistant } from "../../../types";
-import "../../../components/voice-assistant-brand-icon";
+import type { HomeAssistantApi } from "../../../types";
 
 @customElement("cloud-alexa-pref")
 export class CloudAlexaPref extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public exposedEntities?: Record<
     string,
     ExposeEntitySettings
@@ -33,17 +36,30 @@ export class CloudAlexaPref extends LitElement {
 
   @state() private _exposeNew?: boolean;
 
-  private _exposedEntitiesCount = memoizeOne(
-    (exposedEntities: Record<string, ExposeEntitySettings>) =>
-      Object.entries(exposedEntities).filter(
-        ([entityId, expose]) =>
-          expose["cloud.alexa"] && entityId in this.hass.states
-      ).length
-  );
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: CloudAlexaPref, states) {
+      if (!this.exposedEntities || !states) {
+        return 0;
+      }
+      return Object.entries(this.exposedEntities).filter(
+        ([entityId, expose]) => expose["cloud.alexa"] && entityId in states
+      ).length;
+    },
+    watch: ["exposedEntities"],
+  })
+  private _exposedEntitiesCount = 0;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   protected willUpdate() {
     if (!this.hasUpdated) {
-      getExposeNewEntities(this.hass, "cloud.alexa").then((value) => {
+      getExposeNewEntities(this._api.callWS, "cloud.alexa").then((value) => {
         this._exposeNew = value.expose_new;
       });
     }
@@ -64,16 +80,13 @@ export class CloudAlexaPref extends LitElement {
     return html`
       <ha-card outlined>
         <h1 class="card-header">
-          <voice-assistant-brand-icon
-            .voiceAssistantId=${"cloud.alexa"}
-            .hass=${this.hass}
-          >
+          <voice-assistant-brand-icon .voiceAssistantId=${"cloud.alexa"}>
           </voice-assistant-brand-icon
-          >${this.hass.localize("ui.panel.config.cloud.account.alexa.title")}
+          >${this._localize("ui.panel.config.cloud.account.alexa.title")}
         </h1>
         <div class="header-actions">
           <ha-icon-button
-            .label=${this.hass.localize(
+            .label=${this._localize(
               "ui.panel.config.cloud.account.alexa.link_learn_how_it_works"
             )}
             .path=${mdiHelpCircleOutline}
@@ -83,133 +96,150 @@ export class CloudAlexaPref extends LitElement {
             class="icon-link"
           ></ha-icon-button>
           <ha-switch
+            .accessibleLabel=${this._localize(
+              "ui.panel.config.cloud.account.alexa.title"
+            )}
             .checked=${alexa_enabled}
             @change=${this._enabledToggleChanged}
           ></ha-switch>
         </div>
         <div class="card-content">
-          <p>
-            ${this.hass!.localize("ui.panel.config.cloud.account.alexa.info")}
-          </p>
-          ${manualConfig
-            ? html`<ha-alert alert-type="warning">
-                ${this.hass.localize(
-                  "ui.panel.config.cloud.account.alexa.manual_config"
-                )}
-              </ha-alert>`
-            : nothing}
-          ${!alexa_enabled
-            ? nothing
-            : html`
-                ${!alexa_registered
-                  ? html`<ha-alert
-                      .title=${this.hass.localize(
-                        "ui.panel.config.cloud.account.alexa.not_configured_title"
-                      )}
-                    >
-                      ${this.hass.localize(
-                        "ui.panel.config.cloud.account.alexa.not_configured_text"
-                      )}
+          <p>${this._localize("ui.panel.config.cloud.account.alexa.info")}</p>
+          ${
+            manualConfig
+              ? html`<ha-alert alert-type="warning">
+                  ${this._localize(
+                    "ui.panel.config.cloud.account.alexa.manual_config"
+                  )}
+                </ha-alert>`
+              : nothing
+          }
+          ${
+            !alexa_enabled
+              ? nothing
+              : html`
+                  ${
+                    !alexa_registered
+                      ? html`<ha-alert
+                          .title=${this._localize(
+                            "ui.panel.config.cloud.account.alexa.not_configured_title"
+                          )}
+                        >
+                          ${this._localize(
+                            "ui.panel.config.cloud.account.alexa.not_configured_text"
+                          )}
 
-                      <ul>
-                        <li>
-                          <a
-                            href="https://skills-store.amazon.com/deeplink/dp/B0772J1QKB?deviceType=app"
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            ${this.hass!.localize(
-                              "ui.panel.config.cloud.account.alexa.enable_ha_skill"
-                            )}
-                          </a>
-                        </li>
-                        <li>
-                          <a
-                            href="https://www.nabucasa.com/config/amazon_alexa/"
-                            target="_blank"
-                            rel="noreferrer"
-                          >
-                            ${this.hass!.localize(
-                              "ui.panel.config.cloud.account.alexa.config_documentation"
-                            )}
-                          </a>
-                        </li>
-                      </ul>
-                    </ha-alert>`
-                  : nothing}
-                <ha-md-list-item>
-                  <span slot="headline"
-                    >${this.hass!.localize(
-                      "ui.panel.config.cloud.account.alexa.expose_new_entities"
-                    )}</span
-                  >
-                  <span slot="supporting-text"
-                    >${this.hass!.localize(
-                      "ui.panel.config.cloud.account.alexa.expose_new_entities_info"
-                    )}</span
-                  >
-                  <ha-switch
-                    slot="end"
+                          <ul>
+                            <li>
+                              <a
+                                href="https://skills-store.amazon.com/deeplink/dp/B0772J1QKB?deviceType=app"
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                ${this._localize(
+                                  "ui.panel.config.cloud.account.alexa.enable_ha_skill"
+                                )}
+                              </a>
+                            </li>
+                            <li>
+                              <a
+                                href="https://www.nabucasa.com/config/amazon_alexa/"
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                ${this._localize(
+                                  "ui.panel.config.cloud.account.alexa.config_documentation"
+                                )}
+                              </a>
+                            </li>
+                          </ul>
+                        </ha-alert>`
+                      : nothing
+                  }
+                  <ha-list-item-switch
+                    wrap-headline
+                    wrap-supporting-text
                     .checked=${this._exposeNew}
                     .disabled=${this._exposeNew === undefined}
                     @change=${this._exposeNewToggleChanged}
-                  ></ha-switch>
-                </ha-md-list-item>
-                ${alexa_registered
-                  ? html`
-                      <ha-md-list-item>
-                        <span slot="headline"
-                          >${this.hass!.localize(
-                            "ui.panel.config.cloud.account.alexa.enable_state_reporting"
-                          )}</span
-                        >
-                        <span slot="supporting-text"
-                          >${this.hass!.localize(
-                            "ui.panel.config.cloud.account.alexa.info_state_reporting"
-                          )}</span
-                        >
-                        <ha-switch
-                          slot="end"
-                          .checked=${alexa_report_state}
-                          @change=${this._reportToggleChanged}
-                        ></ha-switch>
-                      </ha-md-list-item>
-                    `
-                  : nothing}
-              `}
+                  >
+                    <span slot="headline"
+                      >${this._localize(
+                        "ui.panel.config.cloud.account.alexa.expose_new_entities"
+                      )}</span
+                    >
+                    <span slot="supporting-text"
+                      >${this._localize(
+                        "ui.panel.config.cloud.account.alexa.expose_new_entities_info"
+                      )}</span
+                    >
+                  </ha-list-item-switch>
+                  ${
+                    alexa_registered
+                      ? html`
+                          <ha-list-item-switch
+                            wrap-headline
+                            wrap-supporting-text
+                            .checked=${alexa_report_state}
+                            @change=${this._reportToggleChanged}
+                          >
+                            <span slot="headline"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.alexa.enable_state_reporting"
+                              )}</span
+                            >
+                            <span slot="supporting-text"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.alexa.info_state_reporting"
+                              )}</span
+                            >
+                          </ha-list-item-switch>
+                        `
+                      : nothing
+                  }
+                `
+          }
         </div>
-        ${alexa_enabled
-          ? html`<div class="card-actions">
-              <ha-button
-                appearance="plain"
-                href="/config/voice-assistants/expose?assistants=cloud.alexa&historyBack"
-              >
-                ${manualConfig
-                  ? this.hass!.localize(
-                      "ui.panel.config.cloud.account.alexa.show_entities"
-                    )
-                  : this.hass.localize(
-                      "ui.panel.config.cloud.account.alexa.exposed_entities",
-                      {
-                        number: this.exposedEntities
-                          ? this._exposedEntitiesCount(this.exposedEntities)
-                          : 0,
-                      }
-                    )}
-              </ha-button>
-            </div>`
-          : nothing}
+        ${
+          alexa_enabled
+            ? html`<div class="card-actions">
+                <ha-button
+                  appearance="plain"
+                  href="/config/voice-assistants/expose?assistants=cloud.alexa&historyBack"
+                >
+                  ${
+                    manualConfig
+                      ? this._localize(
+                          "ui.panel.config.cloud.account.alexa.show_entities"
+                        )
+                      : this._localize(
+                          "ui.panel.config.cloud.account.alexa.exposed_entities",
+                          {
+                            number: this._exposedEntitiesCount,
+                          }
+                        )
+                  }
+                </ha-button>
+              </div>`
+            : nothing
+        }
       </ha-card>
     `;
   }
 
-  private async _exposeNewToggleChanged(ev) {
-    const toggle = ev.target as HaSwitch;
+  private async _exposeNewToggleChanged(
+    ev: HASSDomTargetEvent<HaListItemSwitch>
+  ) {
+    const toggle = ev.target;
     if (this._exposeNew === undefined || this._exposeNew === toggle.checked) {
       return;
     }
     try {
-      await setExposeNewEntities(this.hass, "cloud.alexa", toggle.checked);
+      await setExposeNewEntities(
+        this._api.callWS,
+        "cloud.alexa",
+        toggle.checked
+      );
     } catch (_err: any) {
       toggle.checked = !toggle.checked;
     }
@@ -218,26 +248,28 @@ export class CloudAlexaPref extends LitElement {
   private async _enabledToggleChanged(ev) {
     const toggle = ev.target as HaSwitch;
     try {
-      await updateCloudPref(this.hass!, { alexa_enabled: toggle.checked! });
+      await updateCloudPref(this._api.callWS, {
+        alexa_enabled: toggle.checked!,
+      });
       fireEvent(this, "ha-refresh-cloud-status");
     } catch (_err: any) {
       toggle.checked = !toggle.checked;
     }
   }
 
-  private async _reportToggleChanged(ev) {
-    const toggle = ev.target as HaSwitch;
+  private async _reportToggleChanged(ev: HASSDomTargetEvent<HaListItemSwitch>) {
+    const toggle = ev.target;
     try {
-      await updateCloudPref(this.hass!, {
+      await updateCloudPref(this._api.callWS, {
         alexa_report_state: toggle.checked!,
       });
       fireEvent(this, "ha-refresh-cloud-status");
     } catch (err: any) {
       alert(
-        `${this.hass!.localize(
+        `${this._localize(
           "ui.panel.config.cloud.account.alexa.state_reporting_error",
           {
-            enable_disable: this.hass!.localize(
+            enable_disable: this._localize(
               toggle.checked
                 ? "ui.panel.config.cloud.account.alexa.enable"
                 : "ui.panel.config.cloud.account.alexa.disable"
@@ -253,10 +285,8 @@ export class CloudAlexaPref extends LitElement {
     a {
       color: var(--primary-color);
     }
-    ha-md-list-item {
-      --md-list-item-leading-space: 0;
-      --md-list-item-trailing-space: 0;
-      --md-item-overflow: visible;
+    ha-list-item-switch {
+      --ha-row-item-padding-inline: 0;
     }
     .header-actions {
       position: absolute;

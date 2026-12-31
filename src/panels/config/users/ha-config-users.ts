@@ -3,16 +3,19 @@ import type { PropertyValues } from "lit";
 import { LitElement, html } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { DataTableSettingsController } from "../../../common/controllers/data-table-settings-controller";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import type { HASSDomEvent } from "../../../common/dom/fire_event";
 import type { LocalizeFunc } from "../../../common/translations/localize";
 import type {
   DataTableColumnContainer,
   RowClickedEvent,
-  SortingChangedEvent,
 } from "../../../components/data-table/ha-data-table";
 import "../../../components/data-table/ha-data-table-icon";
-import "../../../components/ha-fab";
+import "../../../components/ha-button";
 import "../../../components/ha-svg-icon";
+import { apiContext } from "../../../data/context";
 import type { User } from "../../../data/user";
 import {
   computeUserBadges,
@@ -22,16 +25,14 @@ import {
 } from "../../../data/user";
 import { showConfirmationDialog } from "../../../dialogs/generic/show-dialog-box";
 import "../../../layouts/hass-tabs-subpage-data-table";
-import type { HomeAssistant, Route } from "../../../types";
-import { configSections } from "../ha-panel-config";
+import type { HomeAssistantApi, Route } from "../../../types";
+import { configSections } from "../config-sections";
 import { showAddUserDialog } from "./show-dialog-add-user";
 import { showUserDetailDialog } from "./show-dialog-user-detail";
 import { storage } from "../../../common/decorators/storage";
 
 @customElement("ha-config-users")
 export class HaConfigUsers extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
   @property({ type: Boolean }) public narrow = false;
@@ -40,11 +41,20 @@ export class HaConfigUsers extends LitElement {
 
   @state() private _users: User[] = [];
 
-  @storage({ key: "users-table-sort", state: false, subscribe: false })
-  private _activeSorting?: SortingChangedEvent;
+  @state() private _loading = true;
 
-  @storage({ key: "users-table-grouping", state: false, subscribe: false })
-  private _activeGrouping?: string;
+  @state() private _loadFailed = false;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  private _tableSettings = new DataTableSettingsController(this, {
+    search: "users-table-search",
+    sorting: "users-table-sort",
+    grouping: "users-table-grouping",
+  });
 
   @storage({
     key: "users-table-column-order",
@@ -59,14 +69,6 @@ export class HaConfigUsers extends LitElement {
     subscribe: false,
   })
   private _activeHiddenColumns?: string[];
-
-  @storage({
-    storage: "sessionStorage",
-    key: "users-table-search",
-    state: true,
-    subscribe: false,
-  })
-  private _filter = "";
 
   @storage({
     key: "users-table-collapsed",
@@ -97,11 +99,10 @@ export class HaConfigUsers extends LitElement {
           sortable: true,
           filterable: true,
           groupable: true,
+          urlName: "group",
         },
         is_active: {
-          title: this.hass.localize(
-            "ui.panel.config.users.picker.headers.is_active"
-          ),
+          title: localize("ui.panel.config.users.picker.headers.is_active"),
           type: "icon",
           sortable: true,
           filterable: true,
@@ -112,9 +113,7 @@ export class HaConfigUsers extends LitElement {
               : "",
         },
         system_generated: {
-          title: this.hass.localize(
-            "ui.panel.config.users.picker.headers.system"
-          ),
+          title: localize("ui.panel.config.users.picker.headers.system"),
           type: "icon",
           sortable: true,
           filterable: true,
@@ -125,9 +124,7 @@ export class HaConfigUsers extends LitElement {
               : "",
         },
         local_only: {
-          title: this.hass.localize(
-            "ui.panel.config.users.picker.headers.local"
-          ),
+          title: localize("ui.panel.config.users.picker.headers.local"),
           type: "icon",
           sortable: true,
           filterable: true,
@@ -139,9 +136,7 @@ export class HaConfigUsers extends LitElement {
         },
         icons: {
           title: "",
-          label: this.hass.localize(
-            "ui.panel.config.users.picker.headers.icon"
-          ),
+          label: localize("ui.panel.config.users.picker.headers.icon"),
           type: "icon",
           sortable: false,
           filterable: false,
@@ -149,7 +144,7 @@ export class HaConfigUsers extends LitElement {
           hidden: !narrow,
           showNarrow: true,
           template: (user) => {
-            const badges = computeUserBadges(this.hass, user, false);
+            const badges = computeUserBadges(localize, user, false);
             return html`${badges.map(
               ([icon, tooltip]) =>
                 html`<ha-data-table-icon
@@ -165,7 +160,7 @@ export class HaConfigUsers extends LitElement {
     }
   );
 
-  protected firstUpdated(changedProperties: PropertyValues) {
+  protected firstUpdated(changedProperties: PropertyValues<this>) {
     super.firstUpdated(changedProperties);
     this._fetchUsers();
   }
@@ -173,36 +168,39 @@ export class HaConfigUsers extends LitElement {
   protected render() {
     return html`
       <hass-tabs-subpage-data-table
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
         back-path="/config"
         .tabs=${configSections.persons}
-        .columns=${this._columns(this.narrow, this.hass.localize)}
-        .data=${this._userData(this._users, this.hass.localize)}
+        .columns=${this._columns(this.narrow, this._localize)}
+        .loading=${this._loading}
+        .data=${this._userData(this._users, this._localize)}
+        .loadError=${
+          this._loadFailed
+            ? this._localize("ui.panel.config.users.picker.load_failed")
+            : undefined
+        }
+        @retry-load=${this._retryFetchUsers}
         .columnOrder=${this._activeColumnOrder}
         .hiddenColumns=${this._activeHiddenColumns}
         @columns-changed=${this._handleColumnsChanged}
-        .initialGroupColumn=${this._activeGrouping}
+        .initialGroupColumn=${this._tableSettings.grouping}
         .initialCollapsedGroups=${this._activeCollapsed}
-        .initialSorting=${this._activeSorting}
-        @sorting-changed=${this._handleSortingChanged}
-        @grouping-changed=${this._handleGroupingChanged}
+        .initialSorting=${this._tableSettings.sorting}
+        @sorting-changed=${this._tableSettings.sortingChanged}
+        @grouping-changed=${this._tableSettings.groupingChanged}
         @collapsed-changed=${this._handleCollapseChanged}
-        .filter=${this._filter}
-        @search-changed=${this._handleSearchChange}
+        .filter=${this._tableSettings.search}
+        @search-changed=${this._tableSettings.searchChanged}
+        sync-url
         @row-click=${this._editUser}
         has-fab
         clickable
       >
-        <ha-fab
-          slot="fab"
-          .label=${this.hass.localize("ui.panel.config.users.picker.add_user")}
-          extended
-          @click=${this._addUser}
-        >
-          <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-        </ha-fab>
+        <ha-button slot="fab" size="l" @click=${this._addUser}>
+          <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+          ${this._localize("ui.panel.config.users.picker.add_user")}
+        </ha-button>
       </hass-tabs-subpage-data-table>
     `;
   }
@@ -216,13 +214,27 @@ export class HaConfigUsers extends LitElement {
   );
 
   private async _fetchUsers() {
-    this._users = await fetchUsers(this.hass);
+    try {
+      this._users = await fetchUsers(this._api.callWS);
+      this._loadFailed = false;
+    } catch {
+      this._loadFailed = true;
+
+      return;
+    } finally {
+      this._loading = false;
+    }
 
     this._users.forEach((user) => {
       if (user.is_owner) {
         user.group_ids.unshift("owner");
       }
     });
+  }
+
+  private _retryFetchUsers() {
+    this._loading = true;
+    this._fetchUsers();
   }
 
   private _editUser(ev: HASSDomEvent<RowClickedEvent>) {
@@ -241,7 +253,7 @@ export class HaConfigUsers extends LitElement {
         );
       },
       updateEntry: async (values) => {
-        const updated = await updateUser(this.hass!, entry!.id, values);
+        const updated = await updateUser(this._api.callWS, entry!.id, values);
         this._users = this._users!.map((ent) =>
           ent === entry ? updated.user : ent
         );
@@ -249,15 +261,15 @@ export class HaConfigUsers extends LitElement {
       removeEntry: async () => {
         if (
           !(await showConfirmationDialog(this, {
-            title: this.hass!.localize(
+            title: this._localize(
               "ui.panel.config.users.editor.confirm_user_deletion_title",
               { name: entry.name }
             ),
-            text: this.hass!.localize(
+            text: this._localize(
               "ui.panel.config.users.editor.confirm_user_deletion_text"
             ),
-            dismissText: this.hass!.localize("ui.common.cancel"),
-            confirmText: this.hass!.localize("ui.common.delete"),
+            dismissText: this._localize("ui.common.cancel"),
+            confirmText: this._localize("ui.common.delete"),
             destructive: true,
           }))
         ) {
@@ -265,7 +277,7 @@ export class HaConfigUsers extends LitElement {
         }
 
         try {
-          await deleteUser(this.hass!, entry!.id);
+          await deleteUser(this._api.callWS, entry!.id);
           this._users = this._users!.filter((ent) => ent !== entry);
           return true;
         } catch (_err: any) {
@@ -285,20 +297,8 @@ export class HaConfigUsers extends LitElement {
     });
   }
 
-  private _handleSortingChanged(ev: CustomEvent) {
-    this._activeSorting = ev.detail;
-  }
-
-  private _handleGroupingChanged(ev: CustomEvent) {
-    this._activeGrouping = ev.detail.value;
-  }
-
   private _handleCollapseChanged(ev: CustomEvent) {
     this._activeCollapsed = ev.detail.value;
-  }
-
-  private _handleSearchChange(ev: CustomEvent) {
-    this._filter = ev.detail.value;
   }
 
   private _handleColumnsChanged(ev: CustomEvent) {

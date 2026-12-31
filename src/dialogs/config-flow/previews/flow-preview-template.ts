@@ -1,4 +1,9 @@
-import type { HassEntity, UnsubscribeFunc } from "home-assistant-js-websocket";
+import type {
+  Connection,
+  HassEntityState,
+  UnsubscribeFunc,
+} from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { LitElement, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { debounce } from "../../../common/util/debounce";
@@ -8,15 +13,16 @@ import type {
   TemplatePreview,
 } from "../../../data/ws-templates";
 import { subscribePreviewTemplate } from "../../../data/ws-templates";
-import type { HomeAssistant } from "../../../types";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import { connectionContext } from "../../../data/context";
 import "./entity-preview-row";
 import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-alert";
 
 @customElement("flow-preview-template")
 class FlowPreviewTemplate extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public flowType!: FlowType;
 
   public handler!: string;
@@ -27,11 +33,21 @@ class FlowPreviewTemplate extends LitElement {
 
   @property({ attribute: false }) public stepData!: Record<string, any>;
 
-  @state() private _preview?: HassEntity;
+  @state() private _preview?: HassEntityState;
 
   @state() private _listeners?: TemplateListeners;
 
   @state() private _error?: string;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ connection }) => connection,
+  })
+  private _connection?: Connection;
 
   private _unsub?: Promise<UnsubscribeFunc>;
 
@@ -43,8 +59,9 @@ class FlowPreviewTemplate extends LitElement {
     }
   }
 
-  willUpdate(changedProps) {
-    if (changedProps.has("stepData")) {
+  protected updated(changedProps: PropertyValues) {
+    super.updated(changedProps);
+    if (changedProps.has("stepData") || changedProps.has("_connection")) {
       this._debouncedSubscribePreview();
     }
   }
@@ -54,69 +71,72 @@ class FlowPreviewTemplate extends LitElement {
       return html`<ha-alert alert-type="error">${this._error}</ha-alert>`;
     }
     return html`<entity-preview-row
-        .hass=${this.hass}
         .stateObj=${this._preview}
       ></entity-preview-row>
-      ${this._listeners?.time
-        ? html`
-            <p>
-              ${this.hass.localize("ui.dialogs.helper_settings.template.time")}
-            </p>
-          `
-        : nothing}
-      ${!this._listeners
-        ? nothing
-        : this._listeners.all
+      ${
+        this._listeners?.time
           ? html`
-              <p class="all_listeners">
-                ${this.hass.localize(
-                  "ui.dialogs.helper_settings.template.all_listeners"
-                )}
+              <p>
+                ${this._localize("ui.dialogs.helper_settings.template.time")}
               </p>
             `
-          : this._listeners.domains.length || this._listeners.entities.length
+          : nothing
+      }
+      ${
+        !this._listeners
+          ? nothing
+          : this._listeners.all
             ? html`
-                <p>
-                  ${this.hass.localize(
-                    "ui.dialogs.helper_settings.template.listeners"
+                <p class="all_listeners">
+                  ${this._localize(
+                    "ui.dialogs.helper_settings.template.all_listeners"
                   )}
                 </p>
-                <ul>
-                  ${this._listeners.domains
-                    .sort()
-                    .map(
-                      (domain) => html`
-                        <li>
-                          <b
-                            >${this.hass.localize(
-                              "ui.dialogs.helper_settings.template.domain"
-                            )}</b
-                          >: ${domain}
-                        </li>
-                      `
-                    )}
-                  ${this._listeners.entities
-                    .sort()
-                    .map(
-                      (entity_id) => html`
-                        <li>
-                          <b
-                            >${this.hass.localize(
-                              "ui.dialogs.helper_settings.template.entity"
-                            )}</b
-                          >: ${entity_id}
-                        </li>
-                      `
-                    )}
-                </ul>
               `
-            : !this._listeners.time
-              ? html`<p class="all_listeners">
-                  ${this.hass.localize(
-                    "ui.dialogs.helper_settings.template.no_listeners"
-                  )}
-                </p>`
-              : nothing} `;
+            : this._listeners.domains.length || this._listeners.entities.length
+              ? html`
+                  <p>
+                    ${this._localize(
+                      "ui.dialogs.helper_settings.template.listeners"
+                    )}
+                  </p>
+                  <ul>
+                    ${this._listeners.domains
+                      .sort()
+                      .map(
+                        (domain) => html`
+                          <li>
+                            <b
+                              >${this._localize(
+                                "ui.dialogs.helper_settings.template.domain"
+                              )}</b
+                            >: ${domain}
+                          </li>
+                        `
+                      )}
+                    ${this._listeners.entities
+                      .sort()
+                      .map(
+                        (entity_id) => html`
+                          <li>
+                            <b
+                              >${this._localize(
+                                "ui.dialogs.helper_settings.template.entity"
+                              )}</b
+                            >: ${entity_id}
+                          </li>
+                        `
+                      )}
+                  </ul>
+                `
+              : !this._listeners.time
+                ? html`<p class="all_listeners">
+                    ${this._localize(
+                      "ui.dialogs.helper_settings.template.no_listeners"
+                    )}
+                  </p>`
+                : nothing
+      } `;
   }
 
   private _setPreview = (preview: TemplatePreview) => {
@@ -129,7 +149,7 @@ class FlowPreviewTemplate extends LitElement {
     this._listeners = preview.listeners;
     const now = new Date().toISOString();
     this._preview = {
-      entity_id: `${this.stepId}.___flow_preview___`,
+      entity_id: `${preview.domain ?? this.stepId}.___flow_preview___`,
       last_changed: now,
       last_updated: now,
       context: { id: "", parent_id: null, user_id: null },
@@ -147,12 +167,15 @@ class FlowPreviewTemplate extends LitElement {
       (await this._unsub)();
       this._unsub = undefined;
     }
-    if (this.flowType !== "config_flow" && this.flowType !== "options_flow") {
+    if (
+      !this._connection ||
+      (this.flowType !== "config_flow" && this.flowType !== "options_flow")
+    ) {
       return;
     }
     try {
       this._unsub = subscribePreviewTemplate(
-        this.hass,
+        this._connection,
         this.flowId,
         this.flowType,
         this.stepData,

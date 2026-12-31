@@ -45,7 +45,7 @@ export const colorStyles = css`
     /* backgrounds */
     --card-background-color: #ffffff;
     --primary-background-color: #fafafa;
-    --secondary-background-color: #e5e5e5; /* behind the cards on state */
+    --secondary-background-color: #e5e5e5;
     --clear-background-color: #ffffff;
 
     /* for label-badge */
@@ -64,6 +64,7 @@ export const colorStyles = css`
     --energy-battery-out-color: #4db6ac;
     --energy-battery-in-color: #f06292;
     --energy-gas-color: #8e021b;
+    --energy-heat-color: #e65100;
     --energy-water-color: #00bcd4;
 
     /* color */
@@ -192,6 +193,7 @@ export const colorStyles = css`
     --state-binary_sensor-battery-on-color: var(--red-color);
     --state-binary_sensor-carbon_monoxide-on-color: var(--red-color);
     --state-binary_sensor-gas-on-color: var(--red-color);
+    --state-binary_sensor-glass_break-on-color: var(--red-color);
     --state-binary_sensor-heat-on-color: var(--red-color);
     --state-binary_sensor-lock-on-color: var(--red-color);
     --state-binary_sensor-moisture-on-color: var(--red-color);
@@ -206,13 +208,13 @@ export const colorStyles = css`
     --state-climate-fan_only-color: var(--cyan-color);
     --state-climate-heat-color: var(--deep-orange-color);
     --state-climate-heat-cool-color: var(--amber-color);
-    --state-cover-active-color: var(--purple-color);
+    --state-cover-active-color: var(--blue-color);
     --state-device_tracker-active-color: var(--blue-color);
     --state-device_tracker-home-color: var(--green-color);
     --state-fan-active-color: var(--cyan-color);
     --state-humidifier-on-color: var(--blue-color);
+    --state-lawn_mower-active-color: var(--teal-color);
     --state-lawn_mower-error-color: var(--red-color);
-    --state-lawn_mower-mowing-color: var(--teal-color);
     --state-light-active-color: var(--amber-color);
     --state-lock-jammed-color: var(--red-color);
     --state-lock-locked-color: var(--green-color);
@@ -231,6 +233,7 @@ export const colorStyles = css`
     --state-switch-active-color: var(--amber-color);
     --state-update-active-color: var(--orange-color);
     --state-vacuum-active-color: var(--teal-color);
+    --state-vacuum-error-color: var(--red-color);
     --state-valve-active-color: var(--blue-color);
     --state-sensor-battery-high-color: var(--green-color);
     --state-sensor-battery-low-color: var(--red-color);
@@ -266,11 +269,6 @@ export const colorStyles = css`
     --sidebar-selected-text-color: var(--primary-color);
     --sidebar-selected-icon-color: var(--primary-color);
     --sidebar-icon-color: rgba(var(--rgb-primary-text-color), 0.6);
-    --switch-checked-color: var(--primary-color);
-    --switch-checked-button-color: var(--switch-checked-color, var(--primary-background-color));
-    --switch-checked-track-color: var(--switch-checked-color, #000000);
-    --switch-unchecked-button-color: var(--switch-unchecked-color, var(--primary-background-color));
-    --switch-unchecked-track-color: var(--switch-unchecked-color, #000000);
     --slider-color: var(--primary-color);
     --slider-secondary-color: var(--light-primary-color);
     --slider-track-color: var(--scrollbar-thumb-color);
@@ -311,8 +309,6 @@ export const colorStyles = css`
     --mdc-dialog-scroll-divider-color: var(--divider-color);
     --mdc-dialog-heading-ink-color: var(--primary-text-color);
     --mdc-dialog-content-ink-color: var(--primary-text-color);
-    --mdc-top-app-bar-fixed-box-shadow: var(--bar-box-shadow);
-
     --mdc-text-field-idle-line-color: var(--input-idle-line-color);
     --mdc-text-field-hover-line-color: var(--input-hover-line-color);
     --mdc-text-field-disabled-line-color: var(--input-disabled-line-color);
@@ -352,8 +348,6 @@ export const darkColorStyles = css`
     --primary-text-color: #e1e1e1;
     --secondary-text-color: #9b9b9b;
     --disabled-text-color: #6f6f6f;
-    --switch-unchecked-button-color: #999999;
-    --switch-unchecked-track-color: #9b9b9b;
     --divider-color: rgba(225, 225, 225, 0.12);
     --outline-color: rgba(225, 225, 225, 0.12);
     --outline-hover-color: rgba(225, 225, 225, 0.24);

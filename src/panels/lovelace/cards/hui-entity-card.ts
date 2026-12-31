@@ -1,33 +1,51 @@
-import type { HassEntity } from "home-assistant-js-websocket";
-import type { CSSResultGroup, PropertyValues } from "lit";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
+import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { ifDefined } from "lit/directives/if-defined";
 import { styleMap } from "lit/directives/style-map";
+import { computeCssColor } from "../../../common/color/compute-color";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
+import { fireEvent } from "../../../common/dom/fire_event";
 import { stopPropagation } from "../../../common/dom/stop_propagation";
+import { computeEntityUnitDisplay } from "../../../common/entity/compute_entity_unit_display";
 import { computeStateDomain } from "../../../common/entity/compute_state_domain";
+import { stateActive } from "../../../common/entity/state_active";
+import {
+  unitPosition,
+  valueFromParts,
+} from "../../../common/entity/value_parts";
 import {
   stateColorBrightness,
   stateColorCss,
 } from "../../../common/entity/state_color";
 import { isValidEntityId } from "../../../common/entity/valid_entity_id";
 import { iconColorCSS } from "../../../common/style/icon_color_css";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-attribute-value";
 import "../../../components/ha-card";
 import "../../../components/ha-icon";
 import { CLIMATE_HVAC_ACTION_TO_MODE } from "../../../data/climate";
-import { isUnavailableState } from "../../../data/entity/entity";
+import {
+  configContext,
+  formattersContext,
+  uiContext,
+} from "../../../data/context";
+import { hasCustomType } from "../../../data/lovelace_custom_cards";
+import { LegacyHassStatesController } from "../../../state/legacy-hass-states";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import { actionHandler } from "../common/directives/action-handler-directive";
-import { handleAction } from "../common/handle-action";
-import { hasAction, hasAnyAction } from "../common/has-action";
-import type { HomeAssistant } from "../../../types";
+import type { Themes } from "../../../data/ws-themes";
+import type { HomeAssistant, HomeAssistantFormatters } from "../../../types";
 import { computeCardSize } from "../common/compute-card-size";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
+import { actionHandler } from "../common/directives/action-handler-directive";
 import { findEntities } from "../common/find-entities";
-import { hasConfigOrEntityChanged } from "../common/has-changed";
+import { hasAction, hasAnyAction } from "../common/has-action";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import { createHeaderFooterElement } from "../create-element/create-header-footer-element";
 import type {
@@ -65,17 +83,78 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
       .default;
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    this._forwardFooterHass();
+  }
 
   @property() public layout?: string;
 
   @state() private _config?: EntityCardConfig;
 
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes!: Themes;
+
   private _footerElement?: HuiErrorCard | LovelaceHeaderFooter;
 
-  private _getStateColor(stateObj: HassEntity, config: EntityCardConfig) {
+  private _legacyHassStates = new LegacyHassStatesController(this, {
+    getHass: () => this._hass,
+    onHass: (hass) => {
+      if (this._footerElement && "hass" in this._footerElement) {
+        this._footerElement.hass = hass;
+      }
+    },
+  });
+
+  private _footerHass(hass = this._hass) {
+    return hass ? this._legacyHassStates.apply(hass) : hass;
+  }
+
+  private _forwardFooterHass() {
+    if (this._hass && this._footerElement && "hass" in this._footerElement) {
+      this._footerElement.hass = this._footerHass();
+    }
+  }
+
+  protected _getStateColor(
+    stateObj: HassEntityState,
+    config: EntityCardConfig
+  ) {
     const domain = stateObj ? computeStateDomain(stateObj) : undefined;
-    return config && (config.state_color ?? domain === "light");
+    return (
+      config &&
+      (Boolean(config.color) || (config.state_color ?? domain === "light"))
+    );
   }
 
   public setConfig(config: EntityCardConfig): void {
@@ -88,8 +167,22 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
 
     this._config = config;
 
+    this._legacyHassStates.setActive(hasCustomType([this._config.footer]));
     if (this._config.footer) {
-      this._footerElement = createHeaderFooterElement(this._config.footer);
+      const footerElement = createHeaderFooterElement(this._config.footer);
+      // A lazy loaded footer has no `hass` accessor before it is upgraded,
+      // so `_forwardFooterHass` skips it until then
+      footerElement.addEventListener(
+        "ll-upgrade",
+        () => {
+          if (this._hass && "hass" in footerElement) {
+            footerElement.hass = this._footerHass();
+          }
+        },
+        { once: true }
+      );
+      this._footerElement = footerElement;
+      this._forwardFooterHass();
     } else if (this._footerElement) {
       this._footerElement = undefined;
     }
@@ -105,54 +198,38 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
   }
 
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._formatters) {
       return nothing;
     }
 
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
     const domain = computeStateDomain(stateObj);
-    const stateParts = this.hass.formatEntityStateToParts(stateObj);
-
-    let unit;
-    if (
-      !isUnavailableState(stateObj.state) &&
-      (this._config.attribute ||
-        stateObj.attributes.device_class !== "duration")
-    ) {
-      unit = this._config.unit;
-      if (!unit) {
-        if (!this._config.attribute) {
-          unit = stateParts.find((part) => part.type === "unit")?.value;
-        } else {
-          const parts = this.hass.formatEntityAttributeValueToParts(
-            stateObj,
-            this._config.attribute
-          );
-          unit = parts.find((part) => part.type === "unit")?.value;
-        }
-      }
-    }
-
-    const indexUnit = stateParts.findIndex((part) => part.type === "unit");
-    const indexValue = stateParts.findIndex((part) => part.type === "value");
-    const reversedOrder = indexUnit !== -1 && indexUnit < indexValue;
-
-    const name = computeLovelaceEntityName(
-      this.hass,
+    const customUnit = this._config.unit;
+    const unit = computeEntityUnitDisplay(
+      this._formatters,
       stateObj,
-      this._config.name
+      this._config
     );
+    const stateParts = this._formatters.formatEntityStateToParts(stateObj);
+    // The unit is styled separately, so place it before or after the value
+    // following the locale's native order. A custom unit always trails.
+    const unitFirst = !customUnit && unitPosition(stateParts) === "before";
+
+    const name = this._formatters.formatEntityName(stateObj, this._config.name);
 
     const colored = stateObj && this._getStateColor(stateObj, this._config);
+    const color = colored
+      ? this._computeColor(stateObj, this._config.color)
+      : undefined;
 
     const fixedFooter =
       this.layout === "grid" && this._footerElement !== undefined;
@@ -168,6 +245,7 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
           "with-fixed-footer": fixedFooter,
           action: hasAnyAction(this._config),
         })}
+        style=${styleMap({ "--state-color": color })}
         @action=${this._handleAction}
         .actionHandler=${actionHandler({
           hasHold: hasAction(this._config.hold_action),
@@ -180,11 +258,10 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
             <ha-state-icon
               .icon=${this._config.icon}
               .stateObj=${stateObj}
-              .hass=${this.hass}
               data-domain=${ifDefined(domain)}
               data-state=${stateObj.state}
               style=${styleMap({
-                color: colored ? this._computeColor(stateObj) : undefined,
+                color,
                 filter: colored ? stateColorBrightness(stateObj) : undefined,
                 height: this._config.icon_height
                   ? this._config.icon_height
@@ -194,34 +271,33 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
           </div>
         </div>
         <div class="info">
-          <span
-            class=${classMap({
-              value: true,
-              "first-part": !reversedOrder,
-            })}
-            >${"attribute" in this._config
-              ? stateObj.attributes[this._config.attribute!] !== undefined
-                ? html`<ha-attribute-value
-                    hide-unit
-                    .hass=${this.hass}
-                    .stateObj=${stateObj}
-                    .attribute=${this._config.attribute!}
-                  >
-                  </ha-attribute-value>`
-                : this.hass.localize("state.default.unknown")
-              : stateParts.find((part) => part.type === "value")?.value}</span
-          >${unit
-            ? html`<span
-                class=${classMap({
-                  measurement: true,
-                  "first-part": reversedOrder,
-                })}
-                >${unit}</span
-              >`
-            : nothing}
+          ${
+            "attribute" in this._config
+              ? this._renderValueWithUnit(
+                  stateObj.attributes[this._config.attribute!] !== undefined
+                    ? html`<ha-attribute-value
+                        hide-unit
+                        .stateObj=${stateObj}
+                        .attribute=${this._config.attribute!}
+                      ></ha-attribute-value>`
+                    : this._localize("state.default.unknown"),
+                  unit,
+                  false
+                )
+              : this._renderValueWithUnit(
+                  valueFromParts(stateParts),
+                  unit,
+                  unitFirst
+                )
+          }
         </div>
         <div
           class="footer"
+          style=${styleMap({
+            "--accent-color":
+              this._config.color && color ? "var(--state-color)" : undefined,
+          })}
+          @touchstart=${stopPropagation}
           @touchcancel=${stopPropagation}
           @touchend=${stopPropagation}
           @keydown=${stopPropagation}
@@ -234,7 +310,31 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
     `;
   }
 
-  private _computeColor(stateObj: HassEntity): string | undefined {
+  private _renderValueWithUnit(
+    value: TemplateResult | string,
+    unit: string,
+    unitFirst: boolean
+  ) {
+    return html`<span
+        class=${classMap({ value: true, "first-part": !unitFirst })}
+        >${value}</span
+      >${
+        unit
+          ? html`<span
+              class=${classMap({ measurement: true, "first-part": unitFirst })}
+              >${unit}</span
+            >`
+          : nothing
+      }`;
+  }
+
+  protected _computeColor(
+    stateObj: HassEntityState,
+    color?: string
+  ): string | undefined {
+    if (color && color !== "state") {
+      return stateActive(stateObj) ? computeCssColor(color) : undefined;
+    }
     if (stateObj.attributes.hvac_action) {
       const hvacAction = stateObj.attributes.hvac_action;
       if (hvacAction in CLIMATE_HVAC_ACTION_TO_MODE) {
@@ -252,38 +352,28 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
     return undefined;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    // Side Effect used to update footer hass while keeping optimizations
-    if (this._footerElement) {
-      this._footerElement.hass = this.hass;
-    }
-
-    return hasConfigOrEntityChanged(this, changedProps);
-  }
-
   protected updated(changedProps: PropertyValues) {
     super.updated(changedProps);
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._themes) {
       return;
     }
 
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
     const oldConfig = changedProps.get("_config") as
-      | EntityCardConfig
-      | undefined;
+      EntityCardConfig | undefined;
 
     if (
-      !oldHass ||
-      !oldConfig ||
-      oldHass.themes !== this.hass.themes ||
-      oldConfig.theme !== this._config.theme
+      changedProps.has("_themes") ||
+      (changedProps.has("_config") && oldConfig?.theme !== this._config.theme)
     ) {
-      applyThemesOnElement(this, this.hass.themes, this._config!.theme);
+      applyThemesOnElement(this, this._themes, this._config.theme);
     }
   }
 
   private _handleAction(ev: ActionHandlerEvent) {
-    handleAction(this, this.hass!, this._config!, ev.detail.action!);
+    fireEvent(this, "hass-action", {
+      config: this._config!,
+      action: ev.detail.action!,
+    });
   }
 
   public getGridOptions(): LovelaceGridOptions {
@@ -305,6 +395,16 @@ export class HuiEntityCard extends LitElement implements LovelaceCard {
           flex-direction: column;
           justify-content: space-between;
           outline: none;
+          transition:
+            box-shadow 180ms ease-in-out,
+            border-color 180ms ease-in-out;
+        }
+
+        ha-card:focus-visible {
+          --shadow-default: var(--ha-card-box-shadow, 0 0 0 0 transparent);
+          --shadow-focus: 0 0 0 1px var(--state-color, var(--state-icon-color));
+          border-color: var(--state-color, var(--state-icon-color));
+          box-shadow: var(--shadow-default), var(--shadow-focus);
         }
 
         ha-card.action {

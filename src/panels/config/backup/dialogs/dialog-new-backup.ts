@@ -1,21 +1,22 @@
 import { mdiCalendarSync, mdiGestureTap } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
-import "../../../../components/ha-icon-next";
-import "../../../../components/ha-md-list";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-dialog";
-import "../../../../components/ha-md-list-item";
+import "../../../../components/ha-icon-next";
 import "../../../../components/ha-svg-icon";
+import "../../../../components/item/ha-list-item-button";
+import "../../../../components/list/ha-list-base";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
 import type { NewBackupDialogParams } from "./show-dialog-new-backup";
 
 @customElement("ha-dialog-new-backup")
 class DialogNewBackup extends LitElement implements HassDialog {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _opened = false;
 
@@ -46,54 +47,52 @@ class DialogNewBackup extends LitElement implements HassDialog {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._opened}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           "ui.panel.config.backup.dialogs.new.title"
         )}
         @closed=${this._dialogClosed}
       >
-        <ha-md-list
+        <ha-list-base
           innerRole="listbox"
           itemRoles="option"
-          .innerAriaLabel=${this.hass.localize(
+          .innerAriaLabel=${this._localize(
             "ui.panel.config.backup.dialogs.new.options"
           )}
           rootTabbable
         >
-          <ha-md-list-item
+          <ha-list-item-button
             @click=${this._automatic}
-            type="button"
             .disabled=${!this._params.config.create_backup.password}
           >
             <ha-svg-icon slot="start" .path=${mdiCalendarSync}></ha-svg-icon>
             <span slot="headline">
-              ${this.hass.localize(
+              ${this._localize(
                 "ui.panel.config.backup.dialogs.new.automatic.title"
               )}
             </span>
             <span slot="supporting-text">
-              ${this.hass.localize(
+              ${this._localize(
                 "ui.panel.config.backup.dialogs.new.automatic.description"
               )}
             </span>
             <ha-icon-next slot="end"></ha-icon-next>
-          </ha-md-list-item>
-          <ha-md-list-item @click=${this._manual} type="button">
+          </ha-list-item-button>
+          <ha-list-item-button @click=${this._manual}>
             <ha-svg-icon slot="start" .path=${mdiGestureTap}></ha-svg-icon>
             <span slot="headline">
-              ${this.hass.localize(
+              ${this._localize(
                 "ui.panel.config.backup.dialogs.new.manual.title"
               )}
             </span>
             <span slot="supporting-text">
-              ${this.hass.localize(
+              ${this._localize(
                 "ui.panel.config.backup.dialogs.new.manual.description"
               )}
             </span>
             <ha-icon-next slot="end"></ha-icon-next>
-          </ha-md-list-item>
-        </ha-md-list>
+          </ha-list-item-button>
+        </ha-list-base>
       </ha-dialog>
     `;
   }
@@ -115,10 +114,6 @@ class DialogNewBackup extends LitElement implements HassDialog {
       css`
         ha-dialog {
           --dialog-content-padding: 0;
-        }
-
-        ha-md-list {
-          background: none;
         }
         ha-icon-next {
           width: 24px;

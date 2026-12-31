@@ -1,21 +1,37 @@
 import type { RenderItemFunction } from "@lit-labs/virtualizer/virtualize";
-import { mdiChartLine, mdiHelpCircleOutline, mdiShape } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { ContextType } from "@lit/context";
+import {
+  mdiChartLine,
+  mdiHelpCircleOutline,
+  mdiPencil,
+  mdiShape,
+} from "@mdi/js";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { html, LitElement, nothing, type PropertyValues } from "lit";
-import { customElement, property, query } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { ensureArray } from "../../common/array/ensure-array";
-import { fireEvent } from "../../common/dom/fire_event";
-import { computeEntityNameList } from "../../common/entity/compute_entity_name_display";
-import { computeStateName } from "../../common/entity/compute_state_name";
-import { computeRTL } from "../../common/util/compute_rtl";
+import { consume } from "../../common/decorators/consume";
+import { type HASSDomEvent, fireEvent } from "../../common/dom/fire_event";
+import {
+  computeEntityPickerDisplay,
+  computeEntitySearchLabels,
+} from "../../common/entity/compute_entity_name_display";
+import {
+  apiContext,
+  configContext,
+  formattersContext,
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+} from "../../data/context";
 import { domainToName } from "../../data/integration";
 import {
-  getStatisticIds,
   getStatisticLabel,
   type StatisticsMetaData,
 } from "../../data/recorder";
-import type { HomeAssistant, ValueChangedEvent } from "../../types";
+import { getStatisticIds } from "../../data/recorder_statistic_ids";
+import type { HomeAssistantFormatters, ValueChangedEvent } from "../../types";
 import { documentationUrl } from "../../util/documentation-url";
 import "../ha-combo-box-item";
 import "../ha-generic-picker";
@@ -37,7 +53,7 @@ type StatisticItemType = "entity" | "external" | "no_state";
 
 interface StatisticComboBoxItem extends PickerComboBoxItem {
   statistic_id?: string;
-  stateObj?: HassEntity;
+  stateObj?: HassEntityState;
   domainName?: string;
   type?: StatisticItemType;
 }
@@ -47,15 +63,51 @@ const SEARCH_KEYS = [
   { name: "search_labels.entityName", weight: 10 },
   { name: "search_labels.friendlyName", weight: 9 },
   { name: "search_labels.deviceName", weight: 8 },
+  { name: "search_labels.parentDeviceName", weight: 6 },
   { name: "search_labels.areaName", weight: 6 },
   { name: "search_labels.domainName", weight: 4 },
   { name: "statisticId", weight: 3 },
   { name: "id", weight: 2 },
 ];
 
+export interface StatisticElementChangedEvent {
+  statisticId: string;
+}
+
+declare global {
+  interface HASSDomEvents {
+    "edit-statistics-element": StatisticElementChangedEvent;
+  }
+}
+
 @customElement("ha-statistic-picker")
 export class HaStatisticPicker extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: statesContext, subscribe: true })
+  private _states!: ContextType<typeof statesContext>;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: (formatters) => formatters?.formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: ContextType<typeof configContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   // eslint-disable-next-line lit/no-native-attributes
   @property({ type: Boolean }) public autofocus = false;
@@ -69,6 +121,10 @@ export class HaStatisticPicker extends LitElement {
   @property() public value?: string;
 
   @property() public helper?: string;
+
+  @property({ attribute: "error-message" }) public errorMessage?: string;
+
+  @property({ type: Boolean }) public invalid = false;
 
   @property() public placeholder?: string;
 
@@ -130,7 +186,13 @@ export class HaStatisticPicker extends LitElement {
 
   @query("ha-generic-picker") private _picker?: HaGenericPicker;
 
-  public willUpdate(changedProps: PropertyValues) {
+  @state() private _loadFailed = false;
+
+  private _statisticIdsRequest = 0;
+
+  @property({ attribute: "can-edit", type: Boolean }) public canEdit?: boolean;
+
+  public willUpdate(changedProps: PropertyValues<this>) {
     if (
       (!this.hasUpdated && !this.statisticIds) ||
       changedProps.has("statisticTypes")
@@ -140,13 +202,42 @@ export class HaStatisticPicker extends LitElement {
   }
 
   private async _getStatisticIds() {
-    this.statisticIds = await getStatisticIds(this.hass, this.statisticTypes);
+    // Changing the statistic types starts a new request, and only the latest
+    // one may update the picker
+    const request = ++this._statisticIdsRequest;
+    this._loadFailed = false;
+
+    let statisticIds: StatisticsMetaData[];
+    try {
+      statisticIds = await getStatisticIds(this._api, this.statisticTypes);
+    } catch {
+      if (request === this._statisticIdsRequest) {
+        this._loadFailed = true;
+      }
+
+      return;
+    }
+
+    if (request !== this._statisticIdsRequest) {
+      return;
+    }
+
+    this.statisticIds = statisticIds;
     this._picker?.requestUpdate();
+    this._valueRenderer = this._makeValueRenderer();
+  }
+
+  private _retryGetStatisticIds(ev: Event) {
+    ev.stopPropagation();
+    this._getStatisticIds();
   }
 
   private _getItems = () =>
     this._getStatisticsItems(
-      this.hass,
+      this._states,
+      this._registries,
+      this._i18n,
+      this._formatEntityName,
       this.statisticIds,
       this.includeStatisticsUnitOfMeasurement,
       this.includeUnitClass,
@@ -159,7 +250,7 @@ export class HaStatisticPicker extends LitElement {
   private _getAdditionalItems = (): StatisticComboBoxItem[] => [
     {
       id: MISSING_ID,
-      primary: this.hass.localize(
+      primary: this._i18n.localize(
         "ui.components.statistic-picker.missing_entity"
       ),
       icon_path: mdiHelpCircleOutline,
@@ -168,7 +259,10 @@ export class HaStatisticPicker extends LitElement {
 
   private _getStatisticsItems = memoizeOne(
     (
-      hass: HomeAssistant,
+      states: ContextType<typeof statesContext>,
+      registries: ContextType<typeof registriesContext>,
+      i18n: ContextType<typeof internationalizationContext>,
+      formatEntityName: HomeAssistantFormatters["formatEntityName"],
       statisticIds?: StatisticsMetaData[],
       includeStatisticsUnitOfMeasurement?: string | string[],
       includeUnitClass?: string | string[],
@@ -177,7 +271,7 @@ export class HaStatisticPicker extends LitElement {
       excludeStatistics?: string[],
       value?: string
     ): StatisticComboBoxItem[] | undefined => {
-      if (!statisticIds) {
+      if (!statisticIds || !states || !registries) {
         return undefined;
       }
 
@@ -200,7 +294,7 @@ export class HaStatisticPicker extends LitElement {
         const includeDeviceClasses: (string | null)[] =
           ensureArray(includeDeviceClass);
         statisticIds = statisticIds.filter((meta) => {
-          const stateObj = this.hass.states[meta.statistic_id];
+          const stateObj = states[meta.statistic_id];
           if (!stateObj) {
             return true;
           }
@@ -209,8 +303,6 @@ export class HaStatisticPicker extends LitElement {
           );
         });
       }
-
-      const isRTL = computeRTL(hass);
 
       const output: StatisticComboBoxItem[] = [];
 
@@ -222,12 +314,17 @@ export class HaStatisticPicker extends LitElement {
         ) {
           return;
         }
-        const stateObj = this.hass.states[meta.statistic_id];
+        const stateObj = states[meta.statistic_id];
 
         if (!stateObj) {
           if (!entitiesOnly) {
             const id = meta.statistic_id;
-            const label = getStatisticLabel(this.hass, meta.statistic_id, meta);
+            const label = getStatisticLabel(
+              states,
+              formatEntityName,
+              meta.statistic_id,
+              meta
+            );
             const type =
               meta.statistic_id.includes(":") &&
               !meta.statistic_id.includes(".")
@@ -239,7 +336,7 @@ export class HaStatisticPicker extends LitElement {
               output.push({
                 id,
                 primary: label,
-                secondary: this.hass.localize(
+                secondary: i18n.localize(
                   "ui.components.statistic-picker.no_state"
                 ),
                 type,
@@ -248,7 +345,7 @@ export class HaStatisticPicker extends LitElement {
               });
             } else if (type === "external") {
               const domain = id.split(":")[0];
-              const domainName = domainToName(this.hass.localize, domain);
+              const domainName = domainToName(i18n.localize, domain);
               output.push({
                 id,
                 statistic_id: id,
@@ -265,21 +362,18 @@ export class HaStatisticPicker extends LitElement {
         }
         const id = meta.statistic_id;
 
-        const friendlyName = computeStateName(stateObj); // Keep this for search
-
-        const [entityName, deviceName, areaName] = computeEntityNameList(
-          stateObj,
-          [{ type: "entity" }, { type: "device" }, { type: "area" }],
-          hass.entities,
-          hass.devices,
-          hass.areas,
-          hass.floors
+        const { primary, secondary } = computeEntityPickerDisplay(
+          {
+            entities: registries.entities,
+            devices: registries.devices,
+            areas: registries.areas,
+            floors: registries.floors,
+            language: i18n.language,
+            translationMetadata: i18n.translationMetadata,
+          },
+          stateObj
         );
-
-        const primary = entityName || deviceName || id;
-        const secondary = [areaName, entityName ? deviceName : undefined]
-          .filter(Boolean)
-          .join(isRTL ? " ◂ " : " ▸ ");
+        const searchLabels = computeEntitySearchLabels(stateObj, registries);
 
         const sortingPrefix = `${TYPE_ORDER.indexOf("entity")}`;
         output.push({
@@ -289,13 +383,12 @@ export class HaStatisticPicker extends LitElement {
           secondary,
           stateObj: stateObj,
           type: "entity",
-          sorting_label: [sortingPrefix, deviceName, entityName].join("_"),
-          search_labels: {
-            entityName: entityName || null,
-            deviceName: deviceName || null,
-            areaName: areaName || null,
-            friendlyName,
-          },
+          sorting_label: [
+            sortingPrefix,
+            searchLabels.deviceName,
+            searchLabels.entityName,
+          ].join("_"),
+          search_labels: searchLabels,
         });
       });
 
@@ -314,52 +407,77 @@ export class HaStatisticPicker extends LitElement {
     }
   );
 
-  private _valueRenderer: PickerValueRenderer = (value) => {
+  private _renderValue(value: string) {
     const statisticId = value;
 
     const item = this._computeItem(statisticId);
 
     return html`
-      ${item.stateObj
-        ? html`
-            <state-badge
-              .hass=${this.hass}
-              .stateObj=${item.stateObj}
-              slot="start"
-            ></state-badge>
-          `
-        : item.icon_path
+      ${
+        item.stateObj
           ? html`
-              <ha-svg-icon slot="start" .path=${item.icon_path}></ha-svg-icon>
+              <state-badge
+                .stateObj=${item.stateObj}
+                slot="start"
+              ></state-badge>
             `
-          : nothing}
+          : item.icon_path
+            ? html`
+                <ha-svg-icon slot="start" .path=${item.icon_path}></ha-svg-icon>
+              `
+            : nothing
+      }
       <span slot="headline">${item.primary}</span>
-      ${item.secondary
-        ? html`<span slot="supporting-text">${item.secondary}</span>`
-        : nothing}
+      ${
+        item.secondary
+          ? html`<span slot="supporting-text">${item.secondary}</span>`
+          : nothing
+      }
+      ${
+        this.canEdit
+          ? html`<ha-icon-button
+              slot="end"
+              .value=${statisticId}
+              .label=${this._i18n.localize("ui.common.edit")}
+              .path=${mdiPencil}
+              @click=${this._editItem}
+            ></ha-icon-button>`
+          : nothing
+      }
     `;
-  };
+  }
+
+  private _makeValueRenderer(): PickerValueRenderer {
+    return (value) => this._renderValue(value);
+  }
+
+  private _valueRenderer: PickerValueRenderer = this._makeValueRenderer();
+
+  private _editItem(ev: HASSDomEvent<StatisticElementChangedEvent>) {
+    ev.stopPropagation();
+    const statisticId = (ev.currentTarget as any).value;
+    fireEvent(this, "edit-statistics-element", { statisticId });
+  }
 
   private _computeItem(statisticId: string): StatisticComboBoxItem {
-    const stateObj = this.hass.states[statisticId];
+    const stateObj = this._states?.[statisticId];
 
-    if (stateObj) {
-      const [entityName, deviceName, areaName] = computeEntityNameList(
-        stateObj,
-        [{ type: "entity" }, { type: "device" }, { type: "area" }],
-        this.hass.entities,
-        this.hass.devices,
-        this.hass.areas,
-        this.hass.floors
+    if (stateObj && this._registries) {
+      const { primary, secondary } = computeEntityPickerDisplay(
+        {
+          entities: this._registries.entities,
+          devices: this._registries.devices,
+          areas: this._registries.areas,
+          floors: this._registries.floors,
+          language: this._i18n.language,
+          translationMetadata: this._i18n.translationMetadata,
+        },
+        stateObj
       );
-
-      const isRTL = computeRTL(this.hass);
-
-      const primary = entityName || deviceName || statisticId;
-      const secondary = [areaName, entityName ? deviceName : undefined]
-        .filter(Boolean)
-        .join(isRTL ? " ◂ " : " ▸ ");
-      const friendlyName = computeStateName(stateObj); // Keep this for search
+      const searchLabels = computeEntitySearchLabels(
+        stateObj,
+        this._registries
+      );
 
       const sortingPrefix = `${TYPE_ORDER.indexOf("entity")}`;
       return {
@@ -369,14 +487,12 @@ export class HaStatisticPicker extends LitElement {
         secondary,
         stateObj: stateObj,
         type: "entity",
-        sorting_label: [sortingPrefix, deviceName, entityName].join("_"),
-        search_labels: {
-          entityName: entityName || null,
-          deviceName: deviceName || null,
-          areaName: areaName || null,
-          friendlyName,
-          statisticId,
-        },
+        sorting_label: [
+          sortingPrefix,
+          searchLabels.deviceName,
+          searchLabels.entityName,
+        ].join("_"),
+        search_labels: { ...searchLabels, statisticId },
       };
     }
 
@@ -392,9 +508,14 @@ export class HaStatisticPicker extends LitElement {
 
       if (type === "external") {
         const sortingPrefix = `${TYPE_ORDER.indexOf("external")}`;
-        const label = getStatisticLabel(this.hass, statisticId, statistic);
+        const label = getStatisticLabel(
+          this._states ?? {},
+          this._formatEntityName,
+          statisticId,
+          statistic
+        );
         const domain = statisticId.split(":")[0];
-        const domainName = domainToName(this.hass.localize, domain);
+        const domainName = domainToName(this._i18n.localize, domain);
 
         return {
           id: statisticId,
@@ -410,12 +531,17 @@ export class HaStatisticPicker extends LitElement {
     }
 
     const sortingPrefix = `${TYPE_ORDER.indexOf("external")}`;
-    const label = getStatisticLabel(this.hass, statisticId, statistic);
+    const label = getStatisticLabel(
+      this._states ?? {},
+      this._formatEntityName,
+      statisticId,
+      statistic
+    );
 
     return {
       id: statisticId,
       primary: label,
-      secondary: this.hass.localize("ui.components.statistic-picker.no_state"),
+      secondary: this._i18n.localize("ui.components.statistic-picker.no_state"),
       type: "no_state",
       sorting_label: [sortingPrefix, label].join("_"),
       search_labels: { label, statisticId },
@@ -427,35 +553,40 @@ export class HaStatisticPicker extends LitElement {
     item,
     index
   ) => {
-    const showEntityId = this.hass.userData?.showEntityIdPicker;
+    const showEntityId = this._config?.userData?.showEntityIdPicker;
     return html`
-      <ha-combo-box-item type="button" compact .borderTop=${index !== 0}>
-        ${item.icon_path
-          ? html`
-              <ha-svg-icon
-                style="margin: 0 4px"
-                slot="start"
-                .path=${item.icon_path}
-              ></ha-svg-icon>
-            `
-          : item.stateObj
+      <ha-combo-box-item .borderTop=${index !== 0}>
+        ${
+          item.icon_path
             ? html`
-                <state-badge
+                <ha-svg-icon
+                  style="margin: 0 4px"
                   slot="start"
-                  .stateObj=${item.stateObj}
-                  .hass=${this.hass}
-                ></state-badge>
+                  .path=${item.icon_path}
+                ></ha-svg-icon>
               `
-            : nothing}
+            : item.stateObj
+              ? html`
+                  <state-badge
+                    slot="start"
+                    .stateObj=${item.stateObj}
+                  ></state-badge>
+                `
+              : nothing
+        }
         <span slot="headline">${item.primary} </span>
-        ${item.secondary
-          ? html`<span slot="supporting-text">${item.secondary}</span>`
-          : nothing}
-        ${item.statistic_id && showEntityId
-          ? html`<span slot="supporting-text" class="code">
-              ${item.statistic_id}
-            </span>`
-          : nothing}
+        ${
+          item.secondary
+            ? html`<span slot="supporting-text">${item.secondary}</span>`
+            : nothing
+        }
+        ${
+          item.statistic_id && showEntityId
+            ? html`<span slot="supporting-text" class="code">
+                ${item.statistic_id}
+              </span>`
+            : nothing
+        }
       </ha-combo-box-item>
     `;
   };
@@ -463,34 +594,43 @@ export class HaStatisticPicker extends LitElement {
   protected render() {
     const placeholder =
       this.placeholder ??
-      this.hass.localize("ui.components.statistic-picker.placeholder");
+      this._i18n.localize("ui.components.statistic-picker.placeholder");
 
     return html`
       <ha-generic-picker
-        .hass=${this.hass}
         .autofocus=${this.autofocus}
         .allowCustomValue=${this.allowCustomEntity}
         .disabled=${this.disabled}
+        .required=${this.required}
+        .invalid=${this.invalid}
+        .errorMessage=${this.errorMessage}
         .label=${this.label}
         use-top-label
         .placeholder=${placeholder}
         .value=${this.value}
         .notFoundLabel=${this._notFoundLabel}
-        .emptyLabel=${this.hass.localize(
+        .emptyLabel=${this._i18n.localize(
           "ui.components.statistic-picker.no_statistics"
         )}
         .rowRenderer=${this._rowRenderer}
         .getItems=${this._getItems}
         .getAdditionalItems=${this._getAdditionalItems}
+        .loading=${!this._loadFailed && this.statisticIds === undefined}
+        .loadError=${
+          this._loadFailed
+            ? this._i18n.localize("ui.components.statistic-picker.load_failed")
+            : undefined
+        }
         .hideClearIcon=${this.hideClearIcon}
         .searchFn=${this._searchFn}
         .valueRenderer=${this._valueRenderer}
         .helper=${this.helper}
         .searchKeys=${SEARCH_KEYS}
-        .unknownItemText=${this.hass.localize(
+        .unknownItemText=${this._i18n.localize(
           "ui.components.statistic-picker.unknown"
         )}
         @value-changed=${this._valueChanged}
+        @picker-retry=${this._retryGetStatisticIds}
       >
       </ha-generic-picker>
     `;
@@ -520,7 +660,7 @@ export class HaStatisticPicker extends LitElement {
 
     if (value === MISSING_ID) {
       window.open(
-        documentationUrl(this.hass, this.helpMissingEntityUrl),
+        documentationUrl(this._config, this.helpMissingEntityUrl),
         "_blank"
       );
       return;
@@ -536,7 +676,7 @@ export class HaStatisticPicker extends LitElement {
   }
 
   private _notFoundLabel = (search: string) =>
-    this.hass.localize("ui.components.statistic-picker.no_match", {
+    this._i18n.localize("ui.components.statistic-picker.no_match", {
       term: html`<b>‘${search}’</b>`,
     });
 }

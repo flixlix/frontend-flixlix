@@ -1,20 +1,31 @@
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { CSSResultGroup } from "lit";
+import type { Connection, UnsubscribeFunc } from "home-assistant-js-websocket";
+import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-card";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/list/ha-list-base";
+import { connectionContext } from "../../../../../data/context";
 import type { ZWaveJSControllerStatisticsUpdatedMessage } from "../../../../../data/zwave_js";
 import { subscribeZwaveControllerStatistics } from "../../../../../data/zwave_js";
 import "../../../../../layouts/hass-subpage";
-import { SubscribeMixin } from "../../../../../mixins/subscribe-mixin";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../../../types";
+import type { Route } from "../../../../../types";
 
 @customElement("zwave_js-controller-statistics")
-class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class ZWaveJSControllerStatistics extends LitElement {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: (value) => value?.connection,
+  })
+  private _connection?: Connection;
 
   @property({ attribute: false }) public route!: Route;
 
@@ -27,19 +38,56 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
   @state()
   private _statistics?: ZWaveJSControllerStatisticsUpdatedMessage;
 
-  public hassSubscribe(): (UnsubscribeFunc | Promise<UnsubscribeFunc>)[] {
-    return [
-      subscribeZwaveControllerStatistics(
-        this.hass,
-        this.configEntryId,
-        (message) => {
-          if (!this.hasUpdated) {
-            return;
-          }
-          this._statistics = message;
-        }
-      ),
-    ];
+  private _unsubStatistics?: Promise<UnsubscribeFunc>;
+
+  private _subscribedTo?: [Connection, string];
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    if (this.hasUpdated) {
+      this._subscribe();
+    }
+  }
+
+  public disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this._unsubscribe();
+  }
+
+  protected updated(changedProps: PropertyValues): void {
+    super.updated(changedProps);
+    if (changedProps.has("_connection") || changedProps.has("configEntryId")) {
+      this._subscribe();
+    }
+  }
+
+  private _subscribe(): void {
+    const connection = this._connection;
+    const entryId = this.configEntryId;
+    if (
+      this._subscribedTo?.[0] === connection &&
+      this._subscribedTo?.[1] === entryId
+    ) {
+      return;
+    }
+    this._unsubscribe();
+    if (!connection || !entryId || !this.isConnected) {
+      return;
+    }
+    this._subscribedTo = [connection, entryId];
+    this._unsubStatistics = subscribeZwaveControllerStatistics(
+      connection,
+      entryId,
+      (message) => {
+        this._statistics = message;
+      }
+    );
+  }
+
+  private _unsubscribe(): void {
+    this._unsubStatistics?.then((unsub) => unsub());
+    this._unsubStatistics = undefined;
+    this._subscribedTo = undefined;
   }
 
   protected render() {
@@ -49,17 +97,17 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
 
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
-        .header=${this.hass.localize(
+        .header=${this._localize(
           "ui.panel.config.zwave_js.navigation.statistics"
         )}
-        back-path="/config/zwave_js/dashboard?config_entry=${this
-          .configEntryId}"
+        back-path="/config/zwave_js/dashboard?config_entry=${
+          this.configEntryId
+        }"
       >
         <div class="container">
           <ha-card>
-            <ha-md-list>
+            <ha-list-base>
               ${this._renderStat("messages_tx")}
               ${this._renderStat("messages_rx")}
               ${this._renderStat("messages_dropped_tx")}
@@ -68,7 +116,7 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
               ${this._renderStat("timeout_ack")}
               ${this._renderStat("timeout_response")}
               ${this._renderStat("timeout_callback")}
-            </ha-md-list>
+            </ha-list-base>
           </ha-card>
         </div>
       </hass-subpage>
@@ -77,19 +125,19 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
 
   private _renderStat(key: string) {
     return html`
-      <ha-md-list-item>
+      <ha-list-item-base wrap-headline wrap-supporting-text>
         <span slot="headline">
-          ${this.hass.localize(
+          ${this._localize(
             `ui.panel.config.zwave_js.dashboard.statistics.${key}.label`
           )}
         </span>
         <span slot="supporting-text">
-          ${this.hass.localize(
+          ${this._localize(
             `ui.panel.config.zwave_js.dashboard.statistics.${key}.tooltip`
           )}
         </span>
         <span slot="end">${this._statistics?.[key] ?? 0}</span>
-      </ha-md-list-item>
+      </ha-list-item-base>
     `;
   }
 
@@ -100,16 +148,7 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
         ha-card {
           margin: auto;
           margin-top: var(--ha-space-4);
-          max-width: 600px;
-        }
-
-        ha-md-list {
-          background: none;
-          padding: 0;
-        }
-
-        ha-md-list-item {
-          --md-item-overflow: visible;
+          max-width: var(--ha-content-width-narrow);
         }
 
         span[slot="end"] {
@@ -118,7 +157,7 @@ class ZWaveJSControllerStatistics extends SubscribeMixin(LitElement) {
         }
 
         .container {
-          padding: var(--ha-space-2) var(--ha-space-4) var(--ha-space-4);
+          padding: var(--ha-space-2) var(--ha-content-gutter) var(--ha-space-4);
         }
       `,
     ];

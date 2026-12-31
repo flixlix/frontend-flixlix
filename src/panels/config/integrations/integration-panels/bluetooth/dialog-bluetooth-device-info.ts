@@ -1,18 +1,20 @@
-import type { TemplateResult } from "lit";
-import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import type { CSSResultGroup, TemplateResult } from "lit";
+import { css, html, LitElement, nothing } from "lit";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
+import { navigate } from "../../../../../common/navigate";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import { copyToClipboard } from "../../../../../common/util/copy-clipboard";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-dialog-footer";
 import "../../../../../components/ha-dialog";
-import type { HomeAssistant } from "../../../../../types";
 import { showToast } from "../../../../../util/toast";
 import type { BluetoothDeviceInfoDialogParams } from "./show-dialog-bluetooth-device-info";
 
 @customElement("dialog-bluetooth-device-info")
 class DialogBluetoothDeviceInfo extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _params?: BluetoothDeviceInfoDialogParams;
 
@@ -46,8 +48,16 @@ class DialogBluetoothDeviceInfo extends LitElement {
 
     await copyToClipboard(JSON.stringify(this._params!.entry));
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._localize("ui.common.copied_clipboard"),
     });
+  }
+
+  private _openDevice(): void {
+    if (!this._params?.deviceId) {
+      return;
+    }
+    navigate(`/config/devices/device/${this._params.deviceId}`);
+    this.closeDialog();
   }
 
   protected render(): TemplateResult | typeof nothing {
@@ -57,29 +67,28 @@ class DialogBluetoothDeviceInfo extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           "ui.panel.config.bluetooth.device_information"
         )}
         @closed=${this._dialogClosed}
       >
         <p>
-          <b>${this.hass.localize("ui.panel.config.bluetooth.address")}</b>:
+          <b>${this._localize("ui.panel.config.bluetooth.address")}</b>:
           ${this._params.entry.address}
           <br />
-          <b>${this.hass.localize("ui.panel.config.bluetooth.name")}</b>:
+          <b>${this._localize("ui.panel.config.bluetooth.name")}</b>:
           ${this._params.entry.name}
           <br />
-          <b>${this.hass.localize("ui.panel.config.bluetooth.source")}</b>:
+          <b>${this._localize("ui.panel.config.bluetooth.source")}</b>:
           ${this._params.entry.source}
         </p>
 
         <h3>
-          ${this.hass.localize("ui.panel.config.bluetooth.advertisement_data")}
+          ${this._localize("ui.panel.config.bluetooth.advertisement_data")}
         </h3>
         <h4>
-          ${this.hass.localize("ui.panel.config.bluetooth.manufacturer_data")}
+          ${this._localize("ui.panel.config.bluetooth.manufacturer_data")}
         </h4>
         <table width="100%">
           <tbody>
@@ -94,7 +103,7 @@ class DialogBluetoothDeviceInfo extends LitElement {
           </tbody>
         </table>
 
-        <h4>${this.hass.localize("ui.panel.config.bluetooth.service_data")}</h4>
+        <h4>${this._localize("ui.panel.config.bluetooth.service_data")}</h4>
         <table width="100%">
           <tbody>
             ${Object.entries(this._params.entry.service_data).map(
@@ -108,9 +117,7 @@ class DialogBluetoothDeviceInfo extends LitElement {
           </tbody>
         </table>
 
-        <h4>
-          ${this.hass.localize("ui.panel.config.bluetooth.service_uuids")}
-        </h4>
+        <h4>${this._localize("ui.panel.config.bluetooth.service_uuids")}</h4>
         <table width="100%">
           <tbody>
             ${this._params.entry.service_uuids.map(
@@ -122,18 +129,50 @@ class DialogBluetoothDeviceInfo extends LitElement {
             )}
           </tbody>
         </table>
+
+        ${
+          this._params.entry.raw
+            ? html`
+                <h4>
+                  ${this._localize(
+                    "ui.panel.config.bluetooth.raw_advertisement"
+                  )}
+                </h4>
+                <div class="raw">
+                  ${this.showDataAsHex(this._params.entry.raw)}
+                </div>
+              `
+            : nothing
+        }
         <ha-dialog-footer slot="footer">
+          ${
+            this._params.deviceId
+              ? html`
+                  <ha-button slot="primaryAction" @click=${this._openDevice}>
+                    ${this._localize("ui.panel.config.bluetooth.open_device")}
+                  </ha-button>
+                `
+              : nothing
+          }
           <ha-button
             slot="secondaryAction"
             appearance="plain"
             @click=${this._copyToClipboard}
           >
-            ${this.hass.localize("ui.panel.config.bluetooth.copy_to_clipboard")}
+            ${this._localize("ui.panel.config.bluetooth.copy_to_clipboard")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
+
+  static readonly styles: CSSResultGroup = css`
+    .raw {
+      word-break: break-all;
+      font-family: var(--ha-font-family-code);
+      font-size: var(--ha-font-size-s);
+    }
+  `;
 }
 
 declare global {

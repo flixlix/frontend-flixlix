@@ -1,19 +1,23 @@
 import { mdiClose, mdiContentCopy, mdiDownload } from "@mdi/js";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import type { ContextType } from "@lit/context";
+import { customElement, query, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../../common/config/is_component_loaded";
+import { consume } from "../../../../common/decorators/consume";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { copyToClipboard } from "../../../../common/util/copy-clipboard";
 import "../../../../components/ha-button";
+import "../../../../components/ha-dialog";
 import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-icon-button";
 import "../../../../components/ha-icon-button-prev";
 import "../../../../components/ha-icon-next";
-import "../../../../components/ha-dialog";
-import "../../../../components/ha-md-list";
-import "../../../../components/ha-md-list-item";
 import "../../../../components/ha-svg-icon";
+import "../../../../components/item/ha-list-item-button";
+import "../../../../components/item/ha-row-item";
+import "../../../../components/list/ha-list-base";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import type {
   BackupConfig,
   BackupMutableConfig,
@@ -27,9 +31,14 @@ import {
   HASSIO_LOCAL_AGENT,
   updateBackupConfig,
 } from "../../../../data/backup";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+} from "../../../../data/context";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantApi, HomeAssistantConfig } from "../../../../types";
 import { showToast } from "../../../../util/toast";
 import "../components/config/ha-backup-config-agents";
 import "../components/config/ha-backup-config-data";
@@ -81,8 +90,20 @@ const RECOMMENDED_CONFIG: BackupConfig = {
 };
 
 @customElement("ha-dialog-backup-onboarding")
-class DialogBackupOnboarding extends LitElement implements HassDialog {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogBackupOnboarding
+  extends DirtyStateProviderMixin<BackupConfig>()(LitElement)
+  implements HassDialog
+{
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _open = false;
 
@@ -92,12 +113,24 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
 
   @state() private _config?: BackupConfig;
 
+  @query("div") private _copyContainer?: HTMLElement;
+
   public showDialog(params: BackupOnboardingDialogParams): void {
     this._params = params;
+    this._open = true;
+  }
 
-    if (this._params.config?.create_backup.password) {
+  protected willUpdate(changedProps: PropertyValues) {
+    super.willUpdate(changedProps);
+    if (changedProps.has("_params") && this._params) {
+      this._initConfig(this._params);
+    }
+  }
+
+  private _initConfig(params: BackupOnboardingDialogParams) {
+    if (params.config?.create_backup.password) {
       // onboarding wizard was started before, but not finished.
-      this._config = this._params.config;
+      this._config = params.config;
       this._step = "setup";
     } else {
       this._step = this._firstStep;
@@ -111,7 +144,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       };
     }
 
-    this._open = true;
+    this._initDirtyTracking({ type: "deep" }, this._config!);
   }
 
   public closeDialog() {
@@ -150,7 +183,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       automatic_backups_configured: done,
     };
 
-    if (isComponentLoaded(this.hass, "hassio")) {
+    if (isComponentLoaded(this._hassConfig.config, "hassio")) {
       params.create_backup!.include_folders =
         this._config.create_backup.include_folders || [];
       params.create_backup!.include_all_addons =
@@ -159,13 +192,14 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
         this._config.create_backup.include_addons || [];
     }
 
-    await updateBackupConfig(this.hass, params);
+    await updateBackupConfig(this._api.callWS, params);
   }
 
   private async _done() {
     try {
       await this._save(true);
       this._params?.submit!(true);
+      this._markDirtyStateClean();
       this.closeDialog();
     } catch (err) {
       // eslint-disable-next-line no-console
@@ -194,6 +228,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
   }
 
   protected updated(changedProps: PropertyValues) {
+    super.updated(changedProps);
     if (changedProps.has("_step") && this._step === "key") {
       this._save();
     }
@@ -209,55 +244,60 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         header-title=${this._stepTitle}
-        prevent-scrim-close
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
-        ${isFirstStep
-          ? html`
-              <ha-icon-button
-                slot="headerNavigationIcon"
-                data-dialog="close"
-                .label=${this.hass.localize("ui.common.close")}
-                .path=${mdiClose}
-              ></ha-icon-button>
-            `
-          : html`
-              <ha-icon-button-prev
-                slot="headerNavigationIcon"
-                @click=${this._previousStep}
-              ></ha-icon-button-prev>
-            `}
+        ${
+          isFirstStep
+            ? html`
+                <ha-icon-button
+                  slot="headerNavigationIcon"
+                  data-dialog="close"
+                  .label=${this._i18n.localize("ui.common.close")}
+                  .path=${mdiClose}
+                ></ha-icon-button>
+              `
+            : html`
+                <ha-icon-button-prev
+                  slot="headerNavigationIcon"
+                  @click=${this._previousStep}
+                ></ha-icon-button-prev>
+              `
+        }
         <div>${this._renderStepContent()}</div>
-        ${!FULL_DIALOG_STEPS.has(this._step)
-          ? html`
-              <ha-dialog-footer slot="footer">
-                ${isLastStep
-                  ? html`
-                      <ha-button
-                        slot="primaryAction"
-                        @click=${this._done}
-                        .disabled=${!this._isStepValid()}
-                      >
-                        ${this.hass.localize(
-                          "ui.panel.config.backup.dialogs.onboarding.save_and_create"
-                        )}
-                      </ha-button>
-                    `
-                  : html`
-                      <ha-button
-                        slot="primaryAction"
-                        @click=${this._nextStep}
-                        .disabled=${!this._isStepValid()}
-                      >
-                        ${this.hass.localize("ui.common.next")}
-                      </ha-button>
-                    `}
-              </ha-dialog-footer>
-            `
-          : nothing}
+        ${
+          !FULL_DIALOG_STEPS.has(this._step)
+            ? html`
+                <ha-dialog-footer slot="footer">
+                  ${
+                    isLastStep
+                      ? html`
+                          <ha-button
+                            slot="primaryAction"
+                            @click=${this._done}
+                            .disabled=${!this._isStepValid()}
+                          >
+                            ${this._i18n.localize(
+                              "ui.panel.config.backup.dialogs.onboarding.save_and_create"
+                            )}
+                          </ha-button>
+                        `
+                      : html`
+                          <ha-button
+                            slot="primaryAction"
+                            @click=${this._nextStep}
+                            .disabled=${!this._isStepValid()}
+                          >
+                            ${this._i18n.localize("ui.common.next")}
+                          </ha-button>
+                        `
+                  }
+                </ha-dialog-footer>
+              `
+            : nothing
+        }
       </ha-dialog>
     `;
   }
@@ -265,7 +305,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
   private get _defaultAgents(): string[] {
     const agents: string[] = [];
     // Enable local location by default
-    if (isComponentLoaded(this.hass, "hassio")) {
+    if (isComponentLoaded(this._hassConfig.config, "hassio")) {
       agents.push(HASSIO_LOCAL_AGENT);
     } else {
       agents.push(CORE_LOCAL_AGENT);
@@ -280,7 +320,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
   private _useRecommended() {
     if (!this._config?.create_backup.password) {
       // this should not happen, if there is no password set, restart the wizard
-      this.showDialog(this._params!);
+      this._initConfig(this._params!);
       return;
     }
     this._config = {
@@ -291,6 +331,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
         password: this._config.create_backup.password,
       },
     };
+    this._updateDirtyState(this._config);
     this._done();
   }
 
@@ -301,7 +342,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       case "schedule":
       case "data":
       case "locations":
-        return this.hass.localize(
+        return this._i18n.localize(
           `ui.panel.config.backup.dialogs.onboarding.${this._step}.title`
         );
       default:
@@ -340,12 +381,12 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
               alt="Casita Home Assistant logo"
             />
             <h1>
-              ${this.hass.localize(
+              ${this._i18n.localize(
                 "ui.panel.config.backup.dialogs.onboarding.welcome.title"
               )}
             </h1>
             <p class="secondary">
-              ${this.hass.localize(
+              ${this._i18n.localize(
                 "ui.panel.config.backup.dialogs.onboarding.welcome.description"
               )}
             </p>
@@ -354,7 +395,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       case "key":
         return html`
           <p>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.backup.dialogs.onboarding.key.description"
             )}
           </p>
@@ -362,75 +403,73 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
             <p>${this._config.create_backup.password}</p>
             <ha-icon-button
               .path=${mdiContentCopy}
+              .label=${this._i18n.localize("ui.common.copy")}
               @click=${this._copyKeyToClipboard}
             ></ha-icon-button>
           </div>
-          <ha-md-list>
-            <ha-md-list-item>
-              <span slot="headline">
-                ${this.hass.localize(
-                  "ui.panel.config.backup.encryption_key.download_emergency_kit"
-                )}
-              </span>
-              <span slot="supporting-text">
-                ${this.hass.localize(
-                  "ui.panel.config.backup.encryption_key.download_emergency_kit_description"
-                )}
-              </span>
-              <ha-button
-                size="small"
-                appearance="plain"
-                slot="end"
-                @click=${this._downloadKey}
-              >
-                <ha-svg-icon .path=${mdiDownload} slot="start"></ha-svg-icon>
-                ${this.hass.localize(
-                  "ui.panel.config.backup.encryption_key.download_emergency_kit_action"
-                )}
-              </ha-button>
-            </ha-md-list-item>
-          </ha-md-list>
+          <ha-row-item wrap-supporting-text>
+            <span slot="headline">
+              ${this._i18n.localize(
+                "ui.panel.config.backup.encryption_key.download_emergency_kit"
+              )}
+            </span>
+            <span slot="supporting-text">
+              ${this._i18n.localize(
+                "ui.panel.config.backup.encryption_key.download_emergency_kit_description"
+              )}
+            </span>
+            <ha-button
+              size="s"
+              appearance="plain"
+              slot="end"
+              @click=${this._downloadKey}
+            >
+              <ha-svg-icon .path=${mdiDownload} slot="start"></ha-svg-icon>
+              ${this._i18n.localize(
+                "ui.panel.config.backup.encryption_key.download_emergency_kit_action"
+              )}
+            </ha-button>
+          </ha-row-item>
         `;
       case "setup":
         return html`
-          <ha-md-list class="full">
-            <ha-md-list-item type="button" @click=${this._useRecommended}>
+          <ha-list-base class="full">
+            <ha-list-item-button @click=${this._useRecommended}>
               <span slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.backup.dialogs.onboarding.setup.recommended_heading"
                 )}
               </span>
               <span slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.backup.dialogs.onboarding.setup.recommended_description"
                 )}
               </span>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-            <ha-md-list-item type="button" @click=${this._nextStep}>
+            </ha-list-item-button>
+            <ha-list-item-button @click=${this._nextStep}>
               <span slot="headline">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.backup.dialogs.onboarding.setup.custom_heading"
                 )}
               </span>
               <span slot="supporting-text">
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.backup.dialogs.onboarding.setup.custom_description"
                 )}
               </span>
               <ha-icon-next slot="end"></ha-icon-next>
-            </ha-md-list-item>
-          </ha-md-list>
+            </ha-list-item-button>
+          </ha-list-base>
         `;
       case "schedule":
         return html`
           <p>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.backup.dialogs.onboarding.schedule.description"
             )}
           </p>
           <ha-backup-config-schedule
-            .hass=${this.hass}
             .value=${this._config}
             @value-changed=${this._scheduleChanged}
           ></ha-backup-config-schedule>
@@ -438,12 +477,11 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       case "data":
         return html`
           <p>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.backup.dialogs.onboarding.data.description"
             )}
           </p>
           <ha-backup-config-data
-            .hass=${this.hass}
             .value=${this._dataConfig(this._config)}
             @value-changed=${this._dataChanged}
             force-home-assistant
@@ -453,12 +491,11 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       case "locations":
         return html`
           <p>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.backup.dialogs.onboarding.locations.description"
             )}
           </p>
           <ha-backup-config-agents
-            .hass=${this.hass}
             .value=${this._config.create_backup.agent_ids}
             .cloudStatus=${this._params!.cloudStatus}
             @value-changed=${this._agentsConfigChanged}
@@ -473,16 +510,22 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
     if (!key) {
       return;
     }
-    downloadEmergencyKit(this.hass, key);
+    downloadEmergencyKit(
+      this._i18n.localize,
+      this._i18n.locale,
+      this._hassConfig.config,
+      this._hassConfig.auth.data.hassUrl,
+      key
+    );
   }
 
   private async _copyKeyToClipboard() {
     await copyToClipboard(
       this._config!.create_backup.password!,
-      this.renderRoot.querySelector("div")!
+      this._copyContainer!
     );
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._i18n.localize("ui.common.copied_clipboard"),
     });
   }
 
@@ -515,6 +558,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
         include_addons: data.include_addons || null,
       },
     };
+    this._updateDirtyState(this._config);
   }
 
   private _scheduleChanged(ev) {
@@ -524,6 +568,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
       schedule: value.schedule,
       retention: value.retention,
     };
+    this._updateDirtyState(this._config);
   }
 
   private _agentsConfigChanged(ev) {
@@ -535,6 +580,7 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
         agent_ids: agents,
       },
     };
+    this._updateDirtyState(this._config);
   }
 
   static get styles(): CSSResultGroup {
@@ -546,16 +592,12 @@ class DialogBackupOnboarding extends LitElement implements HassDialog {
           --dialog-content-padding: var(--ha-space-2) var(--ha-space-6);
           --ha-dialog-max-height: min(605px, 100% - 48px);
         }
-        ha-md-list {
-          background: none;
-          --md-list-item-leading-space: 0;
-          --md-list-item-trailing-space: 0;
+        ha-row-item {
+          --ha-row-item-padding-inline: 0;
         }
-        ha-md-list.full {
-          --md-list-item-leading-space: 24px;
-          --md-list-item-trailing-space: 24px;
-          margin-left: -24px;
-          margin-right: -24px;
+        ha-list-base.full {
+          --ha-row-item-padding-inline: var(--ha-space-6);
+          margin: 0 calc(-1 * var(--ha-space-6));
         }
         p {
           margin-top: 0;

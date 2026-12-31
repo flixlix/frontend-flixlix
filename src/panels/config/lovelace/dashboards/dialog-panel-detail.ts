@@ -1,7 +1,8 @@
 import { mdiDotsVertical, mdiRestart } from "@mdi/js";
 import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../common/decorators/consume";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog-footer";
@@ -12,9 +13,11 @@ import "../../../../components/ha-icon-button";
 import "../../../../components/ha-svg-icon";
 import "../../../../components/ha-dialog";
 import type { SchemaUnion } from "../../../../components/ha-form/types";
+import { internationalizationContext } from "../../../../data/context";
 import type { PanelMutableParams } from "../../../../data/panel";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantInternationalization } from "../../../../types";
 import type { PanelDetailDialogParams } from "./show-dialog-panel-detail";
 
 interface PanelDetailData {
@@ -25,8 +28,12 @@ interface PanelDetailData {
 }
 
 @customElement("dialog-panel-detail")
-export class DialogPanelDetail extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class DialogPanelDetail extends DirtyStateProviderMixin<PanelDetailData>()(
+  LitElement
+) {
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
   @state() private _params?: PanelDetailDialogParams;
 
@@ -48,6 +55,7 @@ export class DialogPanelDetail extends LitElement {
       show_in_sidebar: params.showInSidebar,
     };
     this._open = true;
+    this._initDirtyTracking({ type: "deep" }, this._data);
   }
 
   public closeDialog(): void {
@@ -69,10 +77,9 @@ export class DialogPanelDetail extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        prevent-scrim-close
-        header-title=${this.hass.localize(
+        .preventScrimClose=${this.isDirtyState}
+        header-title=${this._i18n.localize(
           "ui.panel.config.lovelace.dashboards.panel_detail.edit_panel"
         )}
         @closed=${this._dialogClosed}
@@ -80,12 +87,12 @@ export class DialogPanelDetail extends LitElement {
         <ha-dropdown slot="headerActionItems" placement="bottom-end">
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this._i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
           <ha-dropdown-item @click=${this._resetPanel}>
             <ha-svg-icon slot="icon" .path=${mdiRestart}></ha-svg-icon>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.lovelace.dashboards.panel_detail.reset_to_default"
             )}
           </ha-dropdown-item>
@@ -97,7 +104,6 @@ export class DialogPanelDetail extends LitElement {
             this._data.require_admin
           )}
           .data=${this._data}
-          .hass=${this.hass}
           .error=${this._error}
           .computeLabel=${this._computeLabel}
           .computeHelper=${this._computeHelper}
@@ -110,14 +116,14 @@ export class DialogPanelDetail extends LitElement {
             slot="secondaryAction"
             @click=${this.closeDialog}
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._i18n.localize("ui.common.cancel")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._updatePanel}
-            .disabled=${titleInvalid || this._submitting}
+            .disabled=${titleInvalid || this._submitting || !this.isDirtyState}
           >
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.lovelace.dashboards.detail.update"
             )}
           </ha-button>
@@ -156,7 +162,7 @@ export class DialogPanelDetail extends LitElement {
   private _computeLabel = (
     entry: SchemaUnion<ReturnType<typeof this._schema>>
   ): string =>
-    this.hass.localize(
+    this._i18n.localize(
       `ui.panel.config.lovelace.dashboards.panel_detail.${entry.name}`
     );
 
@@ -164,7 +170,7 @@ export class DialogPanelDetail extends LitElement {
     entry: SchemaUnion<ReturnType<typeof this._schema>>
   ): string =>
     entry.name === "require_admin" && entry.disabled
-      ? this.hass.localize(
+      ? this._i18n.localize(
           "ui.panel.config.lovelace.dashboards.panel_detail.require_admin_helper"
         )
       : "";
@@ -172,12 +178,13 @@ export class DialogPanelDetail extends LitElement {
   private _valueChanged(ev: CustomEvent) {
     this._error = undefined;
     this._data = ev.detail.value;
+    this._updateDirtyState(this._data!);
   }
 
   private async _handleError(err: any) {
     let localizedErrorMessage: string | undefined;
     if (err?.translation_domain && err?.translation_key) {
-      const localize = await this.hass.loadBackendTranslation(
+      const localize = await this._i18n.loadBackendTranslation(
         "exceptions",
         err.translation_domain
       );
@@ -229,6 +236,7 @@ export class DialogPanelDetail extends LitElement {
       if (Object.keys(updates).length > 0) {
         await this._params!.updatePanel(updates);
       }
+      this._markDirtyStateClean();
       this.closeDialog();
     } catch (err: any) {
       this._handleError(err);

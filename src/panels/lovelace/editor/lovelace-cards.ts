@@ -18,6 +18,10 @@ export const coreCards: Card[] = [
     showElement: true,
   },
   {
+    type: "date",
+    showElement: true,
+  },
+  {
     type: "entities",
     showElement: true,
   },
@@ -134,7 +138,18 @@ export const coreCards: Card[] = [
     type: "todo-list",
   },
   {
+    type: "timer-list",
+  },
+  {
     type: "heading",
+    showElement: true,
+  },
+  {
+    type: "shortcut",
+    showElement: true,
+  },
+  {
+    type: "alert",
     showElement: true,
   },
 ];
@@ -158,6 +173,10 @@ export const energyCards: Card[] = [
   },
   {
     type: "energy-gas-graph",
+    showElement: false,
+  },
+  {
+    type: "energy-heat-graph",
     showElement: false,
   },
   {
@@ -197,6 +216,42 @@ export const energyCards: Card[] = [
     showElement: false,
   },
   {
+    type: "water-devices-detail-graph",
+    showElement: false,
+  },
+  {
+    type: "water-devices-graph",
+    showElement: false,
+  },
+  {
+    type: "gas-devices-graph",
+    showElement: false,
+  },
+  {
+    type: "gas-devices-detail-graph",
+    showElement: false,
+  },
+  {
+    type: "gas-sankey",
+    showElement: false,
+  },
+  {
+    type: "gas-flow-sankey",
+    showElement: false,
+  },
+  {
+    type: "heat-devices-graph",
+    showElement: false,
+  },
+  {
+    type: "heat-devices-detail-graph",
+    showElement: false,
+  },
+  {
+    type: "heat-sankey",
+    showElement: false,
+  },
+  {
     type: "energy-solar-consumed-gauge",
     showElement: false,
   },
@@ -206,6 +261,10 @@ export const energyCards: Card[] = [
   },
   {
     type: "energy-grid-neutrality-gauge",
+    showElement: false,
+  },
+  {
+    type: "energy-grid-balance",
     showElement: false,
   },
   {

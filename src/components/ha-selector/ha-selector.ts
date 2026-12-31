@@ -3,7 +3,7 @@ import { html, LitElement } from "lit";
 import { customElement, property, query } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { dynamicElement } from "../../common/dom/dynamic-element-directive";
-import type { Selector } from "../../data/selector";
+import type { Selector, SelectorType } from "../../data/selector";
 import {
   handleLegacyDeviceSelector,
   handleLegacyEntitySelector,
@@ -13,6 +13,7 @@ import type { HomeAssistant } from "../../types";
 const LOAD_ELEMENTS = {
   action: () => import("./ha-selector-action"),
   addon: () => import("./ha-selector-addon"),
+  automation_behavior: () => import("./ha-selector-automation-behavior"),
   app: () => import("./ha-selector-app"),
   area: () => import("./ha-selector-area"),
   areas_display: () => import("./ha-selector-areas-display"),
@@ -29,6 +30,7 @@ const LOAD_ELEMENTS = {
   date: () => import("./ha-selector-date"),
   datetime: () => import("./ha-selector-datetime"),
   device: () => import("./ha-selector-device"),
+  device_class: () => import("./ha-selector-device-class"),
   duration: () => import("./ha-selector-duration"),
   entity: () => import("./ha-selector-entity"),
   entity_name: () => import("./ha-selector-entity-name"),
@@ -41,10 +43,13 @@ const LOAD_ELEMENTS = {
   number: () => import("./ha-selector-number"),
   numeric_threshold: () => import("./ha-selector-numeric-threshold"),
   object: () => import("./ha-selector-object"),
+  period: () => import("./ha-selector-period"),
   qr_code: () => import("./ha-selector-qr-code"),
   select: () => import("./ha-selector-select"),
   selector: () => import("./ha-selector-selector"),
+  serial_port: () => import("./ha-selector-serial-port"),
   state: () => import("./ha-selector-state"),
+  state_class: () => import("./ha-selector-state-class"),
   backup_location: () => import("./ha-selector-backup-location"),
   stt: () => import("./ha-selector-stt"),
   target: () => import("./ha-selector-target"),
@@ -62,15 +67,40 @@ const LOAD_ELEMENTS = {
   location: () => import("./ha-selector-location"),
   color_temp: () => import("./ha-selector-color-temp"),
   ui_action: () => import("./ha-selector-ui-action"),
+  ui_card_features: () => import("./ha-selector-ui-card-features"),
+  ui_clock_date_format: () => import("./ha-selector-ui-clock-date-format"),
+  ui_clock_time_format: () => import("./ha-selector-ui-clock-time-format"),
   ui_color: () => import("./ha-selector-ui-color"),
+  ui_condition: () => import("./ha-selector-ui-condition"),
+  ui_entity_content: () => import("./ha-selector-ui-entity-content"),
   ui_state_content: () => import("./ha-selector-ui-state-content"),
-};
+  ui_time_format: () => import("./ha-selector-ui-time-format"),
+  unit_of_measurement: () => import("./ha-selector-unit-of-measurement"),
+} satisfies Record<SelectorType, () => Promise<unknown>>;
 
 const LEGACY_UI_SELECTORS = new Set(["ui-action", "ui-color"]);
 
 @customElement("ha-selector")
 export class HaSelector extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  static shadowRootOptions = {
+    ...LitElement.shadowRootOptions,
+    delegatesFocus: true,
+  };
+
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    const selector = this._selectorElement;
+    if (selector && "hass" in selector) {
+      selector.hass = hass;
+    }
+  }
 
   @property({ type: Boolean }) public narrow = false;
 
@@ -85,7 +115,10 @@ export class HaSelector extends LitElement {
   @property() public helper?: string;
 
   @property({ attribute: false })
-  public localizeValue?: (key: string) => string;
+  public localizeValue?: (
+    key: string,
+    values?: Record<string, string>
+  ) => string;
 
   @property() public placeholder?: any;
 
@@ -95,7 +128,7 @@ export class HaSelector extends LitElement {
 
   @property({ attribute: false }) public context?: Record<string, any>;
 
-  @query("#selector", true) private _selectorElement?: HTMLElement;
+  @query("#selector") private _selectorElement?: HTMLElement;
 
   public reportValidity(): boolean {
     if (
@@ -126,7 +159,7 @@ export class HaSelector extends LitElement {
     return type;
   }
 
-  protected willUpdate(changedProps: PropertyValues) {
+  protected willUpdate(changedProps: PropertyValues<this>) {
     if (changedProps.has("selector") && this.selector) {
       LOAD_ELEMENTS[this._type]?.();
     }
@@ -149,7 +182,7 @@ export class HaSelector extends LitElement {
   protected render() {
     return html`
       ${dynamicElement(`ha-selector-${this._type}`, {
-        hass: this.hass,
+        hass: this._hass,
         narrow: this.narrow,
         name: this.name,
         selector: this._handleLegacySelector(this.selector),

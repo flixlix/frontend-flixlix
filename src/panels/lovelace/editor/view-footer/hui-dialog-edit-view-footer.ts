@@ -1,8 +1,10 @@
 import { mdiDotsVertical, mdiPlaylistEdit } from "@mdi/js";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import { deepEqual } from "../../../../common/util/deep-equal";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dialog";
@@ -15,25 +17,26 @@ import "../../../../components/ha-yaml-editor";
 import type { HaYamlEditor } from "../../../../components/ha-yaml-editor";
 import type { LovelaceViewFooterConfig } from "../../../../data/lovelace/config/view";
 import { showAlertDialog } from "../../../../dialogs/generic/show-dialog-box";
+import { DirtyStateProviderMixin } from "../../../../mixins/dirty-state-provider-mixin";
 import {
   haStyleDialog,
   haStyleDialogFixedTop,
 } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
 import "./hui-view-footer-settings-editor";
 import type { EditViewFooterDialogParams } from "./show-edit-view-footer-dialog";
+import { KeyboardShortcutMixin } from "../../../../mixins/keyboard-shortcut-mixin";
 
 @customElement("hui-dialog-edit-view-footer")
-export class HuiDialogEditViewFooter extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class HuiDialogEditViewFooter extends DirtyStateProviderMixin<LovelaceViewFooterConfig>()(
+  KeyboardShortcutMixin(LitElement)
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _params?: EditViewFooterDialogParams;
 
   @state() private _config?: LovelaceViewFooterConfig;
 
   @state() private _saving = false;
-
-  @state() private _dirty = false;
 
   @state() private _yamlMode = false;
 
@@ -42,6 +45,7 @@ export class HuiDialogEditViewFooter extends LitElement {
   @state() private _open = false;
 
   protected updated(changedProperties: PropertyValues) {
+    super.updated(changedProperties);
     if (this._yamlMode && changedProperties.has("_yamlMode")) {
       const config = {
         ...this._config,
@@ -53,8 +57,8 @@ export class HuiDialogEditViewFooter extends LitElement {
   public showDialog(params: EditViewFooterDialogParams): void {
     this._params = params;
 
-    this._dirty = false;
     this._config = this._params.config;
+    this._initDirtyTracking({ type: "deep" }, this._config);
     this._open = true;
   }
 
@@ -66,13 +70,12 @@ export class HuiDialogEditViewFooter extends LitElement {
     this._params = undefined;
     this._config = undefined;
     this._yamlMode = false;
-    this._dirty = false;
     this._saving = false;
     fireEvent(this, "dialog-closed", { dialog: this.localName });
   }
 
   protected render() {
-    if (!this._params || !this.hass) {
+    if (!this._params) {
       return nothing;
     }
 
@@ -81,31 +84,28 @@ export class HuiDialogEditViewFooter extends LitElement {
     if (this._yamlMode) {
       content = html`
         <ha-yaml-editor
-          .hass=${this.hass}
-          autofocus
           @value-changed=${this._viewYamlChanged}
         ></ha-yaml-editor>
       `;
     } else {
       content = html`
         <hui-view-footer-settings-editor
-          .hass=${this.hass}
           .config=${this._config}
           @config-changed=${this._configChanged}
         ></hui-view-footer-settings-editor>
       `;
     }
 
-    const title = this.hass.localize(
+    const title = this._localize(
       "ui.panel.lovelace.editor.edit_view_footer.header"
     );
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
         header-title=${title}
         width="medium"
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
         class=${this._yamlMode ? "yaml-mode" : ""}
       >
@@ -116,11 +116,11 @@ export class HuiDialogEditViewFooter extends LitElement {
         >
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass!.localize("ui.common.menu")}
+            .label=${this._localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
           <ha-dropdown-item value="toggle-mode">
-            ${this.hass!.localize(
+            ${this._localize(
               `ui.panel.lovelace.editor.edit_view_footer.edit_${!this._yamlMode ? "yaml" : "ui"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiPlaylistEdit}></ha-svg-icon>
@@ -130,11 +130,11 @@ export class HuiDialogEditViewFooter extends LitElement {
         <ha-dialog-footer slot="footer">
           <ha-button
             slot="primaryAction"
-            .disabled=${!this._config || !this._dirty}
+            .disabled=${!this._config || !this.isDirtyState}
             @click=${this._save}
             .loading=${this._saving}
           >
-            ${this.hass!.localize("ui.common.save")}</ha-button
+            ${this._localize("ui.common.save")}</ha-button
           >
         </ha-dialog-footer>
       </ha-dialog>
@@ -145,8 +145,20 @@ export class HuiDialogEditViewFooter extends LitElement {
     const action = ev.detail.item.value;
 
     if (action === "toggle-mode") {
-      this._yamlMode = !this._yamlMode;
+      this._toggleMode();
     }
+  }
+
+  private async _toggleMode() {
+    this._yamlMode = !this._yamlMode;
+    if (this._yamlMode) {
+      await this.updateComplete;
+      this._editor?.focus();
+    }
+  }
+
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    return this._params ? { Y: () => this._toggleMode() } : {};
   }
 
   private _configChanged(ev: CustomEvent): void {
@@ -155,8 +167,9 @@ export class HuiDialogEditViewFooter extends LitElement {
       ev.detail.config &&
       !deepEqual(this._config, ev.detail.config)
     ) {
-      this._config = ev.detail.config;
-      this._dirty = true;
+      const config: LovelaceViewFooterConfig = ev.detail.config;
+      this._config = config;
+      this._updateDirtyState(config);
     }
   }
 
@@ -165,8 +178,9 @@ export class HuiDialogEditViewFooter extends LitElement {
     if (!ev.detail.isValid) {
       return;
     }
-    this._config = ev.detail.value;
-    this._dirty = true;
+    const config: LovelaceViewFooterConfig = ev.detail.value;
+    this._config = config;
+    this._updateDirtyState(config);
   }
 
   private async _save(): Promise<void> {
@@ -181,7 +195,7 @@ export class HuiDialogEditViewFooter extends LitElement {
       this.closeDialog();
     } catch (err: any) {
       showAlertDialog(this, {
-        text: `${this.hass!.localize(
+        text: `${this._localize(
           "ui.panel.lovelace.editor.edit_view_footer.saving_failed"
         )}: ${err.message}`,
       });

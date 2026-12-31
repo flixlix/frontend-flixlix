@@ -1,20 +1,24 @@
 import type { TemplateResult } from "lit";
-import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { css, html, LitElement, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import {
+  brandsAccessTokenContext,
+  configContext,
+  uiContext,
+} from "../../../data/context";
 import {
   domainToName,
   type IntegrationManifest,
 } from "../../../data/integration";
-import type { HomeAssistant } from "../../../types";
-import "./ha-integration-header";
 import "../../../components/ha-card";
 import { brandsUrl } from "../../../util/brands-url";
 import { haStyle } from "../../../resources/styles";
 
 @customElement("ha-integration-action-card")
 export class HaIntegrationActionCard extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property() public banner!: string;
 
   @property({ attribute: false }) public localizedDomainName?: string;
@@ -25,7 +29,36 @@ export class HaIntegrationActionCard extends LitElement {
 
   @property({ attribute: false }) public manifest?: IntegrationManifest;
 
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ auth }) => auth.data.hassUrl,
+  })
+  private _hassUrl!: string;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
   protected render(): TemplateResult {
+    const integrationName =
+      this.localizedDomainName && this.localizedDomainName !== this.domain
+        ? this.localizedDomainName
+        : domainToName(this._localize, this.domain, this.manifest);
     return html`
       <ha-card outlined>
         <div class="card-content">
@@ -35,22 +68,21 @@ export class HaIntegrationActionCard extends LitElement {
               {
                 domain: this.domain,
                 type: "icon",
-                darkOptimized: this.hass.themes?.darkMode,
+                darkOptimized: this._darkMode,
               },
-              this.hass.auth.data.hassUrl
+              this._hassUrl
             )}
             crossorigin="anonymous"
             referrerpolicy="no-referrer"
             @error=${this._onImageError}
             @load=${this._onImageLoad}
           />
-          <h2>${this.label}</h2>
-          <h3>
-            ${this.localizedDomainName &&
-            this.localizedDomainName !== this.domain
-              ? this.localizedDomainName
-              : domainToName(this.hass.localize, this.domain, this.manifest)}
-          </h3>
+          <h3>${this.label}</h3>
+          ${
+            integrationName !== this.label
+              ? html`<p class="integration-name">${integrationName}</p>`
+              : nothing
+          }
         </div>
         <div class="filler"></div>
         <div class="card-actions"><slot></slot></div>
@@ -79,15 +111,20 @@ export class HaIntegrationActionCard extends LitElement {
         width: 40px;
         height: 40px;
       }
-      h2 {
+      h3 {
         font-size: var(--ha-font-size-l);
         font-weight: var(--ha-font-weight-normal);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
         margin-top: 8px;
         margin-bottom: 0;
         max-width: 100%;
       }
-      h3 {
+      .integration-name {
         font-size: var(--ha-font-size-m);
+        font-weight: var(--ha-font-weight-normal);
+        line-height: var(--ha-line-height-normal);
         margin: 0;
         max-width: 100%;
         text-align: center;

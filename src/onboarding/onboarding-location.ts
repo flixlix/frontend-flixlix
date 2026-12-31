@@ -1,34 +1,47 @@
+import type { ContextType } from "@lit/context";
 import {
   mdiCrosshairsGps,
+  mdiHome,
   mdiMagnify,
   mdiMapMarker,
   mdiMapSearchOutline,
 } from "@mdi/js";
-import type { CSSResultGroup, TemplateResult } from "lit";
+import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
+import { classMap } from "lit/directives/class-map";
 import memoizeOne from "memoize-one";
+import { consume } from "../common/decorators/consume";
 import { fireEvent } from "../common/dom/fire_event";
-import type { LocalizeFunc } from "../common/translations/localize";
+import {
+  HOME_ZONE_ENTITY_ID,
+  zoneColor,
+} from "../common/map/entity-map-colors";
 import "../components/ha-alert";
 import "../components/ha-button";
-import "../components/ha-list";
-import "../components/ha-list-item";
-import "../components/ha-radio";
 import "../components/ha-spinner";
 import "../components/input/ha-input";
 import type { HaInput } from "../components/input/ha-input";
+import "../components/item/ha-list-item-base";
+import "../components/item/ha-list-item-button";
+import "../components/list/ha-list-base";
+import { searchResultsStatus } from "../components/list/search-results-status";
 import "../components/map/ha-locations-editor";
 import type {
   HaLocationsEditor,
   MarkerLocation,
 } from "../components/map/ha-locations-editor";
+import { apiContext, internationalizationContext } from "../data/context";
 import type { ConfigUpdateValues } from "../data/core";
 import { detectCoreConfig } from "../data/core";
 import type { OpenStreetMapPlace } from "../data/openstreetmap";
-import { reverseGeocode, searchPlaces } from "../data/openstreetmap";
+import {
+  formatOpenStreetMapPlace,
+  reverseGeocode,
+  searchPlaces,
+} from "../data/openstreetmap";
 import { showConfirmationDialog } from "../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../types";
+import type { HomeAssistantInternationalization } from "../types";
 import { onBoardingStyles } from "./styles";
 
 const AMSTERDAM: [number, number] = [52.3731339, 4.8903147];
@@ -37,9 +50,12 @@ const LOCATION_MARKER_ID = "location";
 
 @customElement("onboarding-location")
 class OnboardingLocation extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
-  @property({ attribute: false }) public onboardingLocalize!: LocalizeFunc;
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _working = false;
 
@@ -53,6 +69,8 @@ class OnboardingLocation extends LitElement {
 
   @state() private _highlightedMarker?: number;
 
+  @state() private _status?: string;
+
   private _elevation?: string;
 
   private _unitSystem?: ConfigUpdateValues["unit_system"];
@@ -65,8 +83,10 @@ class OnboardingLocation extends LitElement {
 
   @query("ha-locations-editor", true) private map!: HaLocationsEditor;
 
+  @query("ha-input") private _input?: HaInput;
+
   protected render(): TemplateResult {
-    const addressAttribution = this.onboardingLocalize(
+    const addressAttribution = this._i18n.localize(
       "ui.panel.page-onboarding.core-config.location_address",
       {
         openstreetmap: html`<a
@@ -79,7 +99,7 @@ class OnboardingLocation extends LitElement {
           href="https://wiki.osmfoundation.org/wiki/Privacy_Policy"
           target="_blank"
           rel="noopener noreferrer"
-          >${this.onboardingLocalize(
+          >${this._i18n.localize(
             "ui.panel.page-onboarding.core-config.osm_privacy_policy"
           )}</a
         >`,
@@ -88,98 +108,100 @@ class OnboardingLocation extends LitElement {
 
     return html`
       <h1>
-        ${this.onboardingLocalize(
+        ${this._i18n.localize(
           "ui.panel.page-onboarding.core-config.location_header"
         )}
       </h1>
-      ${this._error
-        ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-        : nothing}
+      ${
+        this._error
+          ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+          : nothing
+      }
 
       <p>
-        ${this.onboardingLocalize(
-          "ui.panel.page-onboarding.core-config.intro_location"
-        )}
+        ${this._i18n.localize("ui.panel.page-onboarding.core-config.intro_location")}
       </p>
 
       <div class="location-search">
         <ha-input
-          label=${this.onboardingLocalize(
+          label=${this._i18n.localize(
             "ui.panel.page-onboarding.core-config.address_label"
           )}
-          .disabled=${this._working}
+          .readonly=${this._working}
           @keyup=${this._addressSearch}
         >
           <ha-svg-icon slot="start" .path=${mdiMagnify}></ha-svg-icon>
-          ${this._working
-            ? html`<ha-spinner slot="end" size="small"></ha-spinner>`
-            : html`
-                <ha-icon-button
-                  @click=${this._handleButtonClick}
-                  slot="end"
-                  .disabled=${this._working}
-                  .label=${this.onboardingLocalize(
-                    this._search
-                      ? "ui.common.search"
-                      : "ui.panel.page-onboarding.core-config.button_detect"
-                  )}
-                  .path=${this._search ? mdiMapSearchOutline : mdiCrosshairsGps}
-                ></ha-icon-button>
-              `}
+          ${
+            this._working
+              ? html`<ha-spinner slot="end" size="small"></ha-spinner>`
+              : html`
+                  <ha-icon-button
+                    @click=${this._handleButtonClick}
+                    slot="end"
+                    .disabled=${this._working}
+                    .label=${this._i18n.localize(
+                      this._search
+                        ? "ui.common.search"
+                        : "ui.panel.page-onboarding.core-config.button_detect"
+                    )}
+                    .path=${this._search ? mdiMapSearchOutline : mdiCrosshairsGps}
+                  ></ha-icon-button>
+                `
+          }
         </ha-input>
-        ${this._places !== undefined
-          ? html`
-              <ha-list activatable>
-                ${this._places?.length
-                  ? this._places.map((place) => {
-                      const primary = [
-                        place.name || place.address[place.category],
-                        place.address.house_number,
-                        place.address.road || place.address.waterway,
-                        place.address.village || place.address.town,
-                        place.address.suburb || place.address.subdivision,
-                        place.address.city || place.address.municipality,
-                      ]
-                        .filter(Boolean)
-                        .join(", ");
-                      const secondary = [
-                        place.address.county ||
-                          place.address.state_district ||
-                          place.address.region,
-                        place.address.state,
-                        place.address.country,
-                      ]
-                        .filter(Boolean)
-                        .join(", ");
-                      return html`<ha-list-item
-                        @click=${this._itemClicked}
-                        .placeId=${place.place_id}
-                        .selected=${this._highlightedMarker === place.place_id}
-                        .activated=${this._highlightedMarker === place.place_id}
-                        .twoline=${primary && secondary}
-                      >
-                        ${primary || secondary}
-                        <span slot="secondary"
-                          >${primary ? secondary : ""}</span
-                        >
-                      </ha-list-item>`;
-                    })
-                  : html`<ha-list-item noninteractive
-                      >${this._places === null
-                        ? ""
-                        : "No results"}</ha-list-item
-                    >`}
-              </ha-list>
-            `
-          : nothing}
+        ${
+          this._places !== undefined
+            ? html`
+                <ha-list-base
+                  aria-label=${this._i18n.localize(
+                    "ui.panel.page-onboarding.core-config.search_results"
+                  )}
+                >
+                  ${
+                    this._places?.length
+                      ? this._places.map((place) => {
+                          const { primary, secondary } =
+                            formatOpenStreetMapPlace(place);
+                          return html`<ha-list-item-button
+                            @click=${this._itemClicked}
+                            .placeId=${place.place_id}
+                            aria-current=${this._highlightedMarker === place.place_id ? "true" : nothing}
+                            class=${classMap({
+                              selected:
+                                this._highlightedMarker === place.place_id,
+                            })}
+                          >
+                            <span slot="headline">${primary || secondary}</span>
+                            <span slot="supporting-text"
+                              >${primary ? secondary : ""}</span
+                            >
+                          </ha-list-item-button>`;
+                        })
+                      : html`<ha-list-item-base>
+                          <span slot="headline"
+                            >${
+                              this._places === null
+                                ? ""
+                                : this._i18n.localize(
+                                    "ui.components.combo-box.no_match"
+                                  )
+                            }</span
+                          >
+                        </ha-list-item-base>`
+                  }
+                </ha-list-base>
+              `
+            : nothing
+        }
+        <div class="visually-hidden" role="status">${this._status}</div>
       </div>
       <ha-locations-editor
         class="flex"
-        .hass=${this.hass}
         .locations=${this._markerLocations(
           this._location,
           this._places,
-          this._highlightedMarker
+          this._highlightedMarker,
+          zoneColor(HOME_ZONE_ENTITY_ID, false, [], getComputedStyle(this))
         )}
         zoom="14"
         .themeMode=${darkMql.matches ? "dark" : "light"}
@@ -192,25 +214,18 @@ class OnboardingLocation extends LitElement {
 
       <div class="footer">
         <ha-button @click=${this._save} .disabled=${this._working}>
-          ${this.onboardingLocalize(
-            "ui.panel.page-onboarding.core-config.finish"
-          )}
+          ${this._i18n.localize("ui.panel.page-onboarding.core-config.finish")}
         </ha-button>
       </div>
     `;
   }
 
-  protected firstUpdated(changedProps) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
-    setTimeout(() => this.renderRoot.querySelector("ha-input")!.focus(), 100);
-    this.addEventListener("keyup", (ev) => {
-      if (ev.key === "Enter") {
-        this._save(ev);
-      }
-    });
+    setTimeout(() => this._input!.focus(), 100);
   }
 
-  protected updated(changedProps) {
+  protected updated(changedProps: PropertyValues) {
     if (changedProps.has("_highlightedMarker") && this._highlightedMarker) {
       const place = this._places?.find(
         (plc) => plc.place_id === this._highlightedMarker
@@ -231,14 +246,25 @@ class OnboardingLocation extends LitElement {
 
   private _markerLocations = memoizeOne(
     (
-      location?: [number, number],
-      places?: OpenStreetMapPlace[] | null,
-      highlightedMarker?: number
+      location: [number, number] | undefined,
+      places: OpenStreetMapPlace[] | null | undefined,
+      highlightedMarker: number | undefined,
+      homeColor: string
     ): MarkerLocation[] => {
+      // Drawn like the home zone on a map
+      const home: Pick<
+        MarkerLocation,
+        "iconPath" | "zone_marker" | "radius_color"
+      > = {
+        iconPath: mdiHome,
+        zone_marker: true,
+        radius_color: homeColor,
+      };
       if (!places) {
         return [
           {
             id: LOCATION_MARKER_ID,
+            ...home,
             latitude: (location || AMSTERDAM)[0],
             longitude: (location || AMSTERDAM)[1],
             location_editable: true,
@@ -248,8 +274,9 @@ class OnboardingLocation extends LitElement {
       return places?.length
         ? places.map((place) => ({
             id: String(place.place_id),
-            iconPath:
-              place.place_id === highlightedMarker ? undefined : mdiMapMarker,
+            ...(place.place_id === highlightedMarker
+              ? home
+              : { iconPath: mdiMapMarker }),
             latitude:
               location && place.place_id === highlightedMarker
                 ? location[0]
@@ -259,6 +286,7 @@ class OnboardingLocation extends LitElement {
                 ? location[1]
                 : Number(place.lon),
             location_editable: place.place_id === highlightedMarker,
+            clickable: true,
           }))
         : [];
     }
@@ -275,27 +303,32 @@ class OnboardingLocation extends LitElement {
     if (ev.detail.id === LOCATION_MARKER_ID) {
       return;
     }
-    this._highlightedMarker = Number(ev.detail.id);
-    const place = this._places!.find(
-      (plc) => plc.place_id === Number(ev.detail.id)
-    )!;
-    this._location = [Number(place.lat), Number(place.lon)];
-    this._country = place.address.country_code.toUpperCase();
+    this._selectPlace(Number(ev.detail.id));
   }
 
   private _itemClicked(ev) {
-    this._highlightedMarker = ev.currentTarget.placeId;
-    const place = this._places!.find(
-      (plc) => plc.place_id === ev.currentTarget.placeId
-    )!;
+    this._selectPlace(ev.currentTarget.placeId);
+  }
+
+  private _selectPlace(placeId: number) {
+    const place = this._places!.find((plc) => plc.place_id === placeId)!;
+    this._highlightedMarker = placeId;
     this._location = [Number(place.lat), Number(place.lon)];
-    this._country = place.address.country_code.toUpperCase();
+    this._setCountry(place.address.country_code);
+    this._announceSelected(place);
+  }
+
+  private _announceSelected(place: OpenStreetMapPlace) {
+    this._status = this._i18n.localize(
+      "ui.panel.page-onboarding.core-config.selected_location",
+      { location: place.display_name }
+    );
   }
 
   private async _addressSearch(ev: KeyboardEvent) {
     ev.stopPropagation();
     this._search = ((ev.currentTarget as HaInput).value ?? "").length > 0;
-    if (ev.key !== "Enter") {
+    if (ev.key !== "Enter" || !this._search || this._working) {
       return;
     }
     this._searchAddress((ev.currentTarget as HaInput).value ?? "");
@@ -305,6 +338,7 @@ class OnboardingLocation extends LitElement {
     this._working = true;
     this._highlightedMarker = undefined;
     this._error = undefined;
+    this._status = undefined;
     this._places = null;
     this.map.addEventListener(
       "markers-updated",
@@ -320,15 +354,27 @@ class OnboardingLocation extends LitElement {
       }
     );
     try {
-      this._places = await searchPlaces(address, this.hass, true, 3);
+      this._places = await searchPlaces(
+        address,
+        this._i18n.locale.language,
+        true,
+        3
+      );
       if (this._places?.length) {
         this._highlightedMarker = this._places[0].place_id;
         this._location = [
           Number(this._places[0].lat),
           Number(this._places[0].lon),
         ];
-        this._country = this._places[0].address.country_code.toUpperCase();
+        this._setCountry(this._places[0].address.country_code);
+        this._elevation = undefined;
       }
+      this._status = searchResultsStatus(
+        address,
+        this._places,
+        () => true,
+        this._i18n.localize
+      );
     } catch (e: any) {
       this._places = undefined;
       this._error = e.message;
@@ -342,13 +388,26 @@ class OnboardingLocation extends LitElement {
       return;
     }
     this._places = null;
-    const reverse = await reverseGeocode(this._location, this.hass);
-    this._country = reverse.address.country_code.toUpperCase();
+    const reverse = await reverseGeocode(
+      this._location,
+      this._i18n.locale.language
+    );
+    this._setCountry(reverse.address.country_code);
     this._places = [reverse];
     this._highlightedMarker = reverse.place_id;
+    this._announceSelected(reverse);
+  }
+
+  private _setCountry(countryCode: string) {
+    this._country = countryCode.toUpperCase();
+    // Detected values belong to the detected location
+    this._unitSystem = undefined;
+    this._currency = undefined;
+    this._timeZone = undefined;
   }
 
   private async _handleButtonClick(ev) {
+    this._input?.select();
     if (this._search) {
       this._searchAddress(ev.target.parentElement.value);
       return;
@@ -359,6 +418,7 @@ class OnboardingLocation extends LitElement {
   private _detectLocation() {
     if (window.isSecureContext && navigator.geolocation) {
       this._working = true;
+      this._status = undefined;
       const options = {
         enableHighAccuracy: true,
         timeout: 5000,
@@ -399,10 +459,10 @@ class OnboardingLocation extends LitElement {
 
   private async _whoAmI() {
     const confirm = await showConfirmationDialog(this, {
-      title: this.onboardingLocalize(
+      title: this._i18n.localize(
         "ui.panel.page-onboarding.core-config.title_location_detect"
       ),
-      text: this.onboardingLocalize(
+      text: this._i18n.localize(
         "ui.panel.page-onboarding.core-config.intro_location_detect"
       ),
     });
@@ -410,8 +470,9 @@ class OnboardingLocation extends LitElement {
       return;
     }
     this._working = true;
+    this._status = undefined;
     try {
-      const values = await detectCoreConfig(this.hass);
+      const values = await detectCoreConfig(this._api.callWS);
 
       if (values.latitude && values.longitude) {
         this.map.addEventListener(
@@ -424,6 +485,9 @@ class OnboardingLocation extends LitElement {
           }
         );
         this._location = [Number(values.latitude), Number(values.longitude)];
+        this._status = this._i18n.localize(
+          "ui.panel.page-onboarding.core-config.location_detected"
+        );
       }
       if (values.elevation) {
         this._elevation = String(values.elevation);
@@ -479,47 +543,45 @@ class OnboardingLocation extends LitElement {
           border-radius: var(--mdc-shape-large, 16px);
           overflow: hidden;
         }
-        ha-list {
+        ha-list-base {
           width: 100%;
           border: 1px solid var(--divider-color);
           box-sizing: border-box;
           border-top-width: 0;
           border-bottom-left-radius: var(--mdc-shape-small, 4px);
           border-bottom-right-radius: var(--mdc-shape-small, 4px);
-          --mdc-list-vertical-padding: 0;
+          overflow: hidden;
+          --ha-row-item-min-height: 72px;
         }
-        ha-list-item {
-          height: 72px;
+        ha-list-item-button.selected::part(base) {
+          background-color: var(--ha-color-fill-primary-quiet-resting);
+        }
+        ha-list-item-button.selected::part(headline) {
+          color: var(--primary-color);
         }
         .attribution {
           /* input helper style */
           margin: 0;
           padding: 4px 16px 12px 16px;
           color: var(--mdc-text-field-label-ink-color, rgba(0, 0, 0, 0.6));
-          font-family: var(
-            --mdc-typography-caption-font-family,
-            var(--mdc-typography-font-family, var(--ha-font-family-body))
-          );
-          font-size: var(
-            --mdc-typography-caption-font-size,
-            var(--ha-font-size-xs)
-          );
-          font-weight: var(
-            --mdc-typography-caption-font-weight,
-            var(--ha-font-weight-normal)
-          );
-          letter-spacing: var(
-            --mdc-typography-caption-letter-spacing,
-            0.0333333333em
-          );
-          text-decoration: var(
-            --mdc-typography-caption-text-decoration,
-            inherit
-          );
-          text-transform: var(--mdc-typography-caption-text-transform, inherit);
+          font-family: var(--ha-font-family-body);
+          font-size: var(--ha-font-size-xs);
+          font-weight: var(--ha-font-weight-normal);
+          letter-spacing: 0.0333333333em;
+          text-decoration: inherit;
+          text-transform: inherit;
         }
         .attribution a {
           color: inherit;
+        }
+        .visually-hidden {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          margin: -1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+          white-space: nowrap;
         }
       `,
     ];

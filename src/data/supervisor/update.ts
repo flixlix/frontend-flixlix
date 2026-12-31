@@ -2,20 +2,22 @@ import type { HomeAssistant } from "../../types";
 
 export interface SupervisorUpdateConfig {
   add_on_backup_before_update: boolean;
-  add_on_backup_retain_copies?: number;
+  add_on_backup_retain_copies: number;
   core_backup_before_update: boolean;
 }
 
-export const getSupervisorUpdateConfig = async (hass: HomeAssistant) =>
-  hass.callWS<SupervisorUpdateConfig>({
+export const getSupervisorUpdateConfig = async (
+  callWS: HomeAssistant["callWS"]
+) =>
+  callWS<SupervisorUpdateConfig>({
     type: "hassio/update/config/info",
   });
 
 export const updateSupervisorUpdateConfig = async (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   config: Partial<SupervisorUpdateConfig>
 ) =>
-  hass.callWS({
+  callWS({
     type: "hassio/update/config/update",
     ...config,
   });

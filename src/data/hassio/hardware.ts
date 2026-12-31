@@ -1,7 +1,4 @@
-import { atLeastVersion } from "../../common/config/version";
-import type { HomeAssistant } from "../../types";
-import type { HassioResponse } from "./common";
-import { hassioApiResultExtractor } from "./common";
+import type { CallWS } from "../../types";
 
 export interface HassioHardwareAudioDevice {
   device?: string | null;
@@ -18,6 +15,7 @@ interface HassioHardwareAudioList {
 export interface HardwareDevice {
   attributes: Record<string, string>;
   by_id: null | string;
+  children: string[];
   dev_path: string;
   name: string;
   subsystem: string;
@@ -29,39 +27,19 @@ export interface HassioHardwareInfo {
 }
 
 export const fetchHassioHardwareAudio = async (
-  hass: HomeAssistant
-): Promise<HassioHardwareAudioList> => {
-  if (atLeastVersion(hass.config.version, 2021, 2, 4)) {
-    return hass.callWS({
-      type: "supervisor/api",
-      endpoint: `/hardware/audio`,
-      method: "get",
-    });
-  }
-
-  return hassioApiResultExtractor(
-    await hass.callApi<HassioResponse<HassioHardwareAudioList>>(
-      "GET",
-      "hassio/hardware/audio"
-    )
-  );
-};
+  callWS: CallWS
+): Promise<HassioHardwareAudioList> =>
+  callWS({
+    type: "supervisor/api",
+    endpoint: `/hardware/audio`,
+    method: "get",
+  });
 
 export const fetchHassioHardwareInfo = async (
-  hass: HomeAssistant
-): Promise<HassioHardwareInfo> => {
-  if (atLeastVersion(hass.config.version, 2021, 2, 4)) {
-    return hass.callWS({
-      type: "supervisor/api",
-      endpoint: `/hardware/info`,
-      method: "get",
-    });
-  }
-
-  return hassioApiResultExtractor(
-    await hass.callApi<HassioResponse<HassioHardwareInfo>>(
-      "GET",
-      "hassio/hardware/info"
-    )
-  );
-};
+  callWS: CallWS
+): Promise<HassioHardwareInfo> =>
+  callWS({
+    type: "supervisor/api",
+    endpoint: `/hardware/info`,
+    method: "get",
+  });

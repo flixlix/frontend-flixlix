@@ -1,11 +1,13 @@
-import type { HassConfig, HassEntity } from "home-assistant-js-websocket";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import {
   DOMAIN_ATTRIBUTES_FORMATERS,
   DOMAIN_ATTRIBUTES_UNITS,
   TEMPERATURE_ATTRIBUTES,
 } from "../../data/entity/entity_attributes";
 import type { EntityRegistryDisplayEntry } from "../../data/entity/entity_registry";
+import { computeGroupMemberEntries } from "../../data/group";
 import type { FrontendLocaleData } from "../../data/translation";
+import { TimeZone } from "../../data/translation";
 import type { WeatherEntity } from "../../data/weather";
 import { getWeatherUnit } from "../../data/weather";
 import type { HomeAssistant, ValuePart } from "../../types";
@@ -17,13 +19,13 @@ import { capitalizeFirstLetter } from "../string/capitalize-first-letter";
 import { isDate } from "../string/is_date";
 import { isTimestamp } from "../string/is_timestamp";
 import { blankBeforeUnit } from "../translations/blank_before_unit";
-import type { LocalizeFunc } from "../translations/localize";
+import type { LocalizeFunc, LocalizeKeys } from "../translations/localize";
 import { computeDomain } from "./compute_domain";
 import { computeStateDomain } from "./compute_state_domain";
 
 export const computeAttributeValueDisplay = (
   localize: LocalizeFunc,
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   locale: FrontendLocaleData,
   config: HassConfig,
   entities: HomeAssistant["entities"],
@@ -45,7 +47,7 @@ export const computeAttributeValueDisplay = (
 
 export const computeAttributeValueToParts = (
   localize: LocalizeFunc,
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   locale: FrontendLocaleData,
   config: HassConfig,
   entities: HomeAssistant["entities"],
@@ -60,6 +62,17 @@ export const computeAttributeValueToParts = (
     return [{ type: "value", value: localize("state.default.unknown") }];
   }
 
+  // Device class attribute, return the integration's translated name
+  if (attribute === "device_class" && typeof attributeValue === "string") {
+    const domain = computeStateDomain(stateObj);
+    const deviceClassName = localize(
+      `component.${domain}.entity_component.${attributeValue}.name`
+    );
+    if (deviceClassName) {
+      return [{ type: "value", value: deviceClassName }];
+    }
+  }
+
   // Number value, return formatted number
   if (typeof attributeValue === "number") {
     const domain = computeStateDomain(stateObj);
@@ -71,8 +84,7 @@ export const computeAttributeValueToParts = (
       : formatNumber(attributeValue, locale);
 
     let unit = DOMAIN_ATTRIBUTES_UNITS[domain]?.[attribute] as
-      | string
-      | undefined;
+      string | undefined;
 
     if (domain === "weather") {
       unit = getWeatherUnit(config, stateObj as WeatherEntity, attribute);
@@ -102,6 +114,24 @@ export const computeAttributeValueToParts = (
         if (checkValidDate(date)) {
           const formattedDate = formatDateTimeWithSeconds(date, locale, config);
           return [{ type: "value", value: formattedDate }];
+        }
+      }
+
+      // Date only, which is timezone agnostic, so parse and format it as
+      // local time to keep the same calendar day
+      if (isDate(attributeValue)) {
+        const date = new Date(`${attributeValue}T00:00`);
+        if (checkValidDate(date)) {
+          return [
+            {
+              type: "value",
+              value: formatDate(
+                date,
+                { ...locale, time_zone: TimeZone.local },
+                config
+              ),
+            },
+          ];
         }
       }
 
@@ -145,8 +175,7 @@ export const computeAttributeValueToParts = (
   const domain = computeDomain(entityId);
   const deviceClass = stateObj.attributes.device_class;
   const registryEntry = entities[entityId] as
-    | EntityRegistryDisplayEntry
-    | undefined;
+    EntityRegistryDisplayEntry | undefined;
   const translationKey = registryEntry?.translation_key;
 
   const formattedValue =
@@ -154,6 +183,13 @@ export const computeAttributeValueToParts = (
       localize(
         `component.${registryEntry.platform}.entity.${domain}.${translationKey}.state_attributes.${attribute}.state.${attributeValue}`
       )) ||
+    computeMemberAttributeValueDisplay(
+      localize,
+      stateObj,
+      entities,
+      attribute,
+      attributeValue
+    ) ||
     (deviceClass &&
       localize(
         `component.${domain}.entity_component.${deviceClass}.state_attributes.${attribute}.state.${attributeValue}`
@@ -165,9 +201,30 @@ export const computeAttributeValueToParts = (
   return [{ type: "value", value: formattedValue }];
 };
 
+// A group has no translations for the values of its members, for example the
+// effects of a light group, so use the translation of a member.
+const computeMemberAttributeValueDisplay = (
+  localize: LocalizeFunc,
+  stateObj: HassEntityState,
+  entities: HomeAssistant["entities"],
+  attribute: string,
+  attributeValue: string
+): string | undefined => {
+  const domain = computeStateDomain(stateObj);
+  for (const member of computeGroupMemberEntries(stateObj, entities)) {
+    const translation = localize(
+      `component.${member.platform}.entity.${domain}.${member.translation_key}.state_attributes.${attribute}.state.${attributeValue}`
+    );
+    if (translation) {
+      return translation;
+    }
+  }
+  return undefined;
+};
+
 export const computeAttributeNameDisplay = (
   localize: LocalizeFunc,
-  stateObj: HassEntity,
+  stateObj: HassEntityState,
   entities: HomeAssistant["entities"],
   attribute: string
 ): string => {
@@ -189,6 +246,8 @@ export const computeAttributeNameDisplay = (
     localize(
       `component.${domain}.entity_component._.state_attributes.${attribute}.name`
     ) ||
+    // Attributes every entity can have, which no integration translates
+    localize(`ui.components.attributes.names.${attribute}` as LocalizeKeys) ||
     capitalizeFirstLetter(
       attribute
         .replace(/_/g, " ")

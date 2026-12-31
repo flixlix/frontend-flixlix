@@ -1,20 +1,32 @@
 import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
-import type { GridSourceTypeEnergyPreference } from "../../../data/energy";
-import { getEnergyDataCollection } from "../../../data/energy";
+import {
+  DEFAULT_ENERGY_COLLECTION_KEY,
+  getEnergyDataCollection,
+} from "../../../data/energy";
 import type { HomeAssistant } from "../../../types";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
-import type { LovelaceStrategyConfig } from "../../../data/lovelace/config/strategy";
-import { DEFAULT_ENERGY_COLLECTION_KEY } from "../constants";
+import type { LovelaceStrategyDependency } from "../../lovelace/strategies/types";
+import type { EnergyViewStrategyConfig } from "./energy-cards";
+import {
+  hasResourceSources,
+  isEnergyCardVisible,
+  RESOURCE_CARD_IDS,
+} from "./energy-cards";
+import { METERED_RESOURCES } from "../../../data/energy-resources";
+import type { LocalizeKeys } from "../../../common/translations/localize";
 
 @customElement("energy-overview-view-strategy")
 export class EnergyOverviewViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [];
+
   static async generate(
-    _config: LovelaceStrategyConfig,
+    _config: EnergyViewStrategyConfig,
     hass: HomeAssistant
   ): Promise<LovelaceViewConfig> {
     const collectionKey =
       _config.collection_key || DEFAULT_ENERGY_COLLECTION_KEY;
+    const hidden = _config.hidden_cards;
 
     const view: LovelaceViewConfig = {
       type: "sections",
@@ -31,7 +43,13 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
       },
     };
 
-    const energyCollection = getEnergyDataCollection(hass, {
+    const energyCollection = getEnergyDataCollection(hass.connection, {
+      callWS: hass.callWS,
+      entities: hass.entities,
+      states: hass.states,
+      locale: hass.locale,
+      config: hass.config,
+      panelUrl: hass.panelUrl,
       key: collectionKey,
     });
     if (!energyCollection.prefs) {
@@ -40,40 +58,23 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
     const prefs = energyCollection.prefs;
 
     // No energy sources available
-    if (
-      !prefs ||
-      (prefs.device_consumption.length === 0 &&
-        prefs.energy_sources.length === 0)
-    ) {
+    if (!prefs || (prefs.devices.length === 0 && prefs.sources.length === 0)) {
       return view;
     }
 
-    const hasGrid = prefs.energy_sources.find(
-      (source): source is GridSourceTypeEnergyPreference =>
-        source.type === "grid" &&
-        (!!source.stat_energy_from || !!source.stat_energy_to)
-    );
-    const hasGas = prefs.energy_sources.some((source) => source.type === "gas");
-    const hasBattery = prefs.energy_sources.some(
-      (source) => source.type === "battery"
-    );
-    const hasSolar = prefs.energy_sources.some(
-      (source) => source.type === "solar"
-    );
-    const hasWaterSources = prefs.energy_sources.some(
-      (source) => source.type === "water"
-    );
-    const hasWaterDevices = prefs.device_consumption_water?.length;
-    const hasPowerSources = prefs.energy_sources.find((source) => {
-      if (source.type === "solar" && source.stat_rate) return true;
-      if (source.type === "battery" && source.stat_rate) return true;
-      if (source.type === "grid") {
-        return !!source.stat_rate || !!source.power_config;
-      }
-      return false;
+    view.sections!.push({
+      type: "grid",
+      column_span: 3,
+      cards: [
+        {
+          type: "energy-compare",
+          collection_key: collectionKey,
+          grid_options: { columns: "full" },
+        },
+      ],
     });
 
-    if (hasGrid || hasBattery || hasSolar) {
+    if (isEnergyCardVisible("overview", "energy-distribution", prefs, hidden)) {
       view.sections!.push({
         type: "grid",
         cards: [
@@ -88,7 +89,9 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
       });
     }
 
-    if (prefs.energy_sources.length) {
+    if (
+      isEnergyCardVisible("overview", "energy-sources-table", prefs, hidden)
+    ) {
       view.sections!.push({
         type: "grid",
         cards: [
@@ -104,7 +107,7 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
       });
     }
 
-    if (hasPowerSources) {
+    if (isEnergyCardVisible("overview", "power-sources-graph", prefs, hidden)) {
       view.sections!.push({
         type: "grid",
         cards: [
@@ -114,13 +117,14 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
             ),
             type: "power-sources-graph",
             collection_key: collectionKey,
+            combine_sources: true,
             show_legend: false,
           },
         ],
       });
     }
 
-    if (hasGrid || hasBattery) {
+    if (isEnergyCardVisible("overview", "energy-usage-graph", prefs, hidden)) {
       view.sections!.push({
         type: "grid",
         cards: [
@@ -130,43 +134,42 @@ export class EnergyOverviewViewStrategy extends ReactiveElement {
             ),
             type: "energy-usage-graph",
             collection_key: collectionKey,
+            combine_sources: true,
           },
         ],
       });
     }
 
-    if (hasGas) {
+    for (const { key: resource } of METERED_RESOURCES) {
+      if (
+        !isEnergyCardVisible(
+          "overview",
+          RESOURCE_CARD_IDS.graph(resource),
+          prefs,
+          hidden
+        )
+      ) {
+        continue;
+      }
       view.sections!.push({
         type: "grid",
         cards: [
-          {
-            title: hass.localize(
-              "ui.panel.energy.cards.energy_gas_graph_title"
-            ),
-            type: "energy-gas-graph",
-            collection_key: collectionKey,
-          },
-        ],
-      });
-    }
-
-    if (hasWaterSources || hasWaterDevices) {
-      view.sections!.push({
-        type: "grid",
-        cards: [
-          hasWaterSources
+          hasResourceSources(prefs, resource)
             ? {
                 title: hass.localize(
-                  "ui.panel.energy.cards.energy_water_graph_title"
+                  `ui.panel.energy.cards.energy_${resource}_graph_title` as LocalizeKeys
                 ),
-                type: "energy-water-graph",
+                type: "energy-resource-graph",
+                resource,
                 collection_key: collectionKey,
+                combine_sources: true,
               }
             : {
                 title: hass.localize(
-                  "ui.panel.energy.cards.water_sankey_title"
+                  `ui.panel.energy.cards.${resource}_sankey_title` as LocalizeKeys
                 ),
-                type: "water-sankey",
+                type: "energy-resource-sankey",
+                resource,
                 collection_key: collectionKey,
               },
         ],

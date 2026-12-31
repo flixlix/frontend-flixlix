@@ -1,43 +1,49 @@
 import { mdiInformationOutline } from "@mdi/js";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { PropertyValues } from "lit";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeEntityStates,
+} from "../../../../common/decorators/consume-context-entry";
 import { round } from "../../../../common/number/round";
 import "../../../../components/ha-card";
 import "../../../../components/ha-gauge";
 import "../../../../components/ha-svg-icon";
 import "../../../../components/ha-tooltip";
+import {
+  configContext,
+  entitiesContext,
+  internationalizationContext,
+} from "../../../../data/context";
 import type { EnergyData } from "../../../../data/energy";
 import {
-  getEnergyDataCollection,
   getSummedData,
   validateEnergyCollectionKey,
 } from "../../../../data/energy";
-import { SubscribeMixin } from "../../../../mixins/subscribe-mixin";
-import type { HomeAssistant } from "../../../../types";
+import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+} from "../../../../types";
 import { createEntityNotFoundWarning } from "../../components/hui-warning";
 import type { LovelaceCard } from "../../types";
 import { severityMap } from "../hui-gauge-card";
 import type { EnergyCarbonGaugeCardConfig } from "../types";
-import { hasConfigChanged } from "../../common/has-changed";
+import { renderEnergyGaugeLoading } from "./common/gauge-loading";
 
 const FORMAT_OPTIONS = {
   maximumFractionDigits: 0,
 };
 
 @customElement("hui-energy-carbon-consumed-gauge-card")
-class HuiEnergyCarbonGaugeCard
-  extends SubscribeMixin(LitElement)
-  implements LovelaceCard
-{
+class HuiEnergyCarbonGaugeCard extends LitElement implements LovelaceCard {
   public static async getConfigElement() {
     await import("../../editor/config-elements/hui-energy-graph-card-editor");
     return document.createElement("hui-energy-graph-card-editor");
   }
-
-  @property({ attribute: false }) public hass!: HomeAssistant;
 
   @state() private _config?: EnergyCarbonGaugeCardConfig;
 
@@ -53,7 +59,62 @@ class HuiEnergyCarbonGaugeCard
 
   @state() private _data?: EnergyData;
 
-  protected hassSubscribeRequiredHostProps = ["_config"];
+  @state()
+  @consumeEntityState({ entityIdPath: ["_data", "co2SignalEntity"] })
+  private _co2State?: HassEntityState | null;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entities?: HomeAssistant["entities"];
+
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_co2SignalEntityIds"] })
+  private _co2SignalStates?: Record<string, HassEntityState> | null;
+
+  /* Only needed until the data comes, so the registry isn't scanned and
+     the sensors aren't followed after that. */
+  protected get _co2SignalEntityIds(): string[] | undefined {
+    if (this._data || !this._entities) {
+      return undefined;
+    }
+    return Object.values(this._entities)
+      .filter((entity) => entity.platform === "co2signal")
+      .map((entity) => entity.entity_id);
+  }
+
+  /* Whether the energy data will find a CO2 Signal sensor: one with a
+     current state in %, as getEnergyData picks it. Until the registry and
+     the states are there to say, assume it will. */
+  private get _hasCo2Signal(): boolean {
+    return (
+      !this._co2SignalStates ||
+      Object.values(this._co2SignalStates).some(
+        (stateObj) => stateObj.attributes.unit_of_measurement === "%"
+      )
+    );
+  }
+
+  constructor() {
+    super();
+    new EnergyCollectionController(this, {
+      config: () => this._config,
+      onData: (data) => {
+        this._data = data;
+      },
+    });
+  }
 
   public getCardSize(): number {
     return 4;
@@ -66,47 +127,35 @@ class HuiEnergyCarbonGaugeCard
     this._config = config;
   }
 
-  public hassSubscribe(): UnsubscribeFunc[] {
-    return [
-      getEnergyDataCollection(this.hass, {
-        key: this._config?.collection_key,
-      }).subscribe((data) => {
-        this._data = data;
-      }),
-    ];
-  }
-
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return (
-      hasConfigChanged(this, changedProps) ||
-      changedProps.size > 1 ||
-      !changedProps.has("hass") ||
-      (!!this._data?.co2SignalEntity &&
-        this.hass.states[this._data.co2SignalEntity] !==
-          changedProps.get("hass").states[this._data.co2SignalEntity])
-    );
-  }
-
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
 
     if (!this._data) {
-      return html`${this.hass.localize(
-        "ui.panel.lovelace.cards.energy.loading"
-      )}`;
+      // Without a CO2 Signal sensor the card shows nothing, so it doesn't
+      // stand in for anything while the data loads
+      if (!this._hasCo2Signal) {
+        return nothing;
+      }
+
+      return html`<ha-card>
+        ${renderEnergyGaugeLoading(
+          this._i18n.locale,
+          this._i18n.localize(
+            "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.low_carbon_energy_consumed"
+          )
+        )}
+      </ha-card>`;
     }
 
     if (!this._data.co2SignalEntity) {
       return nothing;
     }
 
-    const co2State = this.hass.states[this._data.co2SignalEntity];
-
-    if (!co2State) {
-      return html`<hui-warning .hass=${this.hass}>
-        ${createEntityNotFoundWarning(this.hass, this._data.co2SignalEntity)}
+    if (!this._co2State) {
+      return html`<hui-warning>
+        ${createEntityNotFoundWarning(this._i18n.localize, this._hassConfig)}
       </hui-warning>`;
     }
 
@@ -139,38 +188,44 @@ class HuiEnergyCarbonGaugeCard
 
     return html`
       <ha-card>
-        ${value !== undefined
-          ? html`
-              <ha-gauge
-                min="0"
-                max="100"
-                .value=${value}
-                .formatOptions=${FORMAT_OPTIONS}
-                .locale=${this.hass.locale}
-                label="%"
-                style=${styleMap({
-                  "--gauge-color": this._computeSeverity(value),
-                })}
-              ></ha-gauge>
+        ${
+          value !== undefined
+            ? html`
+                <ha-gauge
+                  min="0"
+                  max="100"
+                  .value=${value}
+                  .formatOptions=${FORMAT_OPTIONS}
+                  .locale=${this._i18n.locale}
+                  label="%"
+                  style=${styleMap({
+                    "--gauge-color": this._computeSeverity(value),
+                  })}
+                ></ha-gauge>
 
-              <ha-svg-icon
-                id="info"
-                .path=${mdiInformationOutline}
-              ></ha-svg-icon>
-              <ha-tooltip for="info" placement="left">
-                ${this.hass.localize(
-                  "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.card_indicates_energy_used"
-                )}
-              </ha-tooltip>
-              <div class="name">
-                ${this.hass.localize(
-                  "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.low_carbon_energy_consumed"
-                )}
-              </div>
-            `
-          : html`${this.hass.localize(
-              "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.low_carbon_energy_not_calculated"
-            )}`}
+                <ha-svg-icon
+                  id="info"
+                  .path=${mdiInformationOutline}
+                ></ha-svg-icon>
+                <ha-tooltip
+                  trigger="hover focus click"
+                  for="info"
+                  placement="left"
+                >
+                  ${this._i18n.localize(
+                    "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.card_indicates_energy_used"
+                  )}
+                </ha-tooltip>
+                <div class="name">
+                  ${this._i18n.localize(
+                    "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.low_carbon_energy_consumed"
+                  )}
+                </div>
+              `
+            : html`${this._i18n.localize(
+                "ui.panel.lovelace.cards.energy.carbon_consumed_gauge.low_carbon_energy_not_calculated"
+              )}`
+        }
       </ha-card>
     `;
   }
@@ -223,7 +278,7 @@ class HuiEnergyCarbonGaugeCard
       color: var(--secondary-text-color);
     }
 
-    ha-tooltip::part(base__popup) {
+    ha-tooltip::part(tooltip__popup) {
       margin-top: 4px;
     }
   `;

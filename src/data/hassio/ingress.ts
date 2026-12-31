@@ -1,7 +1,7 @@
-import { atLeastVersion } from "../../common/config/version";
+import { getCollection, type Connection } from "home-assistant-js-websocket";
 import type { HomeAssistant } from "../../types";
-import type { HassioResponse } from "./common";
-import type { CreateSessionResponse } from "./supervisor";
+import type { AddonState } from "./addon";
+import { supervisorApiWsRequest } from "../supervisor/supervisor";
 
 function setIngressCookie(session: string): string {
   document.cookie = `ingress_session=${session};path=/api/hassio_ingress/;SameSite=Strict${
@@ -10,41 +10,67 @@ function setIngressCookie(session: string): string {
   return session;
 }
 
-export const createHassioSession = async (
-  hass: HomeAssistant
-): Promise<string> => {
-  if (atLeastVersion(hass.config.version, 2021, 2, 4)) {
-    const wsResponse: { session: string } = await hass.callWS({
-      type: "supervisor/api",
-      endpoint: "/ingress/session",
-      method: "post",
-    });
-    return setIngressCookie(wsResponse.session);
-  }
+export interface IngressAppInfo {
+  name: string;
+  slug: string;
+  version: string | null;
+  state: AddonState | null;
+  ingress_url: string | null;
+}
 
-  const restResponse: { data: { session: string } } = await hass.callApi<
-    HassioResponse<CreateSessionResponse>
-  >("POST", "hassio/ingress/session");
-  return setIngressCookie(restResponse.data.session);
+export const fetchIngressAppInfo = (
+  callWS: HomeAssistant["callWS"],
+  slug: string
+): Promise<IngressAppInfo> => callWS({ type: "supervisor/ingress/info", slug });
+
+export const createHassioSession = async (
+  callWS: HomeAssistant["callWS"],
+  slug: string
+): Promise<string> => {
+  const wsResponse: { session: string } = await callWS({
+    type: "supervisor/ingress/session",
+    slug,
+  });
+  return setIngressCookie(wsResponse.session);
 };
 
+export interface IngressPanelInfo {
+  title: string;
+  icon: string;
+}
+
+export type IngressPanelInfoMap = Record<string, IngressPanelInfo>;
+
+export const getIngressPanelInfoCollection = (conn: Connection) =>
+  getCollection<IngressPanelInfoMap>(
+    conn,
+    "_ingressPanelInfo",
+    async (conn2) => {
+      const result = await supervisorApiWsRequest<{
+        panels: IngressPanelInfoMap;
+      }>(conn2, { endpoint: "/ingress/panels" });
+      return result.panels;
+    }
+  );
+
 export const validateHassioSession = async (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   session: string
 ): Promise<void> => {
-  if (atLeastVersion(hass.config.version, 2021, 2, 4)) {
-    await hass.callWS({
-      type: "supervisor/api",
-      endpoint: "/ingress/validate_session",
-      method: "post",
-      data: { session },
-    });
-    return;
-  }
+  await callWS({ type: "supervisor/ingress/validate_session", session });
+};
 
-  await hass.callApi<HassioResponse<void>>(
-    "POST",
-    "hassio/ingress/validate_session",
-    { session }
-  );
+// Extends the session, or replaces it with a new one for the app if it has
+// expired. Returns the session to keep using.
+export const refreshHassioSession = async (
+  callWS: HomeAssistant["callWS"],
+  slug: string,
+  session: string
+): Promise<string> => {
+  try {
+    await validateHassioSession(callWS, session);
+    return session;
+  } catch (_err: any) {
+    return createHassioSession(callWS, slug);
+  }
 };

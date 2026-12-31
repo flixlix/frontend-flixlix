@@ -1,11 +1,22 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type {
+  Connection,
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
-import "../../../components/ha-spinner";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import "../../../components/ha-alert";
+import { configContext, connectionContext } from "../../../data/context";
 import type { HistoryStates } from "../../../data/history";
 import {
   limitedHistoryFromStateObj,
@@ -41,7 +52,7 @@ export class HuiGraphHeaderFooter
     entitiesFallback: string[]
   ): GraphHeaderFooterConfig {
     const maxEntities = 1;
-    const entityFilter = (stateObj: HassEntity): boolean =>
+    const entityFilter = (stateObj: HassEntityState): boolean =>
       !isNaN(Number(stateObj.state)) &&
       !!stateObj.attributes.unit_of_measurement;
 
@@ -60,15 +71,38 @@ export class HuiGraphHeaderFooter
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property() public type!: "header" | "footer";
 
   @state() protected _config?: GraphHeaderFooterConfig;
 
+  @consumeEntityStates({ entityIdPath: ["_config", "entity"] })
+  private _states?: HassEntityStates | null;
+
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: (value) => value?.connection,
+  })
+  private _connection?: Connection;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) =>
+      !!value?.config && isComponentLoaded(value.config, "history"),
+  })
+  private _historyLoaded = false;
+
+  @state()
+  @consumeLocalize()
+  private _localize?: LocalizeFunc;
+
   @state() private _coordinates?: [number, number][];
 
-  private _error?: string;
+  @state() private _loading = true;
+
+  @state() private _error?: { code: string; message: string };
 
   private _history?: HistoryStates;
 
@@ -104,32 +138,34 @@ export class HuiGraphHeaderFooter
   }
 
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._localize) {
       return nothing;
     }
 
     if (this._error) {
-      return html`<div class="errors">${this._error}</div>`;
-    }
-
-    if (!this._coordinates) {
       return html`
-        <div class="container">
-          <ha-spinner size="small"></ha-spinner>
-        </div>
+        <ha-alert alert-type="error">
+          ${this._localize("ui.components.history_charts.error")}:
+          ${this._error.message || this._error.code}
+        </ha-alert>
       `;
     }
 
-    if (!this._coordinates.length) {
+    if (this._coordinates && !this._coordinates.length) {
       return html`
         <div class="container">
-          <div class="info">No state history found.</div>
+          <div class="info">
+            ${this._localize("ui.components.history_charts.no_history_found")}
+          </div>
         </div>
       `;
     }
 
     return html`
-      <hui-graph-base .coordinates=${this._coordinates}></hui-graph-base>
+      <hui-graph-base
+        ?loading=${this._loading}
+        .coordinates=${this._coordinates}
+      ></hui-graph-base>
     `;
   }
 
@@ -154,14 +190,17 @@ export class HuiGraphHeaderFooter
 
   private _subscribeHistory() {
     if (
-      !isComponentLoaded(this.hass!, "history") ||
+      !this._connection ||
+      !this._config ||
       this._subscribed ||
-      !this._config
+      !this._historyLoaded
     ) {
       return;
     }
+    this._setLoadingCoordinates();
     this._subscribed = subscribeHistoryStatesTimeWindow(
-      this.hass!,
+      this._connection,
+      () => this._states ?? {},
       (combinedHistory) => {
         if (!this._subscribed || !this._config) {
           // Message came in before we had a chance to unload
@@ -169,7 +208,7 @@ export class HuiGraphHeaderFooter
         }
         this._history = combinedHistory;
         if (!this._history[this._config.entity]?.length) {
-          const stateObj = this.hass!.states[this._config.entity];
+          const stateObj = this._states?.[this._config.entity];
           if (stateObj) {
             this._history[this._config.entity] =
               limitedHistoryFromStateObj(stateObj);
@@ -185,6 +224,28 @@ export class HuiGraphHeaderFooter
       return undefined;
     });
     this._setRedrawTimer();
+  }
+
+  private _setLoadingCoordinates() {
+    if (!this._config) {
+      return;
+    }
+    const stateObj = this._states?.[this._config.entity];
+    if (!stateObj) {
+      return;
+    }
+    const width = this.clientWidth || this.offsetWidth;
+    const { points } = coordinatesMinimalResponseCompressedState(
+      limitedHistoryFromStateObj(stateObj),
+      width,
+      width / 5,
+      10,
+      {
+        minY: this._config.limits?.min,
+        maxY: this._config.limits?.max,
+      }
+    );
+    this._coordinates = points;
   }
 
   private _computeCoordinates() {
@@ -219,6 +280,7 @@ export class HuiGraphHeaderFooter
       useMean
     );
     this._coordinates = points;
+    this._loading = false;
   }
 
   private _redrawGraph() {
@@ -264,24 +326,34 @@ export class HuiGraphHeaderFooter
   private _unsubscribeHistory() {
     clearInterval(this._interval);
     if (this._subscribed) {
-      this._subscribed.then((unsub) => unsub?.());
+      this._subscribed.then((unsub) => unsub?.()).catch(() => undefined);
       this._subscribed = undefined;
     }
     this._history = undefined;
   }
 
   protected updated(changedProps: PropertyValues) {
-    if (!this._config || !this.hass || !changedProps.has("_config")) {
+    if (!this._config) {
       return;
     }
 
-    const oldConfig = changedProps.get("_config") as GraphHeaderFooterConfig;
-    if (
-      !oldConfig ||
-      !this._subscribed ||
-      oldConfig.entity !== this._config.entity
+    if (changedProps.has("_config")) {
+      const oldConfig = changedProps.get("_config") as GraphHeaderFooterConfig;
+      if (
+        !oldConfig ||
+        !this._subscribed ||
+        oldConfig.entity !== this._config.entity
+      ) {
+        this._unsubscribeHistory();
+        this._subscribeHistory();
+      }
+    } else if (
+      this.isConnected &&
+      !this._subscribed &&
+      !this._error &&
+      (changedProps.has("_historyLoaded") || changedProps.has("_connection"))
     ) {
-      this._unsubscribeHistory();
+      // Retry subscription when components become available after backend restart
       this._subscribeHistory();
     }
   }
@@ -290,10 +362,6 @@ export class HuiGraphHeaderFooter
     :host {
       display: block;
       cursor: pointer;
-    }
-    ha-spinner {
-      position: absolute;
-      top: calc(50% - 14px);
     }
     .container {
       display: flex;

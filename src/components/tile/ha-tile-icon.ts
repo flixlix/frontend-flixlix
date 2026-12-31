@@ -1,9 +1,9 @@
-import type { TemplateResult } from "lit";
+import type { PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
 import type { ActionHandlerOptions } from "../../data/lovelace/action_handler";
-import { actionHandler } from "../../panels/lovelace/common/directives/action-handler-directive";
+import { actionHandlerBind } from "../../panels/lovelace/common/directives/action-handler-directive";
 import "../ha-icon";
 import "../ha-svg-icon";
 
@@ -19,8 +19,14 @@ import "../ha-svg-icon";
  * @slot icon - The icon container (usually for custom icons like ha-state-icon).
  *
  * @cssprop --ha-tile-icon-border-radius - The border radius of the tile icon. defaults to `var(--ha-border-radius-pill)`.
+ * @cssprop --tile-icon-color - Color of the icon. Defaults to `var(--disabled-color)`.
+ * @cssprop --tile-icon-opacity - Opacity of the icon background. Defaults to `0.2`.
+ * @cssprop --tile-icon-hover-opacity - Opacity of the icon background on hover. Defaults to `0.35`.
+ * @cssprop --tile-icon-size - Size of the icon container. Defaults to `36px`.
  *
+ * @attr {boolean} interactive - Makes the icon a button that can be focused and selected.
  * @attr {string} image-url - The URL of the image to display instead of an icon.
+ * @attr {string} accessible-label - The accessible name of the icon button when it is interactive.
  */
 @customElement("ha-tile-icon")
 export class HaTileIcon extends LitElement {
@@ -35,6 +41,9 @@ export class HaTileIcon extends LitElement {
 
   @property({ type: String, attribute: "icon-path" })
   public iconPath?: string;
+
+  @property({ attribute: "accessible-label" })
+  public accessibleLabel?: string;
 
   @property({ attribute: false })
   public actionHandlerOptions?: ActionHandlerOptions;
@@ -52,6 +61,11 @@ export class HaTileIcon extends LitElement {
     return nothing;
   }
 
+  protected updated(changedProps: PropertyValues<this>): void {
+    super.updated(changedProps);
+    actionHandlerBind(this, this.actionHandlerOptions);
+  }
+
   protected render(): TemplateResult {
     const hasImage = Boolean(this.imageUrl);
 
@@ -60,7 +74,9 @@ export class HaTileIcon extends LitElement {
         class="container ${this.interactive && !hasImage ? "background" : ""}"
         role=${ifDefined(this.interactive ? "button" : undefined)}
         tabindex=${ifDefined(this.interactive ? "0" : undefined)}
-        .actionHandler=${actionHandler(this.actionHandlerOptions)}
+        aria-label=${ifDefined(
+          this.interactive ? this.accessibleLabel : undefined
+        )}
       >
         <slot name="icon">${this._renderIcon()}</slot>
       </div>
@@ -87,6 +103,7 @@ export class HaTileIcon extends LitElement {
     :host([interactive]) {
       -webkit-tap-highlight-color: transparent;
       pointer-events: auto;
+      cursor: pointer;
     }
     :host([interactive]:active) {
       transform: scale(1.2);
@@ -134,6 +151,9 @@ export class HaTileIcon extends LitElement {
       display: flex;
       color: var(--tile-icon-color);
       transition: color 180ms ease-in-out;
+      pointer-events: none;
+    }
+    ::slotted(:not([slot])) {
       pointer-events: none;
     }
     .container img {

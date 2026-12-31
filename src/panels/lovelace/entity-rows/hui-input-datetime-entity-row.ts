@@ -1,25 +1,61 @@
-import type { PropertyValues } from "lit";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeEntityState } from "../../../common/decorators/consume-context-entry";
+import {
+  apiContext,
+  configContext,
+  formattersContext,
+  internationalizationContext,
+} from "../../../data/context";
 import "../../../components/ha-date-input";
 import "../../../components/ha-time-input";
-import { isUnavailableState, UNKNOWN } from "../../../data/entity/entity";
+import { UNAVAILABLE, UNKNOWN } from "../../../data/entity/entity";
 import {
   setInputDateTimeValue,
   stateToIsoDateString,
 } from "../../../data/input_datetime";
-import type { HomeAssistant, ValueChangedEvent } from "../../../types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
-import { hasConfigOrEntityChanged } from "../common/has-changed";
+import type {
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+  ValueChangedEvent,
+} from "../../../types";
 import "../components/hui-generic-entity-row";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import type { EntityConfig, LovelaceRow } from "./types";
 
 @customElement("hui-input-datetime-entity-row")
 class HuiInputDatetimeEntityRow extends LitElement implements LovelaceRow {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: EntityConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   public setConfig(config: EntityConfig): void {
     if (!config) {
@@ -28,70 +64,73 @@ class HuiInputDatetimeEntityRow extends LitElement implements LovelaceRow {
     this._config = config;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return hasConfigOrEntityChanged(this, changedProps);
-  }
-
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
 
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._i18n.localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
-    const name = computeLovelaceEntityName(
-      this.hass!,
-      stateObj,
-      this._config.name
-    );
+    const name = this._formatEntityName(stateObj, this._config.name);
 
     return html`
       <hui-generic-entity-row
-        .hass=${this.hass}
+        .stateObj=${stateObj}
         .config=${this._config}
-        .hideName=${stateObj.attributes.has_date &&
-        stateObj.attributes.has_time}
+        .hideName=${
+          stateObj.attributes.has_date && stateObj.attributes.has_time
+        }
       >
         <div
-          class=${stateObj.attributes.has_date && stateObj.attributes.has_time
-            ? "both"
-            : ""}
+          class=${
+            stateObj.attributes.has_date && stateObj.attributes.has_time
+              ? "both"
+              : ""
+          }
         >
-          ${stateObj.attributes.has_date
-            ? html`
-                <ha-date-input
-                  .label=${stateObj.attributes.has_time ? name : undefined}
-                  .locale=${this.hass.locale}
-                  .disabled=${isUnavailableState(stateObj.state)}
-                  .value=${stateToIsoDateString(stateObj)}
-                  @value-changed=${this._dateChanged}
-                >
-                </ha-date-input>
-              `
-            : ``}
-          ${stateObj.attributes.has_time
-            ? html`
-                <ha-time-input
-                  .value=${stateObj.state === UNKNOWN
-                    ? ""
-                    : stateObj.attributes.has_date
-                      ? stateObj.state.split(" ")[1]
-                      : stateObj.state}
-                  .locale=${this.hass.locale}
-                  .disabled=${isUnavailableState(stateObj.state)}
-                  @value-changed=${this._timeChanged}
-                  @click=${this._stopEventPropagation}
-                ></ha-time-input>
-              `
-            : ``}
+          ${
+            stateObj.attributes.has_date
+              ? html`
+                  <ha-date-input
+                    .label=${stateObj.attributes.has_time ? name : undefined}
+                    .accessibleLabel=${stateObj.attributes.has_time ? undefined : name}
+                    .locale=${this._i18n.locale}
+                    .disabled=${stateObj.state === UNAVAILABLE}
+                    .value=${stateToIsoDateString(stateObj)}
+                    @value-changed=${this._dateChanged}
+                  >
+                  </ha-date-input>
+                `
+              : ``
+          }
+          ${
+            stateObj.attributes.has_time
+              ? html`
+                  <ha-time-input
+                    .value=${
+                      stateObj.state === UNKNOWN
+                        ? ""
+                        : stateObj.attributes.has_date
+                          ? stateObj.state.split(" ")[1]
+                          : stateObj.state
+                    }
+                    .accessibleLabel=${name}
+                    .locale=${this._i18n.locale}
+                    .disabled=${stateObj.state === UNAVAILABLE}
+                    @value-changed=${this._timeChanged}
+                    @click=${this._stopEventPropagation}
+                  ></ha-time-input>
+                `
+              : ``
+          }
         </div>
       </hui-generic-entity-row>
     `;
@@ -102,9 +141,9 @@ class HuiInputDatetimeEntityRow extends LitElement implements LovelaceRow {
   }
 
   private _timeChanged(ev: ValueChangedEvent<string>): void {
-    const stateObj = this.hass!.states[this._config!.entity];
+    const stateObj = this._stateObj!;
     setInputDateTimeValue(
-      this.hass!,
+      this._api.callService,
       stateObj.entity_id,
       ev.detail.value,
       stateObj.attributes.has_date ? stateObj.state.split(" ")[0] : undefined
@@ -112,10 +151,10 @@ class HuiInputDatetimeEntityRow extends LitElement implements LovelaceRow {
   }
 
   private _dateChanged(ev: ValueChangedEvent<string>): void {
-    const stateObj = this.hass!.states[this._config!.entity];
+    const stateObj = this._stateObj!;
 
     setInputDateTimeValue(
-      this.hass!,
+      this._api.callService,
       stateObj.entity_id,
       stateObj.attributes.has_time ? stateObj.state.split(" ")[1] : undefined,
       ev.detail.value

@@ -55,17 +55,94 @@ const formatDateShortMem = memoizeOne(
     })
 );
 
+const CUSTOM_DATE_FORMAT_PARTS = /YYYY|YY|MM|M|DD|D|[-/. ]/g;
+
+// Each token sets one Intl option. The option name is also the part type
+// that formatToParts returns for it.
+const CUSTOM_DATE_TOKENS: Record<
+  string,
+  ["year" | "month" | "day", "numeric" | "2-digit"]
+> = {
+  YYYY: ["year", "numeric"],
+  YY: ["year", "2-digit"],
+  MM: ["month", "2-digit"],
+  M: ["month", "numeric"],
+  DD: ["day", "2-digit"],
+  D: ["day", "numeric"],
+};
+
+/**
+ * Splits a custom date format, like "YYYY-MM-DD", into tokens and separators.
+ * Returns undefined when the format has other characters, or does not have
+ * exactly one year, one month and one day token.
+ */
+export const parseCustomDateFormat = (format: string): string[] | undefined => {
+  const parts = format.match(CUSTOM_DATE_FORMAT_PARTS);
+  if (!parts || parts.join("") !== format) {
+    return undefined;
+  }
+  const fields = parts
+    .filter((part) => part in CUSTOM_DATE_TOKENS)
+    .map((part) => CUSTOM_DATE_TOKENS[part][0]);
+  if (fields.length !== 3 || new Set(fields).size !== 3) {
+    return undefined;
+  }
+  return parts;
+};
+
+// Each token gets its own formatter. Formatting the fields together lets
+// Intl apply the locale's pattern, which can change the requested widths.
+const formatDateCustomMem = memoizeOne(
+  (format: string | undefined, language: string, timeZone: string) => {
+    const parts = format ? parseCustomDateFormat(format) : undefined;
+    return parts?.map((part) => {
+      if (!(part in CUSTOM_DATE_TOKENS)) {
+        return part;
+      }
+      const [field, style] = CUSTOM_DATE_TOKENS[part];
+      return {
+        field,
+        formatter: new Intl.DateTimeFormat(language, {
+          [field]: style,
+          timeZone,
+        }),
+      };
+    });
+  }
+);
+
 // 10/08/2021
 export const formatDateNumeric = (
   dateObj: Date,
   locale: FrontendLocaleData,
   config: HassConfig
 ) => {
+  if (locale.date_format === DateFormat.custom) {
+    const custom = formatDateCustomMem(
+      locale.date_format_custom,
+      locale.language,
+      resolveTimeZone(locale.time_zone, config.time_zone)
+    );
+    if (custom) {
+      return custom
+        .map((part) =>
+          typeof part === "string"
+            ? part
+            : part.formatter
+                .formatToParts(dateObj)
+                .find(({ type }) => type === part.field)?.value
+        )
+        .join("");
+    }
+  }
+
   const formatter = formatDateNumericMem(locale, config.time_zone);
 
+  // A custom format that is missing or not valid falls back to the language
   if (
     locale.date_format === DateFormat.language ||
-    locale.date_format === DateFormat.system
+    locale.date_format === DateFormat.system ||
+    locale.date_format === DateFormat.custom
   ) {
     return formatter.format(dateObj);
   }
@@ -263,24 +340,40 @@ const formatDateWeekdayShortDateMem = memoizeOne(
 );
 
 /**
- * Format a date as YYYY-MM-DD. Uses "en-CA" because it's the only
- * Intl locale that natively outputs ISO 8601 date format.
+ * Format a date as YYYY-MM-DD.
  * Locale/config are only used to resolve the time zone.
+ *
+ * The date is built from its parts, with Latin digits and the Gregorian
+ * calendar, instead of relying on the output of a locale. The polyfilled
+ * Intl.DateTimeFormat only has data for the user's language, so asking it for
+ * "en-CA" returns that language's date order and digits.
  */
 export const formatISODateOnly = (
   dateObj: Date,
   locale: FrontendLocaleData,
   config: HassConfig
 ) => {
-  const timeZone = resolveTimeZone(locale.time_zone, config.time_zone);
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    timeZone,
-  });
-  return formatter.format(dateObj);
+  const formatter = formatISODateOnlyMem(
+    resolveTimeZone(locale.time_zone, config.time_zone)
+  );
+  const parts: Partial<Record<Intl.DateTimeFormatPartTypes, string>> = {};
+  for (const part of formatter.formatToParts(dateObj)) {
+    parts[part.type] = part.value;
+  }
+  return `${parts.year}-${parts.month}-${parts.day}`;
 };
+
+const formatISODateOnlyMem = memoizeOne(
+  (timeZone: string) =>
+    new Intl.DateTimeFormat("en-CA", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      numberingSystem: "latn",
+      calendar: "gregory",
+      timeZone,
+    })
+);
 
 // 2026-08-10/2026-08-15
 export const formatCallyDateRange = (
@@ -294,3 +387,26 @@ export const formatCallyDateRange = (
 
   return `${startDate}/${endDate}`;
 };
+
+/**
+ * August 2021, for calendar days coming out of cally.
+ *
+ * cally hands out calendar days as `Date` objects anchored to UTC midnight, and
+ * formats its own headings in UTC too. Anything derived from a cally event has
+ * to be formatted the same way: the resolved time zone shifts the day back for
+ * negative UTC offsets, which becomes a wrong month — and in January a wrong
+ * year — whenever the day is the 1st.
+ */
+export const formatCallyMonthYear = (
+  dateObj: Date,
+  locale: FrontendLocaleData
+) => formatCallyMonthYearMem(locale.language).format(dateObj);
+
+const formatCallyMonthYearMem = memoizeOne(
+  (language: string) =>
+    new Intl.DateTimeFormat(language, {
+      month: "long",
+      year: "numeric",
+      timeZone: "UTC",
+    })
+);

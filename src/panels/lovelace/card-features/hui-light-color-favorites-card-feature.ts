@@ -2,8 +2,17 @@ import { ResizeController } from "@lit-labs/observers/resize-controller";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing, unsafeCSS } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { computeDomain } from "../../../common/entity/compute_domain";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import { SkeletonLoadingController } from "../../../components/skeleton/skeleton-loading-controller";
+import { ConnectionSubscriptionController } from "../../../data/connection-subscription-controller";
+import { apiContext } from "../../../data/context";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import {
   computeDefaultFavoriteColors,
@@ -11,7 +20,7 @@ import {
   type LightColor,
   lightSupportsFavoriteColors,
 } from "../../../data/light";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistant, HomeAssistantApi } from "../../../types";
 import type { LovelaceCardFeature } from "../types";
 import { cardFeatureStyles } from "./common/card-feature-styles";
 import type {
@@ -20,13 +29,21 @@ import type {
 } from "./types";
 import {
   type EntityRegistryEntry,
-  subscribeEntityRegistry,
+  subscribeEntityRegistryEntries,
 } from "../../../data/entity/entity_registry";
 import "../../../dialogs/more-info/components/lights/ha-favorite-color-button";
 import { actionHandler } from "../common/directives/action-handler-directive";
+import { getMoreInfoHintCardFeatureEditor } from "./get-more-info-hint-card-feature-editor";
 
 const PILL_GAP = 8;
 const PILL_MIN_SIZE = 32;
+
+const supportsLightColorFavoritesCardFeatureFromState = (
+  stateObj: HassEntityState
+) => {
+  const domain = computeDomain(stateObj.entity_id);
+  return domain === "light" && lightSupportsFavoriteColors(stateObj);
+};
 
 export const supportsLightColorFavoritesCardFeature = (
   hass: HomeAssistant,
@@ -36,8 +53,7 @@ export const supportsLightColorFavoritesCardFeature = (
     ? hass.states[context.entity_id]
     : undefined;
   if (!stateObj) return false;
-  const domain = computeDomain(stateObj.entity_id);
-  return domain === "light" && lightSupportsFavoriteColors(stateObj);
+  return supportsLightColorFavoritesCardFeatureFromState(stateObj);
 };
 
 @customElement("hui-light-color-favorites-card-feature")
@@ -45,9 +61,19 @@ class HuiLightColorFavoritesCardFeature
   extends LitElement
   implements LovelaceCardFeature
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  private _stateObj?: LightEntity | null;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _config?: LightColorFavoritesCardFeatureConfig;
 
@@ -55,7 +81,11 @@ class HuiLightColorFavoritesCardFeature
 
   @state() private _favoriteColors: LightColor[] = [];
 
-  private _unsubEntityRegistry?: UnsubscribeFunc;
+  // The favourites are read from the entity's settings
+  protected readonly _skeletonLoading = new SkeletonLoadingController(
+    this,
+    () => Boolean(this.context?.entity_id) && this._entry === undefined
+  );
 
   private _resizeController = new ResizeController(this, {
     callback: (entries) => {
@@ -67,59 +97,29 @@ class HuiLightColorFavoritesCardFeature
     },
   });
 
-  public connectedCallback() {
-    super.connectedCallback();
-    this._subscribeEntityEntry();
-  }
-
-  public disconnectedCallback() {
-    super.disconnectedCallback();
-    this._unsubscribeEntityRegistry();
-  }
-
-  private _unsubscribeEntityRegistry() {
-    if (this._unsubEntityRegistry) {
-      this._unsubEntityRegistry();
-      this._unsubEntityRegistry = undefined;
-    }
-  }
-
-  private _subscribeEntityEntry() {
-    if (this.hass && this.context?.entity_id) {
-      const id = this.context.entity_id;
-      try {
-        this._unsubEntityRegistry = subscribeEntityRegistry(
-          this.hass!.connection,
+  constructor() {
+    super();
+    new ConnectionSubscriptionController(this, {
+      enabled: () => Boolean(this.context?.entity_id),
+      key: () => this.context?.entity_id,
+      subscribe: (connection) => {
+        const entityId = this.context!.entity_id!;
+        return subscribeEntityRegistryEntries(
+          connection,
+          { entity_ids: [entityId] },
           (entries) => {
-            const entry = entries.find((e) => e.entity_id === id);
-            if (entry) {
-              this._entry = entry;
-            }
+            this._entry = entries[entityId];
           }
         );
-      } catch (_e) {
-        this._entry = null;
-      }
-    }
+      },
+    });
   }
 
   private get _maxVisible() {
     return this._resizeController.value ?? 0;
   }
 
-  private get _stateObj() {
-    if (!this.hass || !this.context || !this.context.entity_id) {
-      return undefined;
-    }
-    return this.hass.states[this.context.entity_id] as LightEntity | undefined;
-  }
-
-  protected updated(changedProps: PropertyValues): void {
-    if (changedProps.has("context")) {
-      this._unsubscribeEntityRegistry();
-      this._subscribeEntityEntry();
-    }
-
+  protected willUpdate(changedProps: PropertyValues): void {
     if (changedProps.has("_entry")) {
       if (this._entry?.options?.light?.favorite_colors) {
         this._favoriteColors = this._entry.options.light.favorite_colors;
@@ -137,6 +137,8 @@ class HuiLightColorFavoritesCardFeature
     };
   }
 
+  public static getConfigElement = getMoreInfoHintCardFeatureEditor;
+
   public setConfig(config: LightColorFavoritesCardFeatureConfig): void {
     if (!config) {
       throw new Error("Invalid configuration");
@@ -147,10 +149,9 @@ class HuiLightColorFavoritesCardFeature
   protected render() {
     if (
       !this._config ||
-      !this.hass ||
       !this.context ||
       !this._stateObj ||
-      !supportsLightColorFavoritesCardFeature(this.hass, this.context)
+      !supportsLightColorFavoritesCardFeatureFromState(this._stateObj)
     ) {
       return nothing;
     }
@@ -162,7 +163,7 @@ class HuiLightColorFavoritesCardFeature
         ${visibleColors.map(
           (color, index) => html`
             <ha-favorite-color-button
-              .label=${this.hass!.localize(
+              .label=${this._localize(
                 `ui.dialogs.more_info_control.light.favorite_color.set`,
                 { number: index }
               )}
@@ -186,7 +187,7 @@ class HuiLightColorFavoritesCardFeature
     const index = (ev.target! as any).index!;
 
     const favorite = this._favoriteColors[index];
-    this.hass!.callService("light", "turn_on", {
+    this._api.callService("light", "turn_on", {
       entity_id: this._stateObj!.entity_id,
       ...favorite,
     });

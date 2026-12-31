@@ -1,4 +1,3 @@
-import type { List } from "@material/mwc-list/mwc-list";
 import {
   mdiClock,
   mdiDelete,
@@ -19,34 +18,57 @@ import {
   endOfYear,
   isSameDay,
 } from "date-fns";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { PropertyValueMap, PropertyValues } from "lit";
+import type {
+  Connection,
+  HassConfig,
+  HassEntityState,
+  UnsubscribeFunc,
+} from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import { ifDefined } from "lit/directives/if-defined";
 import { repeat } from "lit/directives/repeat";
 import memoizeOne from "memoize-one";
-import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
-import { supportsFeature } from "../../../common/entity/supports-feature";
-import { caseInsensitiveStringCompare } from "../../../common/string/compare";
 import { calcDate } from "../../../common/datetime/calc_date";
 import { firstWeekdayIndex } from "../../../common/datetime/first_weekday";
+import { consume } from "../../../common/decorators/consume";
+import { consumeEntityState } from "../../../common/decorators/consume-context-entry";
+import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
+import type { HASSDomCurrentTargetEvent } from "../../../common/dom/fire_event";
+import { stopPropagation } from "../../../common/dom/stop_propagation";
+import { supportsFeature } from "../../../common/entity/supports-feature";
+import { caseInsensitiveStringCompare } from "../../../common/string/compare";
 import "../../../components/ha-card";
-import "../../../components/ha-check-list-item";
 import "../../../components/ha-checkbox";
+import type { HaCheckbox } from "../../../components/ha-checkbox";
 import "../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
 import "../../../components/ha-icon-button";
-import "../../../components/ha-list";
 import "../../../components/ha-markdown-element";
 import "../../../components/ha-relative-time";
-import "../../../components/ha-select";
 import "../../../components/ha-sortable";
 import "../../../components/ha-svg-icon";
+import "../../../components/item/ha-list-item-option";
+import type { HaListItemOption } from "../../../components/item/ha-list-item-option";
+import "../../../components/list/ha-list-selectable";
+import type { HaListSelectable } from "../../../components/list/ha-list-selectable";
 import "../../../components/input/ha-input";
 import type { HaInput } from "../../../components/input/ha-input";
-import { isUnavailableState } from "../../../data/entity/entity";
+import { SkeletonLoadingController } from "../../../components/skeleton/skeleton-loading-controller";
+import {
+  apiContext,
+  configContext,
+  connectionContext,
+  entitiesContext,
+  entityStatesHubContext,
+  formattersContext,
+  internationalizationContext,
+  uiContext,
+} from "../../../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../../../data/entity/entity";
 import type { TodoItem } from "../../../data/todo";
 import {
   TodoItemStatus,
@@ -59,10 +81,17 @@ import {
   updateItem,
 } from "../../../data/todo";
 import { showConfirmationDialog } from "../../../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../../../types";
+import type { Themes } from "../../../data/ws-themes";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+  HomeAssistantInternationalization,
+} from "../../../types";
 import { showTodoItemEditDialog } from "../../todo/show-dialog-todo-item-editor";
 import { findEntities } from "../common/find-entities";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
+import type { EntityStatesHub } from "../../../state/entity-states-hub";
 import type { LovelaceCard, LovelaceCardEditor } from "../types";
 import type { TodoListCardConfig } from "./types";
 
@@ -101,17 +130,87 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     return { type: "todo-list", entity: foundEntities[0] || "" };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: TodoListCardConfig;
 
   @state() private _entityId?: string;
 
+  @state()
+  @consumeEntityState({ entityIdPath: ["_entityId"] })
+  private _stateObj?: HassEntityState | null;
+
+  @consume({ context: entityStatesHubContext, subscribe: true })
+  private _hub?: EntityStatesHub;
+
+  @consume({ context: entitiesContext, subscribe: true })
+  protected _entities!: HomeAssistant["entities"];
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  protected _i18n!: HomeAssistantInternationalization;
+
+  @consume({ context: formattersContext, subscribe: true })
+  protected _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes!: Themes;
+
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ connection }) => connection,
+  })
+  private _connection!: Connection;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
   @state() private _items?: TodoItem[];
+
+  @state() private _itemsFailed = false;
+
+  private _wasUnavailable = false;
+
+  protected readonly _skeletonLoading = new SkeletonLoadingController(
+    this,
+    () =>
+      !!this._stateObj &&
+      // An unavailable list may never send its items
+      this._stateObj.state !== UNAVAILABLE &&
+      this._stateObj.state !== UNKNOWN &&
+      this._items === undefined &&
+      !this._itemsFailed
+  );
+
+  /* Stand-ins for the items while they load, as many as the list's state
+     says are still to do. They're drawn hidden, so a skeleton over the card
+     takes the space the items will. */
+  private _placeholderItems = memoizeOne((count: number): TodoItem[] =>
+    Array.from({ length: count }, (_, index) => ({
+      uid: `placeholder-${index}`,
+      // Hidden, only their length counts
+      summary: "x".repeat([14, 9, 18, 11][index % 4]),
+      status: TodoItemStatus.NeedsAction,
+    }))
+  );
 
   @state() private _reordering = false;
 
   @query("ha-input", true) private _input!: HaInput;
+
+  @query("ha-list-selectable") private _list?: HaListSelectable;
 
   private _unsubItems?: Promise<UnsubscribeFunc>;
 
@@ -163,7 +262,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
           caseInsensitiveStringCompare(
             a.summary,
             b.summary,
-            this.hass?.locale.language
+            this._i18n?.locale.language
           )
       );
     }
@@ -282,8 +381,8 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     date: Date,
     calendar: { period: string; offset?: number }
   ): Date | undefined {
-    const locale = this.hass!.locale;
-    const config = this.hass!.config;
+    const locale = this._i18n.locale;
+    const config = this._hassConfig;
     const offset = calendar.offset || 0;
     switch (calendar.period) {
       case "day":
@@ -308,20 +407,38 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
 
   private _setRefreshTimer() {
     this._clearRefreshTimer();
-    if (!this.hass || !this._config?.due_date_period) {
+    if (!this._i18n || !this._hassConfig) {
       return;
     }
+    // Due labels such as "Today" and the overdue styling depend on the time,
+    // so refresh at midnight or at the next item deadline, whichever is first.
     const nowDate = new Date();
-    const timeout = calcDate(
+    const now = nowDate.getTime();
+    let refreshAt = calcDate(
       nowDate,
       endOfDay,
-      this.hass.locale,
-      this.hass.config
+      this._i18n.locale,
+      this._hassConfig
+    ).getTime();
+    // "Today" follows the browser day, which can end before the day in the
+    // configured time zone does.
+    const browserMidnight = endOfDay(nowDate).getTime();
+    if (browserMidnight < refreshAt) {
+      refreshAt = browserMidnight;
+    }
+    for (const item of this._items ?? []) {
+      const due = this._getDueDate(item)?.getTime();
+      if (due !== undefined && due > now && due < refreshAt) {
+        refreshAt = due;
+      }
+    }
+    this._refreshTimer = window.setTimeout(
+      () => {
+        this._refreshTimer = undefined;
+        this.requestUpdate();
+      },
+      refreshAt - now + 1000
     );
-    this._refreshTimer = window.setTimeout(() => {
-      this._refreshTimer = undefined;
-      this.requestUpdate();
-    }, timeout.getTime() - nowDate.getTime());
   }
 
   private _clearRefreshTimer() {
@@ -332,95 +449,129 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     this._refreshTimer = undefined;
   }
 
-  public willUpdate(
-    changedProperties: PropertyValueMap<any> | Map<PropertyKey, unknown>
-  ): void {
+  public willUpdate(changedProperties: PropertyValues): void {
+    // A missing entity counts too, so its return is a way back
+    const unavailable =
+      !this._stateObj ||
+      this._stateObj.state === UNAVAILABLE ||
+      this._stateObj.state === UNKNOWN;
+
+    // The list is back after being unavailable
+    const cameBack = this._wasUnavailable && !unavailable;
+
+    this._wasUnavailable = unavailable;
+
     if (!this.hasUpdated) {
       if (!this._entityId) {
         this._entityId = this.getEntityId();
       }
       this._subscribeItems();
-    } else if (changedProperties.has("_entityId") || !this._items) {
+    } else if (
+      changedProperties.has("_entityId") ||
+      // A failed subscription isn't retried on every update, which would
+      // loop, only when the entity changes, the card connects again, or the
+      // list comes back after being unavailable
+      (!this._items && !this._itemsFailed) ||
+      (this._itemsFailed && cameBack)
+    ) {
       this._items = undefined;
       this._subscribeItems();
     }
 
-    if (!this._refreshTimer) {
+    if (!this._refreshTimer || changedProperties.has("_items")) {
       this._setRefreshTimer();
     }
   }
 
   protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._themes) {
       return;
     }
 
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
     const oldConfig = changedProps.get("_config") as
-      | TodoListCardConfig
-      | undefined;
+      TodoListCardConfig | undefined;
 
     if (
-      (changedProps.has("hass") && oldHass?.themes !== this.hass.themes) ||
+      changedProps.has("_themes") ||
       (changedProps.has("_config") && oldConfig?.theme !== this._config.theme)
     ) {
-      applyThemesOnElement(this, this.hass.themes, this._config.theme);
+      applyThemesOnElement(this, this._themes, this._config.theme);
     }
   }
 
   protected render() {
-    if (!this._config || !this.hass || !this._entityId) {
+    if (!this._config || !this._i18n || !this._entityId) {
       return nothing;
     }
 
-    const stateObj = this.hass.states[this._entityId];
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._entityId)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._i18n.localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
-    const unavailable = isUnavailableState(stateObj.state);
+    const unavailable =
+      stateObj.state === UNAVAILABLE || stateObj.state === UNKNOWN;
+
+    // While the items load, as many hidden rows as the list says are to do
+    const toDo = Number(stateObj.state);
+
+    const placeholders =
+      this._items === undefined &&
+      // Stand-ins are only for loading, not after the items failed
+      !this._itemsFailed &&
+      Number.isInteger(toDo) &&
+      toDo > 0
+        ? this._placeholderItems(Math.min(toDo, 50))
+        : undefined;
+
+    const items = this._items ?? placeholders;
+
+    // Stand-ins have no due date, so a due date filter would drop them all
+    const dueDatePeriod = placeholders
+      ? undefined
+      : this._config.due_date_period;
 
     // Discard memoization when we rollover to a new day, so filters can be recalculated
-    const memoTime = this._config.due_date_period
+    const memoTime = dueDatePeriod
       ? calcDate(
           new Date(),
           endOfDay,
-          this.hass.locale,
-          this.hass.config
+          this._i18n.locale,
+          this._hassConfig
         ).getTime()
       : 0;
 
     const checkedItems = this._getCheckedItems(
-      this._items,
+      items,
       this._config.display_order,
-      this._config.due_date_period,
+      dueDatePeriod,
       memoTime
     );
     const uncheckedItems = this._getUncheckedItems(
-      this._items,
+      items,
       this._config.display_order,
-      this._config.due_date_period,
+      dueDatePeriod,
       memoTime
     );
 
     const itemsWithoutStatus = this._getItemsWithoutStatus(
-      this._items,
+      items,
       this._config.display_order,
-      this._config.due_date_period,
+      dueDatePeriod,
       memoTime
     );
 
     const reorderableItems = this._reordering
       ? this._getUncheckedAndItemsWithoutStatus(
-          this._items,
+          items,
           this._config.display_order,
-          this._config.due_date_period,
+          dueDatePeriod,
           memoTime
         )
       : undefined;
@@ -432,135 +583,171 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
           "has-header": "title" in this._config,
         })}
       >
-        ${!this._config.hide_create &&
-        this._todoListSupportsFeature(TodoListEntityFeature.CREATE_TODO_ITEM)
-          ? html`
-              <div class="addRow">
-                <ha-input
-                  .placeholder=${this.hass!.localize(
-                    "ui.panel.lovelace.cards.todo-list.add_item"
-                  )}
-                  @keydown=${this._addKeyPress}
-                  .disabled=${unavailable}
-                >
-                  <ha-icon-button
-                    slot="end"
-                    class="addButton"
-                    .path=${mdiPlus}
-                    .title=${this.hass!.localize(
+        ${
+          !this._config.hide_create &&
+          this._todoListSupportsFeature(TodoListEntityFeature.CREATE_TODO_ITEM)
+            ? html`
+                <div class="addRow">
+                  <ha-input
+                    .placeholder=${this._i18n.localize(
                       "ui.panel.lovelace.cards.todo-list.add_item"
                     )}
+                    enterkeyhint="done"
+                    @keydown=${this._addKeyPress}
                     .disabled=${unavailable}
-                    @click=${this._addItem}
                   >
-                  </ha-icon-button>
-                </ha-input>
-              </div>
-            `
-          : nothing}
+                    <ha-icon-button
+                      slot="end"
+                      class="addButton"
+                      .path=${mdiPlus}
+                      .label=${this._i18n.localize(
+                        "ui.panel.lovelace.cards.todo-list.add_item"
+                      )}
+                      .disabled=${unavailable}
+                      @click=${this._addItem}
+                    >
+                    </ha-icon-button>
+                  </ha-input>
+                </div>
+              `
+            : nothing
+        }
         <ha-sortable
+          class=${classMap({ placeholder: placeholders !== undefined })}
+          ?inert=${placeholders !== undefined}
+          aria-hidden=${ifDefined(placeholders ? "true" : undefined)}
           handle-selector="ha-svg-icon"
           draggable-selector=".draggable"
           .disabled=${!this._reordering}
           @item-moved=${this._itemMoved}
         >
-          <ha-list wrapFocus multi>
-            ${!uncheckedItems.length && !itemsWithoutStatus.length
-              ? html`<p class="empty">
-                  ${this.hass.localize(
-                    "ui.panel.lovelace.cards.todo-list.no_unchecked_items"
-                  )}
-                </p>`
-              : this._reordering
-                ? html`<div class="header" role="separator">
-                      <h2>
-                        ${this.hass!.localize(
-                          "ui.panel.lovelace.cards.todo-list.reorder_items"
-                        )}
-                      </h2>
-                      ${this._renderMenu(this._config, unavailable)}
-                    </div>
-                    ${this._renderItems(reorderableItems ?? [], unavailable)}`
-                : nothing}
-            ${!this._reordering && uncheckedItems.length
-              ? html`
-                  ${!this._config.hide_section_headers
-                    ? html`<div class="header">
-                        <h2>
-                          ${this.hass!.localize(
-                            "ui.panel.lovelace.cards.todo-list.unchecked_items"
-                          )}
-                        </h2>
-                        ${this._renderMenu(this._config, unavailable)}
-                      </div>`
-                    : nothing}
-                  ${this._renderItems(uncheckedItems, unavailable)}
-                `
-              : nothing}
-            ${!this._reordering && itemsWithoutStatus.length
-              ? html`
-                  <div>
-                    ${uncheckedItems.length
-                      ? html`<div class="divider" role="separator"></div>`
-                      : nothing}
-                    <div class="header" role="separator">
-                      <h2>
-                        ${this.hass!.localize(
-                          "ui.panel.lovelace.cards.todo-list.no_status_items"
-                        )}
-                      </h2>
-                      ${!uncheckedItems.length
-                        ? this._renderMenu(this._config, unavailable)
-                        : nothing}
-                    </div>
-                  </div>
-                  ${this._renderItems(itemsWithoutStatus, unavailable)}
-                `
-              : nothing}
-            ${!this._config.hide_completed && checkedItems.length
-              ? html`
-                  <div>
-                    <div class="divider" role="separator"></div>
-                    ${!this._config.hide_section_headers
-                      ? html`<div class="header">
+          <ha-list-selectable
+            wrap-focus
+            multi
+            controlled
+            aria-label=${
+              this._config.title || this._formatters.formatEntityName(stateObj)
+            }
+          >
+            ${
+              !items
+                ? nothing
+                : !uncheckedItems.length && !itemsWithoutStatus.length
+                  ? html`<p class="empty">
+                      ${this._i18n.localize(
+                        "ui.panel.lovelace.cards.todo-list.no_unchecked_items"
+                      )}
+                    </p>`
+                  : this._reordering
+                    ? html`<div class="header" role="separator">
                           <h2>
-                            ${this.hass!.localize(
-                              "ui.panel.lovelace.cards.todo-list.checked_items"
+                            ${this._i18n.localize(
+                              "ui.panel.lovelace.cards.todo-list.reorder_items"
                             )}
                           </h2>
-                          ${this._todoListSupportsFeature(
-                            TodoListEntityFeature.DELETE_TODO_ITEM
-                          )
-                            ? html`<ha-dropdown
-                                @wa-select=${this._handleCompletedMenuSelect}
-                                placement="bottom-end"
-                              >
-                                <ha-icon-button
-                                  slot="trigger"
-                                  .path=${mdiDotsVertical}
-                                ></ha-icon-button>
-                                <ha-dropdown-item
-                                  value="clear"
-                                  variant="danger"
-                                >
-                                  ${this.hass!.localize(
-                                    "ui.panel.lovelace.cards.todo-list.clear_items"
-                                  )}
-                                  <ha-svg-icon
-                                    slot="icon"
-                                    .path=${mdiDeleteSweep}
-                                  >
-                                  </ha-svg-icon>
-                                </ha-dropdown-item>
-                              </ha-dropdown>`
-                            : nothing}
-                        </div>`
-                      : nothing}
-                  </div>
-                  ${this._renderItems(checkedItems, unavailable)}
-                `
-              : nothing}
-          </ha-list>
+                          ${this._renderMenu(this._config, unavailable)}
+                        </div>
+                        ${this._renderItems(reorderableItems ?? [], unavailable)}`
+                    : nothing
+            }
+            ${
+              !this._reordering && uncheckedItems.length
+                ? html`
+                    ${
+                      !this._config.hide_section_headers
+                        ? html`<div class="header">
+                            <h2>
+                              ${this._i18n.localize(
+                                "ui.panel.lovelace.cards.todo-list.unchecked_items"
+                              )}
+                            </h2>
+                            ${this._renderMenu(this._config, unavailable)}
+                          </div>`
+                        : nothing
+                    }
+                    ${this._renderItems(uncheckedItems, unavailable)}
+                  `
+                : nothing
+            }
+            ${
+              !this._reordering && itemsWithoutStatus.length
+                ? html`
+                    <div>
+                      ${
+                        uncheckedItems.length
+                          ? html`<div class="divider" role="separator"></div>`
+                          : nothing
+                      }
+                      <div class="header" role="separator">
+                        <h2>
+                          ${this._i18n.localize(
+                            "ui.panel.lovelace.cards.todo-list.no_status_items"
+                          )}
+                        </h2>
+                        ${
+                          !uncheckedItems.length
+                            ? this._renderMenu(this._config, unavailable)
+                            : nothing
+                        }
+                      </div>
+                    </div>
+                    ${this._renderItems(itemsWithoutStatus, unavailable)}
+                  `
+                : nothing
+            }
+            ${
+              !this._config.hide_completed && checkedItems.length
+                ? html`
+                    <div>
+                      <div class="divider" role="separator"></div>
+                      ${
+                        !this._config.hide_section_headers
+                          ? html`<div class="header">
+                              <h2>
+                                ${this._i18n.localize(
+                                  "ui.panel.lovelace.cards.todo-list.checked_items"
+                                )}
+                              </h2>
+                              ${
+                                this._todoListSupportsFeature(
+                                  TodoListEntityFeature.DELETE_TODO_ITEM
+                                )
+                                  ? html`<ha-dropdown
+                                      @wa-select=${this._handleCompletedMenuSelect}
+                                      placement="bottom-end"
+                                    >
+                                      <ha-icon-button
+                                        slot="trigger"
+                                        .path=${mdiDotsVertical}
+                                        .label=${this._i18n.localize(
+                                          "ui.common.menu"
+                                        )}
+                                      ></ha-icon-button>
+                                      <ha-dropdown-item
+                                        value="clear"
+                                        variant="danger"
+                                      >
+                                        ${this._i18n.localize(
+                                          "ui.panel.lovelace.cards.todo-list.clear_items"
+                                        )}
+                                        <ha-svg-icon
+                                          slot="icon"
+                                          .path=${mdiDeleteSweep}
+                                        >
+                                        </ha-svg-icon>
+                                      </ha-dropdown-item>
+                                    </ha-dropdown>`
+                                  : nothing
+                              }
+                            </div>`
+                          : nothing
+                      }
+                    </div>
+                    ${this._renderItems(checkedItems, unavailable)}
+                  `
+                : nothing
+            }
+          </ha-list-selectable>
         </ha-sortable>
       </ha-card>
     `;
@@ -577,9 +764,10 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
           <ha-icon-button
             slot="trigger"
             .path=${mdiDotsVertical}
+            .label=${this._i18n.localize("ui.common.menu")}
           ></ha-icon-button>
           <ha-dropdown-item value="reorder">
-            ${this.hass!.localize(
+            ${this._i18n.localize(
               this._reordering
                 ? "ui.panel.lovelace.cards.todo-list.exit_reorder_items"
                 : "ui.panel.lovelace.cards.todo-list.reorder_items"
@@ -617,9 +805,9 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
           const today =
             due && !item.due!.includes("T") && isSameDay(new Date(), due);
           return html`
-            <ha-check-list-item
-              left
-              .hasMeta=${showReorder || showDelete}
+            <ha-list-item-option
+              appearance="line"
+              .value=${item.uid}
               class="editRow ${classMap({
                 draggable: item.status !== TodoItemStatus.Completed,
                 completed: item.status === TodoItemStatus.Completed,
@@ -627,67 +815,82 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
               })}"
               .selected=${item.status === TodoItemStatus.Completed}
               .disabled=${unavailable}
-              .checkboxDisabled=${!this._todoListSupportsFeature(
-                TodoListEntityFeature.UPDATE_TODO_ITEM
-              )}
-              .indeterminate=${!item.status}
-              .noninteractive=${!this._todoListSupportsFeature(
-                TodoListEntityFeature.UPDATE_TODO_ITEM
-              )}
-              .itemId=${item.uid}
-              @change=${this._completeItem}
-              @click=${this._itemTap}
-              @request-selected=${this._requestSelected}
               @keydown=${this._handleKeydown}
+              @click=${this._itemTap}
             >
-              <div class="column">
+              <ha-checkbox
+                slot="start"
+                tabindex="-1"
+                .value=${item.uid}
+                .checked=${item.status === TodoItemStatus.Completed}
+                .indeterminate=${!item.status}
+                .disabled=${
+                  unavailable ||
+                  !this._todoListSupportsFeature(
+                    TodoListEntityFeature.UPDATE_TODO_ITEM
+                  )
+                }
+                .accessibleLabel=${item.summary}
+                @click=${stopPropagation}
+                @change=${this._completeCheckboxItem}
+              ></ha-checkbox>
+              <div slot="headline" class="column">
                 <span class="summary">${item.summary}</span>
-                ${item.description
-                  ? html`<ha-markdown-element
-                      class="description"
-                      .content=${item.description}
-                    ></ha-markdown-element>`
-                  : nothing}
-                ${due
-                  ? html`<div class="due ${due < new Date() ? "overdue" : ""}">
-                      <ha-svg-icon .path=${mdiClock}></ha-svg-icon>${today
-                        ? this.hass!.localize(
-                            "ui.panel.lovelace.cards.todo-list.today"
-                          )
-                        : html`<ha-relative-time
-                            capitalize
-                            .hass=${this.hass}
-                            .datetime=${due}
-                          ></ha-relative-time>`}
-                    </div>`
-                  : nothing}
+                ${
+                  item.description
+                    ? html`<ha-markdown-element
+                        class="description"
+                        .content=${item.description}
+                      ></ha-markdown-element>`
+                    : nothing
+                }
+                ${
+                  due
+                    ? html`<div
+                        class="due ${due < new Date() ? "overdue" : ""}"
+                      >
+                        <ha-svg-icon .path=${mdiClock}></ha-svg-icon>${
+                          today
+                            ? this._i18n.localize(
+                                "ui.panel.lovelace.cards.todo-list.today"
+                              )
+                            : html`<ha-relative-time
+                                capitalize
+                                .datetime=${due}
+                              ></ha-relative-time>`
+                        }
+                      </div>`
+                    : nothing
+                }
               </div>
-              ${showReorder
-                ? html`
-                    <ha-svg-icon
-                      .title=${this.hass!.localize(
-                        "ui.panel.lovelace.cards.todo-list.drag_and_drop"
-                      )}
-                      class="reorderButton handle"
-                      .path=${mdiDragHorizontalVariant}
-                      slot="meta"
-                    >
-                    </ha-svg-icon>
-                  `
-                : showDelete
-                  ? html`<ha-icon-button
-                      .title=${this.hass!.localize(
-                        "ui.panel.lovelace.cards.todo-list.delete_item"
-                      )}
-                      class="deleteItemButton"
-                      .path=${mdiDelete}
-                      .itemId=${item.uid}
-                      slot="meta"
-                      @click=${this._deleteItem}
-                    >
-                    </ha-icon-button>`
-                  : nothing}
-            </ha-check-list-item>
+              ${
+                showReorder
+                  ? html`
+                      <ha-svg-icon
+                        .title=${this._i18n.localize(
+                          "ui.panel.lovelace.cards.todo-list.drag_and_drop"
+                        )}
+                        class="reorderButton handle"
+                        .path=${mdiDragHorizontalVariant}
+                        slot="end"
+                      >
+                      </ha-svg-icon>
+                    `
+                  : showDelete
+                    ? html`<ha-icon-button
+                        .label=${this._i18n.localize(
+                          "ui.panel.lovelace.cards.todo-list.delete_item"
+                        )}
+                        class="deleteItemButton"
+                        .path=${mdiDelete}
+                        .itemId=${item.uid}
+                        slot="end"
+                        @click=${this._deleteItem}
+                      >
+                      </ha-icon-button>`
+                    : nothing
+              }
+            </ha-list-item-option>
           `;
         }
       )}
@@ -695,8 +898,8 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
   }
 
   private _todoListSupportsFeature(feature: number): boolean {
-    const entityStateObj = this.hass!.states[this._entityId!];
-    return entityStateObj && supportsFeature(entityStateObj, feature);
+    const entityStateObj = this._stateObj;
+    return !!entityStateObj && supportsFeature(entityStateObj, feature);
   }
 
   private async _subscribeItems(): Promise<void> {
@@ -704,76 +907,130 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
       this._unsubItems.then((unsub) => unsub());
       this._unsubItems = undefined;
     }
-    if (!this.hass || !this._entityId) {
+    if (!this._connection || !this._entityId) {
       return;
     }
-    if (!(this._entityId in this.hass.states)) {
+    if (!this._hub?.get(this._entityId)) {
       return;
     }
-    this._unsubItems = subscribeItems(this.hass!, this._entityId, (update) => {
-      this._items = update.items;
+
+    this._itemsFailed = false;
+
+    const subscription = subscribeItems(
+      this._connection,
+      this._entityId,
+      (update) => {
+        this._items = update.items;
+      }
+    );
+
+    // Without items to wait for, the card stops loading, so its controls
+    // aren't left covered. Only the current request decides.
+    subscription.catch(() => {
+      if (this._unsubItems === subscription) {
+        this._itemsFailed = true;
+      }
     });
+
+    this._unsubItems = subscription;
   }
 
   private _getItem(itemId: string) {
     return this._items?.find((item) => item.uid === itemId);
   }
 
-  private _requestSelected(ev: Event): void {
-    ev.stopPropagation();
+  private _completeCheckboxItem(
+    ev: Event & HASSDomCurrentTargetEvent<HaCheckbox>
+  ): void {
+    if (ev.currentTarget.value) {
+      this._completeItem(ev.currentTarget.value);
+    }
   }
 
-  private _handleKeydown(ev) {
+  private _handleKeydown(
+    ev: KeyboardEvent & HASSDomCurrentTargetEvent<HaListItemOption>
+  ): void {
+    const isCheckbox = ev
+      .composedPath()
+      .some(
+        (el) => el instanceof HTMLElement && el.localName === "ha-checkbox"
+      );
     if (ev.key === " ") {
-      this._completeItem(ev);
+      if (isCheckbox) {
+        ev.stopPropagation();
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      this._completeItem(ev.currentTarget.value!, true);
       return;
     }
     if (ev.key === "Enter") {
+      if (ev.target !== ev.currentTarget) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
       this._itemTap(ev);
     }
   }
 
-  private _itemTap(ev): void {
+  private _itemTap(
+    ev: Event & HASSDomCurrentTargetEvent<HaListItemOption>
+  ): void {
+    ev.stopPropagation();
     if (
       !this._config!.item_tap_action ||
       this._config!.item_tap_action === ITEM_TAP_ACTION_EDIT
     ) {
       this._openItem(ev);
     } else if (this._config!.item_tap_action === ITEM_TAP_ACTION_TOGGLE) {
-      this._completeItem(ev);
+      this._completeItem(ev.currentTarget.value!, ev.type === "keydown");
     }
   }
 
-  private _openItem(ev): void {
-    ev.stopPropagation();
-
+  private _openItem(
+    ev: Event & HASSDomCurrentTargetEvent<HaListItemOption>
+  ): void {
     if (
       ev
         .composedPath()
-        .find((el) => ["input", "a", "button"].includes(el.localName))
+        .find(
+          (el) =>
+            el instanceof Element &&
+            ["input", "a", "button"].includes(el.localName)
+        )
     ) {
       return;
     }
 
-    const item = this._getItem(ev.currentTarget.itemId);
+    const item = this._getItem(ev.currentTarget.value!);
     showTodoItemEditDialog(this, {
       entity: this._entityId!,
       item,
     });
   }
 
-  private async _completeItem(ev): Promise<void> {
-    let focusedIndex: number | undefined;
-    let list: List | undefined;
-    if (ev.type === "keydown") {
-      list = this.renderRoot.querySelector("ha-list")!;
-      focusedIndex = list.getFocusedItemIndex();
+  private async _completeItem(
+    itemId: string,
+    restoreFocus = false
+  ): Promise<void> {
+    if (
+      !this._todoListSupportsFeature(TodoListEntityFeature.UPDATE_TODO_ITEM)
+    ) {
+      return;
     }
-    const item = this._getItem(ev.currentTarget.itemId);
+
+    let focusedIndex: number | undefined;
+    const list = this._list;
+    if (restoreFocus && list) {
+      focusedIndex = list.getActiveItemIndex();
+    }
+    const item = this._getItem(itemId);
     if (!item) {
       return;
     }
-    await updateItem(this.hass!, this._entityId!, {
+    await updateItem(this._api.callService, this._entityId!, {
       uid: item.uid,
       summary: item.summary,
       status:
@@ -795,24 +1052,21 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
   }
 
   private _clearCompletedItems() {
-    if (!this.hass) {
-      return;
-    }
     const checkedItems = this._getCheckedItems(this._items);
     const uids = checkedItems.map((item: TodoItem) => item.uid);
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.lovelace.cards.todo-list.delete_confirm_title"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.lovelace.cards.todo-list.delete_confirm_text",
         { number: uids.length }
       ),
-      dismissText: this.hass.localize("ui.common.cancel"),
-      confirmText: this.hass.localize("ui.common.delete"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
+      confirmText: this._i18n.localize("ui.common.delete"),
       destructive: true,
       confirm: () => {
-        deleteItems(this.hass!, this._entityId!, uids);
+        deleteItems(this._api.callService, this._entityId!, uids);
       },
     });
   }
@@ -821,7 +1075,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     return this._input;
   }
 
-  private async _addItem(ev): Promise<void> {
+  private _addItem(ev) {
     const newItem = this._newItem;
     if (newItem.value!.length > 0) {
       if (this._config?.due_date_period) {
@@ -829,12 +1083,12 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
           summary: newItem.value!,
           status: TodoItemStatus.NeedsAction,
         };
-        await showTodoItemEditDialog(this, {
+        showTodoItemEditDialog(this, {
           entity: this._entityId!,
           item,
         });
       } else {
-        createItem(this.hass!, this._entityId!, {
+        createItem(this._api.callService, this._entityId!, {
           summary: newItem.value!,
         });
       }
@@ -851,7 +1105,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     if (!item) {
       return;
     }
-    deleteItems(this.hass!, this._entityId!, [item.uid]);
+    deleteItems(this._api.callService, this._entityId!, [item.uid]);
   }
 
   private _addKeyPress(ev): void {
@@ -883,7 +1137,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
   ) {
     let item: Element | undefined;
     let index = direction === "up" ? start - 1 : start;
-    while (item?.localName !== "ha-check-list-item") {
+    while (item?.localName !== "ha-list-item-option") {
       item = items[index];
       index = direction === "up" ? index - 1 : index + 1;
       if (!item) {
@@ -896,19 +1150,19 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
   private async _moveItem(oldIndex: number, newIndex: number) {
     await this.updateComplete;
 
-    const list = this.renderRoot.querySelector("ha-list")!;
+    const list = this._list!;
 
     const items = list.children;
 
-    const itemId = (items[oldIndex] as any).itemId as string;
+    const itemId = (items[oldIndex] as HaListItemOption).value!;
 
     const prevItemId = (
       this._findFirstItem(
         items,
         newIndex,
         newIndex < oldIndex ? "up" : "down"
-      ) as any
-    )?.itemId;
+      ) as HaListItemOption | undefined
+    )?.value;
 
     // Optimistic change
     const itemIndex = this._items!.findIndex((itm) => itm.uid === itemId);
@@ -922,7 +1176,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     }
     this._items = [...this._items!];
 
-    await moveItem(this.hass!, this._entityId!, itemId, prevItemId);
+    await moveItem(this._api.callWS, this._entityId!, itemId, prevItemId);
   }
 
   static styles = css`
@@ -946,6 +1200,10 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
       --ha-icon-button-size: 32px;
     }
 
+    ha-sortable.placeholder {
+      opacity: 0;
+    }
+
     .addRow,
     .header {
       display: flex;
@@ -954,11 +1212,11 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     }
 
     .header {
-      padding-left: 30px;
-      padding-right: 16px;
-      padding-inline-start: 30px;
-      padding-inline-end: 16px;
-      margin-top: 8px;
+      padding-left: var(--ha-space-4);
+      padding-right: var(--ha-space-4);
+      padding-inline-start: var(--ha-space-4);
+      padding-inline-end: var(--ha-space-4);
+      margin-top: var(--ha-space-2);
       justify-content: space-between;
       direction: var(--direction);
     }
@@ -970,23 +1228,20 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     }
 
     .empty {
-      padding: 16px 32px;
+      padding: var(--ha-space-4) var(--ha-space-8);
       display: inline-block;
     }
 
     .item {
-      margin-top: 8px;
+      margin-top: var(--ha-space-2);
     }
 
-    ha-check-list-item {
-      --mdc-list-item-meta-size: 56px;
-      min-height: 56px;
+    ha-list-item-option {
+      --ha-row-item-min-height: 40px;
       height: auto;
-    }
-
-    ha-check-list-item.multiline {
-      align-items: flex-start;
-      --check-list-item-graphic-margin-top: 8px;
+      --ha-row-item-padding-inline: var(--ha-space-5);
+      --ha-list-item-selected-background: transparent;
+      color: var(--primary-text-color);
     }
 
     .row {
@@ -997,8 +1252,9 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
     .multiline .column {
       display: flex;
       flex-direction: column;
-      margin-top: 18px;
-      margin-bottom: 12px;
+      margin-top: var(--ha-space-2);
+      margin-bottom: var(--ha-space-2);
+      white-space: normal;
     }
 
     .completed .summary {
@@ -1052,7 +1308,7 @@ export class HuiTodoListCard extends LitElement implements LovelaceCard {
       cursor: move; /* fallback if grab cursor is unsupported */
       cursor: grab;
       height: 24px;
-      padding: 16px 4px;
+      padding: 0 4px;
     }
 
     .deleteItemButton {

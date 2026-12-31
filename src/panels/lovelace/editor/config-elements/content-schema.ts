@@ -1,0 +1,111 @@
+import type { HaFormSchema } from "../../../../components/ha-form/types";
+
+export interface TileContentFormConfig {
+  hide_state?: boolean;
+  state_content?: string | string[];
+  vertical?: boolean;
+  content_layout?: string;
+}
+
+export interface BadgeContentFormConfig {
+  show_name?: boolean;
+  show_state?: boolean;
+  show_icon?: boolean;
+  state_content?: string | string[];
+  displayed_elements?: string[];
+}
+
+export const colorSchema = {
+  name: "color",
+  selector: {
+    ui_color: {
+      default_color: "state",
+      include_state: true,
+    },
+  },
+} as const satisfies HaFormSchema;
+
+export const contentLayoutSchema = {
+  name: "content_layout",
+  required: true,
+  selector: {
+    select: {
+      mode: "box",
+      translation_key: "content_layout",
+      options: ["horizontal", "vertical"].map((value) => ({
+        value,
+        image: {
+          src: `/static/images/form/tile_content_layout_${value}.svg`,
+          src_dark: `/static/images/form/tile_content_layout_${value}_dark.svg`,
+          flip_rtl: true,
+        },
+      })),
+    },
+  },
+} as const satisfies HaFormSchema;
+
+export const displayedElementsSchema = {
+  name: "displayed_elements",
+  selector: {
+    select: {
+      mode: "list",
+      multiple: true,
+      translation_key: "displayed_elements",
+      options: ["name", "state", "icon"],
+    },
+  },
+} as const satisfies HaFormSchema;
+
+export const tileContentFormData = <T extends TileContentFormConfig>(
+  config: T
+): T => ({
+  ...config,
+  content_layout: config.vertical ? "vertical" : "horizontal",
+});
+
+export const tileContentConfigFromForm = <T extends TileContentFormConfig>(
+  value: T
+): T => {
+  const config = { ...value };
+
+  if (config.hide_state || !config.state_content) {
+    delete config.state_content;
+  }
+
+  if (config.content_layout) {
+    config.vertical = config.content_layout === "vertical";
+    delete config.content_layout;
+  }
+
+  return config;
+};
+
+export const badgeContentFormData = <T extends BadgeContentFormConfig>(
+  config: T
+): T => ({
+  ...config,
+  displayed_elements: [
+    ...(config.show_name ? ["name"] : []),
+    ...(config.show_state ? ["state"] : []),
+    ...(config.show_icon ? ["icon"] : []),
+  ],
+});
+
+export const badgeContentConfigFromForm = <T extends BadgeContentFormConfig>(
+  value: T
+): T => {
+  const config = { ...value };
+
+  if (!config.state_content) {
+    delete config.state_content;
+  }
+
+  if (config.displayed_elements) {
+    config.show_name = config.displayed_elements.includes("name");
+    config.show_state = config.displayed_elements.includes("state");
+    config.show_icon = config.displayed_elements.includes("icon");
+    delete config.displayed_elements;
+  }
+
+  return config;
+};

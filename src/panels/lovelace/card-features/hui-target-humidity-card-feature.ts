@@ -1,17 +1,49 @@
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeEntityState } from "../../../common/decorators/consume-context-entry";
 import { computeDomain } from "../../../common/entity/compute_domain";
+import { computeStateDomain } from "../../../common/entity/compute_state_domain";
+import { supportsFeature } from "../../../common/entity/supports-feature";
+import { PendingValueSync } from "../../../common/util/pending-value-sync";
+import type { HASSDomEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-control-slider";
+import type { ClimateEntity } from "../../../data/climate";
+import { ClimateEntityFeature } from "../../../data/climate";
+import {
+  apiContext,
+  formattersContext,
+  internationalizationContext,
+} from "../../../data/context";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import type { HumidifierEntity } from "../../../data/humidifier";
-import type { HomeAssistant } from "../../../types";
-import type { LovelaceCardFeature } from "../types";
+import type { FrontendLocaleData } from "../../../data/translation";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+} from "../../../types";
+import type { LovelaceCardFeature, LovelaceCardFeatureEditor } from "../types";
 import { cardFeatureStyles } from "./common/card-feature-styles";
 import type {
   LovelaceCardFeatureContext,
   TargetHumidityCardFeatureConfig,
 } from "./types";
+import "../../../components/ha-control-button-group";
+import "../../../components/ha-control-number-buttons";
+
+const supportsTargetHumidityCardFeatureFromState = (
+  stateObj: HassEntityState
+) => {
+  const domain = computeDomain(stateObj.entity_id);
+  return (
+    domain === "humidifier" ||
+    (domain === "climate" &&
+      supportsFeature(stateObj, ClimateEntityFeature.TARGET_HUMIDITY))
+  );
+};
 
 export const supportsTargetHumidityCardFeature = (
   hass: HomeAssistant,
@@ -21,8 +53,7 @@ export const supportsTargetHumidityCardFeature = (
     ? hass.states[context.entity_id]
     : undefined;
   if (!stateObj) return false;
-  const domain = computeDomain(stateObj.entity_id);
-  return domain === "humidifier";
+  return supportsTargetHumidityCardFeatureFromState(stateObj);
 };
 
 @customElement("hui-target-humidity-card-feature")
@@ -30,27 +61,44 @@ class HuiTargetHumidityCardFeature
   extends LitElement
   implements LovelaceCardFeature
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  private _stateObj?: HumidifierEntity | ClimateEntity | null;
+
+  @state()
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: ({ locale }) => locale,
+  })
+  private _locale?: FrontendLocaleData;
 
   @state() private _config?: TargetHumidityCardFeatureConfig;
 
   @state() private _targetHumidity?: number;
 
-  private get _stateObj() {
-    if (!this.hass || !this.context || !this.context.entity_id) {
-      return undefined;
-    }
-    return this.hass.states[this.context.entity_id!] as
-      | HumidifierEntity
-      | undefined;
-  }
+  private _pendingSync = new PendingValueSync();
 
   static getStubConfig(): TargetHumidityCardFeatureConfig {
     return {
       type: "target-humidity",
+      style: "slider",
     };
+  }
+
+  public static async getConfigElement(): Promise<LovelaceCardFeatureEditor> {
+    await import("../editor/config-elements/hui-target-humidity-card-feature-editor");
+    return document.createElement("hui-target-humidity-card-feature-editor");
   }
 
   public setConfig(config: TargetHumidityCardFeatureConfig): void {
@@ -62,19 +110,25 @@ class HuiTargetHumidityCardFeature
 
   protected willUpdate(changedProp: PropertyValues): void {
     super.willUpdate(changedProp);
-    if (
-      (changedProp.has("hass") || changedProp.has("context")) &&
-      this._stateObj
-    ) {
-      const oldHass = changedProp.get("hass") as HomeAssistant | undefined;
-      const oldStateObj = oldHass?.states[this.context!.entity_id!];
-      if (oldStateObj !== this._stateObj) {
-        this._targetHumidity = this._stateObj!.attributes.humidity;
-      }
+    if (!changedProp.has("_stateObj")) {
+      return;
+    }
+    const oldStateObj = changedProp.get("_stateObj") as
+      HassEntityState | null | undefined;
+    if (oldStateObj?.entity_id !== this._stateObj?.entity_id) {
+      this._pendingSync.reset();
+      this._syncTargetHumidity();
+    } else if (this._pendingSync.shouldSync()) {
+      this._syncTargetHumidity();
     }
   }
 
-  private _step = 1;
+  private _syncTargetHumidity() {
+    if (!this._stateObj) {
+      return;
+    }
+    this._targetHumidity = this._stateObj.attributes.humidity;
+  }
 
   private get _min() {
     return this._stateObj!.attributes.min_humidity ?? 0;
@@ -84,45 +138,70 @@ class HuiTargetHumidityCardFeature
     return this._stateObj!.attributes.max_humidity ?? 100;
   }
 
-  private _valueChanged(ev: CustomEvent) {
-    const value = (ev.detail as any).value;
-    if (isNaN(value)) return;
+  private _valueChanged(ev: HASSDomEvent<HASSDomEvents["value-changed"]>) {
+    const { value } = ev.detail;
+    if (typeof value !== "number" || isNaN(value)) return;
     this._targetHumidity = value;
     this._callService();
   }
 
   private _callService() {
-    this.hass!.callService("humidifier", "set_humidity", {
+    const domain = computeStateDomain(this._stateObj!);
+    const data = {
       entity_id: this._stateObj!.entity_id,
       humidity: this._targetHumidity,
-    });
+    };
+    return this._pendingSync.run(
+      () => this._api.callService(domain, "set_humidity", data),
+      () => this._syncTargetHumidity()
+    );
   }
 
   protected render() {
     if (
       !this._config ||
-      !this.hass ||
       !this.context ||
       !this._stateObj ||
-      !supportsTargetHumidityCardFeature(this.hass, this.context)
+      !supportsTargetHumidityCardFeatureFromState(this._stateObj)
     ) {
       return nothing;
     }
 
+    if (this._config.style === "buttons") {
+      return html`
+        <ha-control-button-group>
+          <ha-control-number-buttons
+            .value=${this._targetHumidity}
+            .min=${this._min}
+            .max=${this._max}
+            .disabled=${this._stateObj.state === UNAVAILABLE}
+            .step=${this._stateObj.attributes.target_humidity_step ?? 1}
+            @value-changed=${this._valueChanged}
+            .label=${this._formatters.formatEntityAttributeName(
+              this._stateObj,
+              "humidity"
+            )}
+            unit="%"
+            .locale=${this._locale}
+          ></ha-control-number-buttons>
+        </ha-control-button-group>
+      `;
+    }
+
     return html`
       <ha-control-slider
-        .value=${this._stateObj.attributes.humidity}
+        .value=${this._targetHumidity}
         .min=${this._min}
         .max=${this._max}
-        .step=${this._step}
         .disabled=${this._stateObj!.state === UNAVAILABLE}
+        .step=${this._stateObj.attributes.target_humidity_step ?? 1}
         @value-changed=${this._valueChanged}
-        .label=${this.hass.formatEntityAttributeName(
+        .label=${this._formatters.formatEntityAttributeName(
           this._stateObj,
           "humidity"
         )}
         unit="%"
-        .locale=${this.hass.locale}
+        .locale=${this._locale}
       ></ha-control-slider>
     `;
   }

@@ -6,15 +6,17 @@ const loadVoiceCommandDialog = () => import("./ha-voice-command-dialog");
 export interface VoiceCommandDialogParams {
   pipeline_id: "last_used" | "preferred" | string;
   start_listening?: boolean;
+  prompt?: string;
+  submit?: boolean;
 }
 
 export const showVoiceCommandDialog = (
   element: HTMLElement,
-  hass: HomeAssistant,
+  external: HomeAssistant["auth"]["external"],
   dialogParams: VoiceCommandDialogParams
 ): void => {
-  if (hass.auth.external?.config.hasAssist) {
-    hass.auth.external!.fireMessage({
+  if (external?.config.hasAssist) {
+    external.fireMessage({
       type: "assist/show",
       payload: {
         pipeline_id: dialogParams.pipeline_id,
@@ -31,6 +33,8 @@ export const showVoiceCommandDialog = (
       pipeline_id: dialogParams.pipeline_id,
       // Don't start listening by default for web
       start_listening: dialogParams.start_listening ?? false,
+      prompt: dialogParams.prompt,
+      submit: dialogParams.submit ?? false,
     },
   });
 };

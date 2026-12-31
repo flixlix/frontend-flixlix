@@ -1,226 +1,262 @@
-import { mdiFilterVariantRemove, mdiTextureBox } from "@mdi/js";
+import type { ContextType } from "@lit/context";
+import { mdiFilterVariantRemove } from "@mdi/js";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import { classMap } from "lit/directives/class-map";
-import { repeat } from "lit/directives/repeat";
+import { createRef, ref } from "lit/directives/ref";
 import memoizeOne from "memoize-one";
+import { consume } from "../common/decorators/consume";
+import { getDeviceAreaId } from "../common/entity/context/get_device_context";
+import {
+  FILTER_SEARCH_MIN_OPTIONS,
+  FilterPanelController,
+  filterPanelStyles,
+} from "../common/controllers/filter-panel-controller";
+import type {
+  HASSDomCurrentTargetEvent,
+  HASSDomEvent,
+} from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
-import { computeRTL } from "../common/util/compute_rtl";
 import { deepEqual } from "../common/util/deep-equal";
-import { getFloorAreaLookup } from "../data/floor_registry";
+import type {
+  FloorAreasFilterValue,
+  ListFilterValue,
+} from "../data/data_table_filters";
+import { floorAreaLookups } from "../data/data_table_filters";
+import {
+  apiContext,
+  areasContext,
+  devicesContext,
+  floorsContext,
+  fullEntitiesContext,
+  internationalizationContext,
+  statesContext,
+} from "../data/context";
+import { getFloorAreaIds } from "../data/floor_registry";
 import type { RelatedResult } from "../data/search";
 import { findRelated } from "../data/search";
-import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
-import "./ha-check-list-item";
 import "./ha-expansion-panel";
-import "./ha-floor-icon";
-import "./ha-icon";
+import "./ha-filter-list";
+import "./ha-floor-area-tree";
 import "./ha-icon-button";
-import "./ha-list";
-import "./ha-svg-icon";
-import "./ha-tree-indicator";
+import "./input/ha-input-search";
+import type { HaInputSearch } from "./input/ha-input-search";
 
 @customElement("ha-filter-floor-areas")
 export class HaFilterFloorAreas extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @consume({ context: areasContext, subscribe: true })
+  @state()
+  private _areasReg!: ContextType<typeof areasContext>;
 
-  @property({ attribute: false }) public value?: {
-    floors?: string[];
-    areas?: string[];
-  };
+  @consume({ context: floorsContext, subscribe: true })
+  @state()
+  private _floorsReg!: ContextType<typeof floorsContext>;
+
+  @consume({ context: internationalizationContext, subscribe: true })
+  @state()
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  @consume({ context: devicesContext, subscribe: true })
+  @state()
+  private _devices!: ContextType<typeof devicesContext>;
+
+  @consume({ context: fullEntitiesContext, subscribe: true })
+  @state()
+  private _entities?: ContextType<typeof fullEntitiesContext>;
+
+  // Only a state being added or removed can change the state-only entities,
+  // so plain state updates keep the previous set and don't rerender
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: HaFilterFloorAreas, states) {
+      const ids = new Set(Object.keys(states));
+      return deepEqual(ids, this._stateIds) ? this._stateIds : ids;
+    },
+  })
+  private _stateIds?: Set<string>;
+
+  @property({ attribute: false }) public value?: FloorAreasFilterValue;
 
   @property() public type?: keyof RelatedResult;
+
+  @property({ type: Boolean, attribute: "include-disabled-entities" })
+  public includeDisabledEntities = false;
+
+  /** The page matches the items itself, so no lookup is made for them */
+  @property({ type: Boolean, attribute: "no-lookup" }) public noLookup = false;
+
+  /**
+   * Lets the search text be picked as a pattern the page matches area names
+   * against, where `*` matches anything. Only with `no-lookup`
+   */
+  @property({ type: Boolean, attribute: "allow-patterns" })
+  public allowPatterns = false;
 
   @property({ type: Boolean }) public narrow = false;
 
   @property({ type: Boolean, reflect: true }) public expanded = false;
 
-  @state() private _shouldRender = false;
+  @state() private _filter = "";
+
+  private _content = createRef<HTMLElement>();
+
+  private _panel = new FilterPanelController(this, this._content);
+
+  private _relatedRequestId = 0;
+
+  public connectedCallback() {
+    super.connectedCallback();
+    // The config pages are cached, so an item may have been edited while this
+    // filter was not on screen
+    if (
+      this.hasUpdated &&
+      this.value &&
+      (this.value.areas?.length ||
+        this.value.floors?.length ||
+        this.value.no_area)
+    ) {
+      this._findRelated();
+    }
+  }
 
   public willUpdate(properties: PropertyValues) {
     super.willUpdate(properties);
 
     if (
-      properties.has("value") &&
-      !deepEqual(this.value, properties.get("value"))
+      (properties.has("value") &&
+        !deepEqual(this.value, properties.get("value"))) ||
+      // Items without an area are worked out from the registries
+      (this.value?.no_area &&
+        (properties.has("_devices") ||
+          properties.has("_entities") ||
+          (this.type !== "device" && properties.has("_stateIds")))) ||
+      // Whether a floor is picked whole depends on which areas it has
+      ((!!this.value?.floors?.length || !!this.value?.areas?.length) &&
+        (properties.has("_areasReg") || properties.has("_floorsReg")))
     ) {
       this._findRelated();
     }
   }
 
   protected render() {
-    const areas = this._areas(this.hass.areas, this.hass.floors);
+    const count =
+      (this.value?.areas?.length || 0) +
+      (this.value?.floors?.length || 0) +
+      (this.value?.no_area ? 1 : 0) +
+      (this.value?.patterns?.length || 0);
 
     return html`
       <ha-expansion-panel
         left-chevron
         .expanded=${this.expanded}
-        @expanded-will-change=${this._expandedWillChange}
         @expanded-changed=${this._expandedChanged}
       >
         <div slot="header" class="header">
-          ${this.hass.localize("ui.panel.config.areas.caption")}
-          ${this.value?.areas?.length || this.value?.floors?.length
-            ? html`<div class="badge">
-                  ${(this.value?.areas?.length || 0) +
-                  (this.value?.floors?.length || 0)}
-                </div>
-                <ha-icon-button
-                  .path=${mdiFilterVariantRemove}
-                  @click=${this._clearFilter}
-                ></ha-icon-button>`
-            : nothing}
-        </div>
-        ${this._shouldRender
-          ? html`
-              <ha-list class="ha-scrollbar">
-                ${repeat(
-                  areas?.floors || [],
-                  (floor) => floor.floor_id,
-                  (floor) => html`
-                    <ha-check-list-item
-                      .value=${floor.floor_id}
-                      .type=${"floors"}
-                      .selected=${this.value?.floors?.includes(
-                        floor.floor_id
-                      ) || false}
-                      graphic="icon"
-                      @request-selected=${this._handleItemClick}
-                    >
-                      <ha-floor-icon
-                        slot="graphic"
-                        .floor=${floor}
-                      ></ha-floor-icon>
-                      ${floor.name}
-                    </ha-check-list-item>
-                    ${repeat(
-                      floor.areas,
-                      (area, index) =>
-                        `${area.area_id}${index === floor.areas.length - 1 ? "___last" : ""}`,
-                      (area, index) =>
-                        this._renderArea(area, index === floor.areas.length - 1)
+          ${this._i18n.localize("ui.panel.config.areas.caption")}
+          ${
+            count
+              ? html`<div class="badge">${count}</div>
+                  <ha-icon-button
+                    .path=${mdiFilterVariantRemove}
+                    .label=${this._i18n.localize(
+                      "ui.components.subpage-data-table.clear_filter"
                     )}
-                  `
-                )}
-                ${repeat(
-                  areas?.unassisgnedAreas,
-                  (area) => area.area_id,
-                  (area) => this._renderArea(area)
-                )}
-              </ha-list>
-            `
-          : nothing}
+                    @click=${this._clearFilter}
+                    @keydown=${this._handleClearFilterKeydown}
+                  ></ha-icon-button>`
+              : nothing
+          }
+        </div>
       </ha-expansion-panel>
-    `;
-  }
-
-  private _renderArea(area, last = false) {
-    const hasFloor = !!area.floor_id;
-    return html`
-      <ha-check-list-item
-        .value=${area.area_id}
-        .selected=${this.value?.areas?.includes(area.area_id) || false}
-        .type=${"areas"}
-        graphic="icon"
-        @request-selected=${this._handleItemClick}
-        class=${classMap({
-          rtl: computeRTL(this.hass),
-          floor: hasFloor,
-        })}
-      >
-        ${hasFloor
+      ${
+        this._panel.showContent
           ? html`
-              <ha-tree-indicator
-                .end=${last}
-                slot="graphic"
-              ></ha-tree-indicator>
+              <div class="content" ${ref(this._content)}>
+                ${
+                  this.allowPatterns
+                    ? html`<ha-filter-list
+                        allow-patterns
+                        .value=${this._patternValue(this.value?.patterns)}
+                        .label=${this._i18n.localize(
+                          "ui.panel.config.areas.caption"
+                        )}
+                        .search=${this._filter}
+                        @filter-list-search-changed=${this._searchChanged}
+                        @filter-list-value-changed=${this._patternsChanged}
+                      ></ha-filter-list>`
+                    : this._filter ||
+                        Object.keys(this._floorsReg).length +
+                          Object.keys(this._areasReg).length >
+                          FILTER_SEARCH_MIN_OPTIONS
+                      ? html`<ha-input-search
+                          appearance="outlined"
+                          .value=${this._filter}
+                          @input=${this._handleSearchChange}
+                        ></ha-input-search>`
+                      : nothing
+                }
+                <ha-floor-area-tree
+                  no-area
+                  .value=${this.value}
+                  .filter=${this._filter}
+                  .patternFilter=${this.allowPatterns}
+                  .label=${this._i18n.localize("ui.panel.config.areas.caption")}
+                  @value-changed=${this._treeChanged}
+                ></ha-floor-area-tree>
+              </div>
             `
-          : nothing}
-        ${area.icon
-          ? html`<ha-icon slot="graphic" .icon=${area.icon}></ha-icon>`
-          : html`<ha-svg-icon
-              slot="graphic"
-              .path=${mdiTextureBox}
-            ></ha-svg-icon>`}
-        ${area.name}
-      </ha-check-list-item>
+          : nothing
+      }
     `;
   }
 
-  private _handleItemClick(ev) {
-    ev.stopPropagation();
+  // The list only holds the match and pattern options, so its value only
+  // holds the patterns
+  private _patternValue = memoizeOne(
+    (patterns: string[] | undefined): ListFilterValue => ({ patterns })
+  );
 
-    const listItem = ev.currentTarget;
-    const type = listItem?.type;
-    const value = listItem?.value;
-
-    if (ev.detail.selected === listItem.selected || !value) {
-      return;
-    }
-
-    if (this.value?.[type]?.includes(value)) {
-      this.value = {
-        ...this.value,
-        [type]: this.value[type].filter((val) => val !== value),
-      };
-    } else {
-      if (!this.value) {
-        this.value = {};
-      }
-      this.value = {
-        ...this.value,
-        [type]: [...(this.value[type] || []), value],
-      };
-    }
-
-    listItem.selected = this.value[type]?.includes(value);
+  private _searchChanged(ev: HASSDomEvent<{ search: string }>) {
+    this._filter = ev.detail.search;
   }
 
-  protected updated(changed) {
-    if (changed.has("expanded") && this.expanded) {
-      setTimeout(() => {
-        if (!this.expanded) return;
-        this.renderRoot.querySelector("ha-list")!.style.height =
-          `${this.clientHeight - 49}px`;
-      }, 300);
-    }
+  private _patternsChanged(ev: HASSDomEvent<{ value: ListFilterValue }>) {
+    this.value = { ...this.value, patterns: ev.detail.value.patterns };
   }
 
-  private _expandedWillChange(ev) {
-    this._shouldRender = ev.detail.expanded;
+  private _treeChanged(ev: CustomEvent<{ value: FloorAreasFilterValue }>) {
+    this.value = ev.detail.value;
   }
+
+  private _handleSearchChange(ev: HASSDomCurrentTargetEvent<HaInputSearch>) {
+    this._filter = ev.currentTarget.value ?? "";
+  }
+
+  private _floorAreaIds = memoizeOne(
+    (
+      areaReg: ContextType<typeof areasContext>,
+      floorReg: ContextType<typeof floorsContext>
+    ) => getFloorAreaIds(Object.values(areaReg), Object.values(floorReg))
+  );
 
   private _expandedChanged(ev) {
     this.expanded = ev.detail.expanded;
   }
 
-  private _areas = memoizeOne(
-    (areaReg: HomeAssistant["areas"], floorReg: HomeAssistant["floors"]) => {
-      const areas = Object.values(areaReg);
-      const floors = Object.values(floorReg);
-      const floorAreaLookup = getFloorAreaLookup(areas);
-
-      const unassisgnedAreas = areas.filter(
-        (area) => !area.floor_id || !floorAreaLookup[area.floor_id]
-      );
-      return {
-        floors: floors?.map((floor) => ({
-          ...floor,
-          areas: floorAreaLookup[floor.floor_id] || [],
-        })),
-        unassisgnedAreas: unassisgnedAreas,
-      };
-    }
-  );
-
   private async _findRelated() {
-    const relatedPromises: Promise<RelatedResult>[] = [];
+    const requestId = ++this._relatedRequestId;
 
     if (
       !this.value ||
-      (!this.value.areas?.length && !this.value.floors?.length)
+      (!this.value.areas?.length &&
+        !this.value.floors?.length &&
+        !this.value.no_area &&
+        !this.value.patterns?.length)
     ) {
       this.value = {};
       fireEvent(this, "data-table-filter-changed", {
@@ -230,34 +266,96 @@ export class HaFilterFloorAreas extends LitElement {
       return;
     }
 
-    if (this.value.areas) {
-      for (const areaId of this.value.areas) {
-        if (this.type) {
-          relatedPromises.push(findRelated(this.hass, "area", areaId));
-        }
-      }
+    if (this.noLookup) {
+      fireEvent(this, "data-table-filter-changed", {
+        value: this.value,
+        items: undefined,
+      });
+      return;
     }
 
-    if (this.value.floors) {
-      for (const floorId of this.value.floors) {
-        if (this.type) {
-          relatedPromises.push(findRelated(this.hass, "floor", floorId));
-        }
-      }
+    const type = this.type;
+    const value = this.value;
+    const lookups = floorAreaLookups(
+      value,
+      this._floorAreaIds(this._areasReg, this._floorsReg)
+    );
+    const search = (itemType: "area" | "floor", ids: string[]) =>
+      Promise.all(
+        ids.map(
+          async (id) =>
+            (
+              await findRelated(
+                this._api,
+                itemType,
+                id,
+                this.includeDisabledEntities
+              )
+            )[type!] ?? []
+        )
+      );
+    const [areas, floors] = type
+      ? await Promise.all([
+          search("area", lookups.areas),
+          search("floor", lookups.floors),
+        ])
+      : [[], []];
+
+    // The value changed while this lookup ran
+    if (requestId !== this._relatedRequestId) {
+      return;
     }
 
-    const results = await Promise.all(relatedPromises);
-    const items = new Set<string>();
-    for (const result of results) {
-      if (result[this.type!]) {
-        result[this.type!]!.forEach((item) => items.add(item));
-      }
-    }
+    const items = new Set<string>([
+      ...(value.no_area ? this._itemsWithoutArea() : []),
+      ...areas.flat(),
+      ...floors.flat(),
+    ]);
 
     fireEvent(this, "data-table-filter-changed", {
       value: this.value,
       items: this.type ? items : undefined,
     });
+  }
+
+  private _itemsWithoutArea(): string[] {
+    if (this.type === "device") {
+      return Object.values(this._devices)
+        .filter((device) => !getDeviceAreaId(device, this._devices))
+        .map((device) => device.id);
+    }
+    // Matches the area column of each table: the entities and helpers tables
+    // give an entity without its own area the area of its device, the
+    // automations, scripts and scenes tables only show the entity's own area
+    const useDeviceArea = this.type === "entity";
+    const entities = this._entities || [];
+    const items = entities
+      .filter(
+        (entity) =>
+          (this.includeDisabledEntities || !entity.disabled_by) &&
+          !entity.area_id &&
+          !(
+            useDeviceArea &&
+            entity.device_id &&
+            this._devices[entity.device_id]?.area_id
+          )
+      )
+      .map((entity) => entity.entity_id);
+    // Entities without a registry entry can't have an area
+    const registered = new Set(entities.map((entity) => entity.entity_id));
+    for (const entityId of this._stateIds || []) {
+      if (!registered.has(entityId)) {
+        items.push(entityId);
+      }
+    }
+    return items;
+  }
+
+  private _handleClearFilterKeydown(ev: KeyboardEvent) {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.stopPropagation();
+      this._clearFilter(ev);
+    }
   }
 
   private _clearFilter(ev) {
@@ -271,18 +369,18 @@ export class HaFilterFloorAreas extends LitElement {
 
   static get styles(): CSSResultGroup {
     return [
-      haStyleScrollbar,
+      filterPanelStyles,
       css`
-        :host {
-          border-bottom: 1px solid var(--divider-color);
-        }
-        :host([expanded]) {
+        ha-floor-area-tree {
           flex: 1;
-          height: 0;
         }
-        ha-expansion-panel {
-          --ha-card-border-radius: var(--ha-border-radius-square);
-          --expansion-panel-content-padding: 0;
+        /* Only the search and pattern options, so the tree gets the room */
+        ha-filter-list {
+          flex: none;
+        }
+        ha-input-search {
+          display: block;
+          padding: var(--ha-space-1) var(--ha-space-2) 0;
         }
         .header {
           display: flex;
@@ -307,25 +405,6 @@ export class HaFilterFloorAreas extends LitElement {
           text-align: center;
           padding: 0px 2px;
           color: var(--text-primary-color);
-        }
-        ha-check-list-item {
-          --mdc-list-item-graphic-margin: 16px;
-        }
-        .floor {
-          padding-left: 48px;
-          padding-inline-start: 48px;
-          padding-inline-end: 16px;
-        }
-        ha-tree-indicator {
-          width: 56px;
-          position: absolute;
-          top: 0px;
-          left: 0px;
-        }
-        .rtl ha-tree-indicator {
-          right: 0px;
-          left: initial;
-          transform: scaleX(-1);
         }
         .subdir {
           margin-inline-end: 8px;

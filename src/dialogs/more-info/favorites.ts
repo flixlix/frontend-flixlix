@@ -1,17 +1,20 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type {
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import { html, type LitElement } from "lit";
 import {
   hasRejectedItems,
   rejectedItems,
 } from "../../common/util/promise-all-settled-results";
 import { computeStateDomain } from "../../common/entity/compute_state_domain";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import type { CoverEntity } from "../../data/cover";
 import {
   DEFAULT_COVER_FAVORITE_POSITIONS,
   coverSupportsAnyPosition,
   coverSupportsPosition,
   coverSupportsTiltPosition,
-  normalizeCoverFavoritePositions,
 } from "../../data/cover";
 import type {
   ExtEntityRegistryEntry,
@@ -31,21 +34,26 @@ import {
   lightSupportsColorMode,
   lightSupportsFavoriteColors,
 } from "../../data/light";
+import type { TimerEntity } from "../../data/timer";
+import { normalizeTimerPresets } from "../../data/timer";
 import type { ValveEntity } from "../../data/valve";
 import {
   DEFAULT_VALVE_FAVORITE_POSITIONS,
-  normalizeValveFavoritePositions,
   valveSupportsPosition,
 } from "../../data/valve";
-import type { HomeAssistant } from "../../types";
+import { normalizeFavoritePositions } from "../../data/favorite_positions";
+import type { HomeAssistant, HomeAssistantRegistries } from "../../types";
 import { showAlertDialog } from "../generic/show-dialog-box";
 import { showFormDialog } from "../form/show-form-dialog";
 
 export interface FavoritesDialogContext {
   host: LitElement;
-  hass: HomeAssistant;
+  callWS: HomeAssistant["callWS"];
+  localize: LocalizeFunc;
+  states: HassEntityStates;
+  entities: HomeAssistantRegistries["entities"];
   entry: ExtEntityRegistryEntry;
-  stateObj: HassEntity;
+  stateObj: HassEntityState;
 }
 
 interface FavoritesDialogLabels {
@@ -57,16 +65,18 @@ interface FavoritesDialogLabels {
 
 export interface FavoritesDialogHandler {
   domain: FavoritesDomain;
-  supports: (stateObj: HassEntity) => boolean;
+  supports: (stateObj: HassEntityState) => boolean;
   hasCustomFavorites: (entry: ExtEntityRegistryEntry) => boolean;
+  // Omitted means there is always something to copy (domains with defaults).
+  canCopy?: (entry: ExtEntityRegistryEntry) => boolean;
   getResetOptions: (
-    stateObj: HassEntity
+    stateObj: HassEntityState
   ) => Partial<Record<FavoriteOption, undefined>>;
-  getLabels: (hass: HomeAssistant) => FavoritesDialogLabels;
+  getLabels: (localize: LocalizeFunc) => FavoritesDialogLabels;
   copy: (ctx: FavoritesDialogContext) => Promise<void>;
 }
 
-interface NumericFavoritesSpec<TEntity extends HassEntity> {
+interface NumericFavoritesSpec<TEntity extends HassEntityState> {
   option: FavoriteOption;
   supports: (stateObj: TEntity) => boolean;
   getStoredFavorites: (entry: ExtEntityRegistryEntry) => number[] | undefined;
@@ -74,35 +84,30 @@ interface NumericFavoritesSpec<TEntity extends HassEntity> {
 }
 
 const getFavoritesDialogLabels = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
   domain: FavoritesDomain
 ): FavoritesDialogLabels => ({
-  editMode: hass.localize(`ui.dialogs.more_info_control.${domain}.edit_mode`),
-  reset: hass.localize(
-    `ui.dialogs.more_info_control.${domain}.reset_favorites`
-  ),
-  resetText: hass.localize(
+  editMode: localize(`ui.dialogs.more_info_control.${domain}.edit_mode`),
+  reset: localize(`ui.dialogs.more_info_control.${domain}.reset_favorites`),
+  resetText: localize(
     `ui.dialogs.more_info_control.${domain}.reset_favorites_text`
   ),
-  copy: hass.localize(`ui.dialogs.more_info_control.${domain}.copy_favorites`),
+  copy: localize(`ui.dialogs.more_info_control.${domain}.copy_favorites`),
 });
 
 const copyFavoriteOptionsToEntities = async (
-  host: LitElement,
-  hass: HomeAssistant,
+  { host, callWS, localize, entities }: FavoritesDialogContext,
   domain: FavoritesDomain,
   includeEntities: string[],
   options: object
 ) => {
   const registryBackedEntities = includeEntities.filter(
-    (entityId) => entityId in hass.entities
+    (entityId) => entityId in entities
   );
 
   const selected = await showFormDialog(host, {
-    title: hass.localize(
-      `ui.dialogs.more_info_control.${domain}.copy_favorites`
-    ),
-    submitText: hass.localize("ui.common.copy"),
+    title: localize(`ui.dialogs.more_info_control.${domain}.copy_favorites`),
+    submitText: localize("ui.common.copy"),
     schema: [
       {
         name: "entity",
@@ -116,20 +121,18 @@ const copyFavoriteOptionsToEntities = async (
       },
     ],
     computeLabel: () =>
-      hass.localize(
+      localize(
         `ui.dialogs.more_info_control.${domain}.copy_favorites_entities`
       ),
     computeHelper: () =>
-      hass.localize(
-        `ui.dialogs.more_info_control.${domain}.copy_favorites_helper`
-      ),
+      localize(`ui.dialogs.more_info_control.${domain}.copy_favorites_helper`),
     data: {},
   });
 
   if (selected?.entity) {
     const result = await Promise.allSettled(
       selected.entity.map((entityId: string) =>
-        updateEntityRegistryEntry(hass, entityId, {
+        updateEntityRegistryEntry(callWS, entityId, {
           options_domain: domain,
           options,
         })
@@ -140,7 +143,7 @@ const copyFavoriteOptionsToEntities = async (
       const rejected = rejectedItems(result);
 
       showAlertDialog(host, {
-        title: hass.localize("ui.panel.config.common.multiselect.failed", {
+        title: localize("ui.panel.config.common.multiselect.failed", {
           number: rejected.length,
         }),
         text: html`<pre>
@@ -148,14 +151,13 @@ ${rejected
             .map(
               (item) => item.reason.message || item.reason.code || item.reason
             )
-            .join("\r\n")}</pre
-        >`,
+            .join("\r\n")}</pre>`,
       });
     }
   }
 };
 
-const createNumericFavoritesDialogHandler = <TEntity extends HassEntity>({
+const createNumericFavoritesDialogHandler = <TEntity extends HassEntityState>({
   domain,
   supports,
   specs,
@@ -181,11 +183,12 @@ const createNumericFavoritesDialogHandler = <TEntity extends HassEntity>({
       },
       {}
     ),
-  getLabels: (hass) => getFavoritesDialogLabels(hass, domain),
-  copy: async ({ entry, hass, host, stateObj }) => {
+  getLabels: (localize) => getFavoritesDialogLabels(localize, domain),
+  copy: async (ctx) => {
+    const { entry, states, stateObj } = ctx;
     const sourceStateObj = stateObj as TEntity;
 
-    const compatibleEntities = Object.values(hass.states).filter(
+    const compatibleEntities = Object.values(states).filter(
       (candidate) =>
         candidate.entity_id !== sourceStateObj.entity_id &&
         computeStateDomain(candidate) === domain &&
@@ -208,8 +211,7 @@ const createNumericFavoritesDialogHandler = <TEntity extends HassEntity>({
     );
 
     await copyFavoriteOptionsToEntities(
-      host,
-      hass,
+      ctx,
       domain,
       compatibleEntities.map((entity) => entity.entity_id),
       options
@@ -226,7 +228,7 @@ const coverFavoritesHandler = createNumericFavoritesDialogHandler<CoverEntity>({
       supports: coverSupportsPosition,
       getStoredFavorites: (entry) => entry.options?.cover?.favorite_positions,
       getFavorites: (entry) =>
-        normalizeCoverFavoritePositions(
+        normalizeFavoritePositions(
           entry.options?.cover?.favorite_positions ??
             DEFAULT_COVER_FAVORITE_POSITIONS
         ),
@@ -237,7 +239,7 @@ const coverFavoritesHandler = createNumericFavoritesDialogHandler<CoverEntity>({
       getStoredFavorites: (entry) =>
         entry.options?.cover?.favorite_tilt_positions,
       getFavorites: (entry) =>
-        normalizeCoverFavoritePositions(
+        normalizeFavoritePositions(
           entry.options?.cover?.favorite_tilt_positions ??
             DEFAULT_COVER_FAVORITE_POSITIONS
         ),
@@ -253,8 +255,9 @@ const lightFavoritesHandler: FavoritesDialogHandler = {
   getResetOptions: () => ({
     favorite_colors: undefined,
   }),
-  getLabels: (hass) => getFavoritesDialogLabels(hass, "light"),
-  copy: async ({ entry, hass, host, stateObj }) => {
+  getLabels: (localize) => getFavoritesDialogLabels(localize, "light"),
+  copy: async (ctx) => {
+    const { entry, states, stateObj } = ctx;
     const lightStateObj = stateObj as LightEntity;
     const favorites: LightColor[] =
       entry.options?.light?.favorite_colors ??
@@ -264,7 +267,7 @@ const lightFavoritesHandler: FavoritesDialogHandler = {
       ...new Set(favorites.map((item) => Object.keys(item)[0])),
     ];
 
-    const compatibleLights = Object.values(hass.states).filter(
+    const compatibleLights = Object.values(states).filter(
       (candidate) =>
         candidate.entity_id !== lightStateObj.entity_id &&
         computeStateDomain(candidate) === "light" &&
@@ -291,8 +294,7 @@ const lightFavoritesHandler: FavoritesDialogHandler = {
     );
 
     await copyFavoriteOptionsToEntities(
-      host,
-      hass,
+      ctx,
       "light",
       compatibleLights.map((light) => light.entity_id),
       {
@@ -311,13 +313,32 @@ const valveFavoritesHandler = createNumericFavoritesDialogHandler<ValveEntity>({
       supports: valveSupportsPosition,
       getStoredFavorites: (entry) => entry.options?.valve?.favorite_positions,
       getFavorites: (entry) =>
-        normalizeValveFavoritePositions(
+        normalizeFavoritePositions(
           entry.options?.valve?.favorite_positions ??
             DEFAULT_VALVE_FAVORITE_POSITIONS
         ),
     },
   ],
 });
+
+const timerFavoritesHandler: FavoritesDialogHandler = {
+  ...createNumericFavoritesDialogHandler<TimerEntity>({
+    domain: "timer",
+    supports: () => true,
+    specs: [
+      {
+        option: "presets",
+        supports: () => true,
+        getStoredFavorites: (entry) => entry.options?.timer?.presets,
+        getFavorites: (entry) =>
+          normalizeTimerPresets(entry.options?.timer?.presets),
+      },
+    ],
+  }),
+  // No default presets, so an empty timer has nothing to copy.
+  canCopy: (entry) =>
+    normalizeTimerPresets(entry.options?.timer?.presets).length > 0,
+};
 
 const FAVORITES_DIALOG_HANDLERS: Record<
   FavoritesDomain,
@@ -326,10 +347,11 @@ const FAVORITES_DIALOG_HANDLERS: Record<
   cover: coverFavoritesHandler,
   light: lightFavoritesHandler,
   valve: valveFavoritesHandler,
+  timer: timerFavoritesHandler,
 };
 
 export const getFavoritesDialogHandler = (
-  stateObj: HassEntity
+  stateObj: HassEntityState
 ): FavoritesDialogHandler | undefined => {
   const domain = computeStateDomain(stateObj);
 

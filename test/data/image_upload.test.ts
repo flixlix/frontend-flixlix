@@ -2,15 +2,13 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   getIdFromUrl,
   generateImageThumbnailUrl,
-  fetchImages,
   createImage,
-  updateImage,
   deleteImage,
   getImageData,
   URL_PREFIX,
   MEDIA_PREFIX,
 } from "../../src/data/image_upload";
-import type { HomeAssistant } from "../../src/types";
+import type { LocalizeFunc } from "../../src/common/translations/localize";
 
 describe("image_upload", () => {
   afterEach(() => {
@@ -55,72 +53,48 @@ describe("image_upload", () => {
     });
   });
 
-  describe("fetchImages", () => {
-    it("should fetch images", async () => {
-      const hass = {
-        callWS: vi.fn().mockResolvedValue([]),
-      } as unknown as HomeAssistant;
-      const images = await fetchImages(hass);
-      expect(hass.callWS).toHaveBeenCalledWith({ type: "image/list" });
-      expect(images).toEqual([]);
-    });
-  });
-
   describe("createImage", () => {
     it("should create an image", async () => {
       const file = new File([""], "image.png", { type: "image/png" });
-      const hass = {
-        fetchWithAuth: vi.fn().mockResolvedValue({
-          status: 200,
-          json: vi.fn().mockResolvedValue({ id: "12345" }),
-        }),
-      } as unknown as HomeAssistant;
-      const image = await createImage(hass, file);
-      expect(hass.fetchWithAuth).toHaveBeenCalled();
+      const fetchWithAuth = vi.fn().mockResolvedValue({
+        status: 200,
+        json: vi.fn().mockResolvedValue({ id: "12345" }),
+      });
+      const localize = vi.fn() as unknown as LocalizeFunc;
+      const image = await createImage(fetchWithAuth, localize, file);
+      expect(fetchWithAuth).toHaveBeenCalled();
       expect(image).toEqual({ id: "12345" });
     });
 
     it("should throw error if image is too large", async () => {
       const file = new File([""], "image.png", { type: "image/png" });
-      const hass = {
-        fetchWithAuth: vi.fn().mockResolvedValue({ status: 413 }),
-      } as unknown as HomeAssistant;
-      await expect(createImage(hass, file)).rejects.toThrow(
+      const fetchWithAuth = vi.fn().mockResolvedValue({ status: 413 });
+      const localize = vi.fn((key: string, values?: Record<string, string>) => {
+        if (key === "ui.common.upload_image_too_large") {
+          return `Uploaded image is too large (${values?.name})`;
+        }
+        return "Unknown error";
+      }) as unknown as LocalizeFunc;
+      await expect(createImage(fetchWithAuth, localize, file)).rejects.toThrow(
         "Uploaded image is too large (image.png)"
       );
     });
 
     it("should throw error if fetch fails", async () => {
       const file = new File([""], "image.png", { type: "image/png" });
-      const hass = {
-        fetchWithAuth: vi.fn().mockResolvedValue({ status: 500 }),
-      } as unknown as HomeAssistant;
-      await expect(createImage(hass, file)).rejects.toThrow("Unknown error");
-    });
-  });
-
-  describe("updateImage", () => {
-    it("should update an image", async () => {
-      const hass = {
-        callWS: vi.fn().mockResolvedValue({}),
-      } as unknown as HomeAssistant;
-      const updates = { name: "new name" };
-      await updateImage(hass, "12345", updates);
-      expect(hass.callWS).toHaveBeenCalledWith({
-        type: "image/update",
-        media_id: "12345",
-        ...updates,
-      });
+      const fetchWithAuth = vi.fn().mockResolvedValue({ status: 500 });
+      const localize = vi.fn(() => "Unknown error") as unknown as LocalizeFunc;
+      await expect(createImage(fetchWithAuth, localize, file)).rejects.toThrow(
+        "Unknown error"
+      );
     });
   });
 
   describe("deleteImage", () => {
     it("should delete an image", async () => {
-      const hass = {
-        callWS: vi.fn().mockResolvedValue({}),
-      } as unknown as HomeAssistant;
-      await deleteImage(hass, "12345");
-      expect(hass.callWS).toHaveBeenCalledWith({
+      const callWS = vi.fn().mockResolvedValue({});
+      await deleteImage(callWS, "12345");
+      expect(callWS).toHaveBeenCalledWith({
         type: "image/delete",
         image_id: "12345",
       });
@@ -128,15 +102,13 @@ describe("image_upload", () => {
   });
 
   describe("getImageData", () => {
-    const hass = {
-      hassUrl: vi.fn((url) => url),
-    } as unknown as HomeAssistant;
+    const hassUrl = vi.fn((url?: string) => url ?? "");
     it("should fetch image data", async () => {
       global.fetch = vi.fn().mockResolvedValue({
         ok: true,
         blob: vi.fn().mockResolvedValue(new Blob()),
       });
-      const data = await getImageData(hass, "http://example.com/image.png");
+      const data = await getImageData(hassUrl, "http://example.com/image.png");
       expect(global.fetch).toHaveBeenCalledWith("http://example.com/image.png");
       expect(data).toBeInstanceOf(Blob);
     });
@@ -146,7 +118,7 @@ describe("image_upload", () => {
         .fn()
         .mockResolvedValue({ ok: false, statusText: "Not Found" });
       await expect(
-        getImageData(hass, "http://example.com/image.png")
+        getImageData(hassUrl, "http://example.com/image.png")
       ).rejects.toThrow("Failed to fetch image: Not Found");
     });
   });

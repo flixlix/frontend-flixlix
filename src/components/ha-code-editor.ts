@@ -10,6 +10,7 @@ import type {
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import type { Extension, TransactionSpec } from "@codemirror/state";
 import type { EditorView, KeyBinding, ViewUpdate } from "@codemirror/view";
+import type { SyntaxNode } from "@lezer/common";
 import { placeholder } from "@codemirror/view";
 import {
   mdiArrowCollapse,
@@ -21,23 +22,53 @@ import {
   mdiRedo,
   mdiUndo,
 } from "@mdi/js";
-import type { HassEntities } from "home-assistant-js-websocket";
+import type { HassEntityStates } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, ReactiveElement, render } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import type { ContextType } from "@lit/context";
+import { consume } from "../common/decorators/consume";
 import { fireEvent } from "../common/dom/fire_event";
 import { stopPropagation } from "../common/dom/stop_propagation";
+import {
+  computeEntitySearchLabels,
+  computeEntityNameParts,
+} from "../common/entity/compute_entity_name_display";
 import { getEntityContext } from "../common/entity/context/get_entity_context";
+import { computeDeviceName } from "../common/entity/compute_device_name";
+import { computeAreaName } from "../common/entity/compute_area_name";
+import { computeFloorName } from "../common/entity/compute_floor_name";
 import { copyToClipboard } from "../common/util/copy-clipboard";
 import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
+import type {
+  JinjaArgType,
+  HassArgHoverContext,
+} from "../resources/jinja_ha_completions";
+import type {
+  HomeAssistant,
+  HomeAssistantFormatters,
+  HomeAssistantRegistries,
+} from "../types";
 import { showToast } from "../util/toast";
+import { documentationUrl } from "../util/documentation-url";
+import {
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+  labelsContext,
+  configContext,
+  formattersContext,
+} from "../data/context";
+import type { LabelRegistryEntry } from "../data/label/label_registry";
 import "./ha-code-editor-completion-items";
 import type { CompletionItem } from "./ha-code-editor-completion-items";
 import "./ha-icon";
 import "./ha-icon-button-toolbar";
-import type { HaIconButtonToolbar } from "./ha-icon-button-toolbar";
+import type {
+  HaIconButtonToolbar,
+  HaIconButtonToolbarItem,
+} from "./ha-icon-button-toolbar";
 
 declare global {
   interface HASSDomEvents {
@@ -66,12 +97,12 @@ export class HaCodeEditor extends ReactiveElement {
 
   @property() public mode = "yaml";
 
-  public hass?: HomeAssistant;
-
   // eslint-disable-next-line lit/no-native-attributes
   @property({ type: Boolean }) public autofocus = false;
 
   @property({ attribute: "read-only", type: Boolean }) public readOnly = false;
+
+  private _focusPending = false;
 
   @property({ type: Boolean }) public linewrap = false;
 
@@ -82,6 +113,8 @@ export class HaCodeEditor extends ReactiveElement {
   public autocompleteIcons = false;
 
   @property({ type: Boolean }) public error = false;
+
+  @property({ type: Boolean }) public lint = false;
 
   @property({ type: Boolean, attribute: "disable-fullscreen" })
   public disableFullscreen = false;
@@ -94,6 +127,9 @@ export class HaCodeEditor extends ReactiveElement {
 
   @property({ type: Boolean, attribute: "has-test" })
   public hasTest = false;
+
+  @property({ attribute: false })
+  public toolbarItems?: (HaIconButtonToolbarItem | string)[];
 
   @property({ attribute: false }) public testing = false;
 
@@ -108,6 +144,30 @@ export class HaCodeEditor extends ReactiveElement {
   @state() private _canRedo = false;
 
   @state() private _canCopy = false;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config?: ContextType<typeof configContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: labelsContext, subscribe: true })
+  private _labels?: ContextType<typeof labelsContext>;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries?: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters?: ContextType<typeof formattersContext>;
+
+  @state()
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: ContextType<typeof statesContext>;
 
   // eslint-disable-next-line @typescript-eslint/consistent-type-imports
   private _loadedCodeMirror?: typeof import("../resources/codemirror");
@@ -144,7 +204,42 @@ export class HaCodeEditor extends ReactiveElement {
       this.codemirror.state,
       [this._loadedCodeMirror.tags.comment]
     );
+    // eslint-disable-next-line lit/prefer-query-decorators
     return !!this.renderRoot.querySelector(`span.${className}`);
+  }
+
+  /**
+   * Push a YAML parse error (or null to clear) into the lint gutter as a
+   * diagnostic. Avoids re-parsing the document — the caller (ha-yaml-editor)
+   * already has the error from its own js-yaml load() call.
+   */
+  public setYamlError(
+    err: {
+      mark?: { position: number; line: number; column: number };
+      reason?: string;
+    } | null
+  ): void {
+    if (!this.codemirror || !this._loadedCodeMirror) return;
+    let diagnostics: {
+      from: number;
+      to: number;
+      severity: "error";
+      message: string;
+    }[] = [];
+    if (err) {
+      const doc = this.codemirror.state.doc;
+      const pos = err.mark ? Math.min(err.mark.position, doc.length) : 0;
+      const line = doc.lineAt(pos);
+      const message = `${
+        err.reason ||
+        this._i18n?.localize("ui.components.yaml-editor.error") ||
+        "YAML syntax error"
+      }${err.mark ? ` (${this._i18n?.localize("ui.components.yaml-editor.error_location", { line: err.mark.line + 1, column: err.mark.column + 1 })})` : ""}`;
+      diagnostics = [{ from: pos, to: line.to, severity: "error", message }];
+    }
+    this.codemirror.dispatch(
+      this._loadedCodeMirror.setDiagnostics(this.codemirror.state, diagnostics)
+    );
   }
 
   public connectedCallback() {
@@ -167,7 +262,23 @@ export class HaCodeEditor extends ReactiveElement {
     }
   }
 
+  /**
+   * Focuses the editor. If CodeMirror is still loading, it is focused once
+   * it has been created.
+   */
+  public focus(): void {
+    if (!this.isConnected) {
+      return;
+    }
+    if (this.codemirror) {
+      this.codemirror.focus();
+      return;
+    }
+    this._focusPending = true;
+  }
+
   public disconnectedCallback() {
+    this._focusPending = false;
     fireEvent(this, "dialog-set-fullscreen", false);
     this._clearCompletionInfo();
     if (this._completionInfoFrame !== undefined) {
@@ -204,19 +315,44 @@ export class HaCodeEditor extends ReactiveElement {
       transactions.push({
         effects: [
           this._loadedCodeMirror!.langCompartment!.reconfigure(this._mode),
-          this._loadedCodeMirror!.foldingCompartment.reconfigure(
-            this._getFoldingExtensions()
+          this._loadedCodeMirror!.yamlLintCompartment!.reconfigure(
+            this.lint && !this.readOnly
+              ? [this._loadedCodeMirror!.lintGutter()]
+              : []
           ),
         ],
       });
     }
     if (changedProps.has("readOnly")) {
       transactions.push({
-        effects: this._loadedCodeMirror!.readonlyCompartment!.reconfigure(
-          this._loadedCodeMirror!.EditorView!.editable.of(!this.readOnly)
-        ),
+        effects: [
+          this._loadedCodeMirror!.readonlyCompartment!.reconfigure(
+            this._readOnlyExtensions()
+          ),
+          this._loadedCodeMirror!.yamlLintCompartment!.reconfigure(
+            this.lint && !this.readOnly
+              ? [this._loadedCodeMirror!.lintGutter()]
+              : []
+          ),
+        ],
       });
       this._updateToolbarButtons();
+    }
+    if (changedProps.has("lint")) {
+      transactions.push({
+        effects: this._loadedCodeMirror!.yamlLintCompartment!.reconfigure(
+          this.lint && !this.readOnly
+            ? [this._loadedCodeMirror!.lintGutter()]
+            : []
+        ),
+      });
+    }
+    if (changedProps.has("_i18n")) {
+      transactions.push({
+        effects: this._loadedCodeMirror!.phrasesCompartment.reconfigure(
+          this._phrases
+        ),
+      });
     }
     if (changedProps.has("linewrap")) {
       transactions.push({
@@ -254,7 +390,8 @@ export class HaCodeEditor extends ReactiveElement {
       changedProps.has("_canCopy") ||
       changedProps.has("_canUndo") ||
       changedProps.has("_canRedo") ||
-      changedProps.has("testing")
+      changedProps.has("testing") ||
+      changedProps.has("toolbarItems")
     ) {
       this._updateToolbarButtons();
     }
@@ -267,12 +404,20 @@ export class HaCodeEditor extends ReactiveElement {
     return this._loadedCodeMirror!.langs[this.mode];
   }
 
+  private get _phrases(): Extension {
+    return this._i18n
+      ? this._loadedCodeMirror!.localizedPhrases(this._i18n.localize)
+      : [];
+  }
+
   private _createCodeMirror() {
     if (!this._loadedCodeMirror) {
       throw new Error("Cannot create editor before CodeMirror is loaded");
     }
     const extensions: Extension[] = [
       this._loadedCodeMirror.lineNumbers(),
+      this._loadedCodeMirror.foldGutter(),
+      this._loadedCodeMirror.bracketMatching(),
       this._loadedCodeMirror.history(),
       this._loadedCodeMirror.drawSelection(),
       this._loadedCodeMirror.EditorState.allowMultipleSelections.of(true),
@@ -290,48 +435,66 @@ export class HaCodeEditor extends ReactiveElement {
         },
       }),
       this._loadedCodeMirror.keymap.of([
+        // closeBracketsKeymap must come before defaultKeymap so its Backspace
+        // handler runs before the default delete-character binding.
+        ...(!this.readOnly ? this._loadedCodeMirror.closeBracketsKeymap : []),
         ...this._loadedCodeMirror.defaultKeymap,
         ...this._loadedCodeMirror.searchKeymap,
         ...this._loadedCodeMirror.historyKeymap,
         ...this._loadedCodeMirror.tabKeyBindings,
+        ...this._loadedCodeMirror.lintKeymap,
         saveKeyBinding,
       ]),
       this._loadedCodeMirror.search({ top: true }),
+      this._loadedCodeMirror.phrasesCompartment.of(this._phrases),
       this._loadedCodeMirror.langCompartment.of(this._mode),
       this._loadedCodeMirror.haTheme,
       this._loadedCodeMirror.haSyntaxHighlighting,
-      this._loadedCodeMirror.readonlyCompartment.of(
-        this._loadedCodeMirror.EditorView.editable.of(!this.readOnly)
-      ),
+      this._loadedCodeMirror.yamlScalarHighlighter,
+      this._loadedCodeMirror.yamlScalarHighlightStyle,
+      this._loadedCodeMirror.readonlyCompartment.of(this._readOnlyExtensions()),
       this._loadedCodeMirror.linewrapCompartment.of(
         this.linewrap ? this._loadedCodeMirror.EditorView.lineWrapping : []
       ),
-      this._loadedCodeMirror.EditorView.updateListener.of(this._onUpdate),
-      this._loadedCodeMirror.foldingCompartment.of(
-        this._getFoldingExtensions()
+      this._loadedCodeMirror.yamlLintCompartment.of(
+        this.lint && !this.readOnly ? [this._loadedCodeMirror.lintGutter()] : []
       ),
+      this._loadedCodeMirror.EditorView.updateListener.of(this._onUpdate),
       this._loadedCodeMirror.tooltips({
         position: "absolute",
       }),
+      this._loadedCodeMirror.hoverTooltip(
+        (view, pos) =>
+          this._loadedCodeMirror!.haJinjaHoverSource(
+            view,
+            pos,
+            this._config ? documentationUrl(this._config, "") : undefined,
+            this._hassArgHoverContext()
+          ),
+        { hoverTime: 300 }
+      ),
       ...(this.placeholder ? [placeholder(this.placeholder)] : []),
     ];
 
     if (!this.readOnly) {
-      const completionSources: CompletionSource[] = [];
-      if (this.autocompleteEntities && this.hass) {
+      const completionSources: CompletionSource[] = [
+        this._loadedCodeMirror.haJinjaCompletionSource,
+      ];
+      if (this.autocompleteEntities) {
         completionSources.push(this._entityCompletions.bind(this));
       }
       if (this.autocompleteIcons) {
         completionSources.push(this._mdiCompletions.bind(this));
       }
-      if (completionSources.length > 0) {
-        extensions.push(
-          this._loadedCodeMirror.autocompletion({
-            override: completionSources,
-            maxRenderedOptions: 10,
-          })
-        );
-      }
+      extensions.push(
+        this._loadedCodeMirror.autocompletion({
+          override: completionSources,
+          maxRenderedOptions: 10,
+        }),
+        this._loadedCodeMirror.closeBrackets(),
+        this._loadedCodeMirror.closeBracketsOverride,
+        this._loadedCodeMirror.closePercentBrace
+      );
     }
 
     // Create the code editor
@@ -351,16 +514,36 @@ export class HaCodeEditor extends ReactiveElement {
 
     // Update the toolbar. Creating it if required
     this._updateToolbar();
+
+    if (this._focusPending) {
+      this._focusPending = false;
+      this.codemirror.focus();
+    }
+  }
+
+  private _readOnlyExtensions(): Extension {
+    const cm = this._loadedCodeMirror!;
+    if (!this.readOnly) {
+      return cm.EditorView.editable.of(true);
+    }
+    return [
+      cm.EditorView.editable.of(false),
+      // Keeps commands like Tab from changing the content once it has focus
+      cm.EditorState.readOnly.of(true),
+      // Focusable, so the content can be scrolled with the keyboard
+      cm.EditorView.contentAttributes.of({ tabindex: "0" }),
+    ];
   }
 
   private _fullscreenLabel(): string {
-    if (this._isFullscreen)
+    if (this._isFullscreen) {
       return (
-        this.hass?.localize("ui.components.yaml-editor.exit_fullscreen") ||
+        this._i18n?.localize("ui.components.yaml-editor.exit_fullscreen") ||
         "Exit fullscreen"
       );
+    }
     return (
-      this.hass?.localize("ui.components.yaml-editor.enter_fullscreen") ||
+      this._i18n?.localize("ui.components.yaml-editor.enter_fullscreen") ||
       "Enter fullscreen"
     );
   }
@@ -410,12 +593,13 @@ export class HaCodeEditor extends ReactiveElement {
     }
 
     this._editorToolbar.items = [
+      ...(this.toolbarItems ?? []),
       ...(this.hasTest && !this._isFullscreen
         ? [
             {
               id: "test",
               label:
-                this.hass?.localize(
+                this._i18n?.localize(
                   `ui.components.yaml-editor.test_${this.testing ? "off" : "on"}`
                 ) || "Test",
               path: this.testing ? mdiBugOutline : mdiBug,
@@ -426,14 +610,14 @@ export class HaCodeEditor extends ReactiveElement {
       {
         id: "undo",
         disabled: !this._canUndo,
-        label: this.hass?.localize("ui.common.undo") || "Undo",
+        label: this._i18n?.localize("ui.common.undo") || "Undo",
         path: mdiUndo,
         action: (e: Event) => this._handleUndoClick(e),
       },
       {
         id: "redo",
         disabled: !this._canRedo,
-        label: this.hass?.localize("ui.common.redo") || "Redo",
+        label: this._i18n?.localize("ui.common.redo") || "Redo",
         path: mdiRedo,
         action: (e: Event) => this._handleRedoClick(e),
       },
@@ -441,7 +625,7 @@ export class HaCodeEditor extends ReactiveElement {
         id: "copy",
         disabled: !this._canCopy,
         label:
-          this.hass?.localize("ui.components.yaml-editor.copy_to_clipboard") ||
+          this._i18n?.localize("ui.components.yaml-editor.copy_to_clipboard") ||
           "Copy to Clipboard",
         path: mdiContentCopy,
         action: (e: Event) => this._handleClipboardClick(e),
@@ -449,7 +633,7 @@ export class HaCodeEditor extends ReactiveElement {
       {
         id: "find-replace",
         label:
-          this.hass?.localize("ui.components.yaml-editor.find_and_replace") ||
+          this._i18n?.localize("ui.components.yaml-editor.find_and_replace") ||
           "Find and replace",
         path: mdiFindReplace,
         action: (e: Event) => this._handleFindReplaceClick(e),
@@ -491,7 +675,7 @@ export class HaCodeEditor extends ReactiveElement {
       await copyToClipboard(this.value);
       showToast(this, {
         message:
-          this.hass?.localize("ui.common.copied_clipboard") ||
+          this._i18n?.localize("ui.common.copied_clipboard") ||
           "Copied to clipboard",
       });
     }
@@ -558,53 +742,135 @@ export class HaCodeEditor extends ReactiveElement {
     }
   };
 
+  /**
+   * Builds a HassArgHoverContext from the context objects so that
+   * haJinjaHoverSource can resolve entity / device / area friendly names
+   * without importing the full HomeAssistant type into the resource file.
+   */
+  private _hassArgHoverContext(): HassArgHoverContext {
+    const labelMap: Record<
+      string,
+      { name: string; description?: string | null }
+    > = {};
+    for (const label of this._labels ?? []) {
+      labelMap[label.label_id] = {
+        name: label.name,
+        description: label.description,
+      };
+    }
+    return {
+      states: this._states as HassArgHoverContext["states"],
+      devices: this._registries?.devices as HassArgHoverContext["devices"],
+      areas: this._registries?.areas as HassArgHoverContext["areas"],
+      floors: this._registries?.floors as HassArgHoverContext["floors"],
+      entities: this._registries?.entities as HassArgHoverContext["entities"],
+      labels: labelMap,
+      formatEntityState: (entityId) =>
+        this._formatters!.formatEntityState(this._states![entityId]),
+      formatEntityName: (entityId) => {
+        const stateObj = this._states?.[entityId];
+        return stateObj
+          ? this._formatters!.formatEntityName(stateObj)
+          : (this._registries?.entities?.[entityId]?.name ?? undefined);
+      },
+      formatAttributeName: (entityId, attribute) =>
+        this._formatters!.formatEntityAttributeName(
+          this._states![entityId],
+          attribute
+        ),
+      formatAttributeValue: (entityId, attribute) =>
+        this._formatters!.formatEntityAttributeValue(
+          this._states![entityId],
+          attribute
+        ),
+      localize: (key) => this._i18n!.localize(key as never),
+    };
+  }
+
   private _renderInfo = (completion: Completion): CompletionInfo => {
-    const key = completion.label;
+    const key =
+      typeof completion.apply === "string"
+        ? completion.apply
+        : completion.label;
     const context = getEntityContext(
-      this.hass!.states[key],
-      this.hass!.entities,
-      this.hass!.devices,
-      this.hass!.areas,
-      this.hass!.floors
+      this._states![key],
+      this._registries!.entities,
+      this._registries!.devices,
+      this._registries!.areas,
+      this._registries!.floors
     );
 
     const completionInfo = document.createElement("div");
     completionInfo.classList.add("completion-info");
 
-    const formattedState = this.hass!.formatEntityState(this.hass!.states[key]);
+    const formattedState = this._formatters!.formatEntityState(
+      this._states![key]
+    );
+
+    const entityName = computeEntityNameParts(
+      this._states![key],
+      this._registries!
+    ).entity;
+    const deviceName = context.device
+      ? computeDeviceName(context.device)
+      : undefined;
+    const parentDeviceName = context.parentDevice
+      ? computeDeviceName(context.parentDevice)
+      : undefined;
+    const areaName = context.area ? computeAreaName(context.area) : undefined;
+    const floorName = context.floor
+      ? computeFloorName(context.floor)
+      : undefined;
 
     const completionItems: CompletionItem[] = [
       {
-        label: this.hass!.localize(
+        label: this._i18n!.localize(
           "ui.components.entity.entity-state-picker.state"
         ),
         value: formattedState,
         subValue:
-          // If the state exactly matches the formatted state, don't show the raw state
-          this.hass!.states[key].state === formattedState
+          this._states![key].state === formattedState
             ? undefined
-            : this.hass!.states[key].state,
+            : this._states![key].state,
       },
     ];
 
-    if (context.device && context.device.name) {
+    if (entityName) {
       completionItems.push({
-        label: this.hass!.localize("ui.components.device-picker.device"),
-        value: context.device.name,
+        label: this._i18n!.localize(
+          "ui.components.entity.entity-picker.entity"
+        ),
+        value: entityName,
       });
     }
 
-    if (context.area && context.area.name) {
+    if (deviceName) {
       completionItems.push({
-        label: this.hass!.localize("ui.components.area-picker.area"),
-        value: context.area.name,
+        label: this._i18n!.localize("ui.components.device-picker.device"),
+        value: deviceName,
       });
     }
 
-    if (context.floor && context.floor.name) {
+    if (parentDeviceName) {
       completionItems.push({
-        label: this.hass!.localize("ui.components.floor-picker.floor"),
-        value: context.floor.name,
+        label: this._i18n!.localize(
+          "ui.components.device-picker.parent_device"
+        ),
+        value: parentDeviceName,
+      });
+    }
+
+    if (areaName) {
+      completionItems.push({
+        label: this._i18n!.localize("ui.components.area-picker.area"),
+        value: areaName,
+      });
+    }
+
+    if (floorName) {
+      completionItems.push({
+        label: this._i18n!.localize("ui.components.floor-picker.floor"),
+        value: floorName,
       });
     }
 
@@ -620,15 +886,72 @@ export class HaCodeEditor extends ReactiveElement {
     return completionInfo;
   };
 
+  private _renderAttributeInfo = (
+    entityId: string,
+    attribute: string
+  ): CompletionInfo | null => {
+    if (!this._states || !this._formatters) return null;
+    const stateObj = this._states[entityId];
+    if (!stateObj) return null;
+
+    const translatedName = this._formatters.formatEntityAttributeName(
+      stateObj,
+      attribute
+    );
+    const formattedValue = this._formatters.formatEntityAttributeValue(
+      stateObj,
+      attribute
+    );
+    const rawValue = stateObj.attributes[attribute];
+    const rawValueStr =
+      rawValue !== null && rawValue !== undefined
+        ? String(rawValue)
+        : undefined;
+
+    const completionItems: CompletionItem[] = [
+      {
+        label: translatedName,
+        value: formattedValue,
+        // Show raw value as sub-value only when it differs from the formatted one
+        subValue:
+          rawValueStr !== undefined && rawValueStr !== formattedValue
+            ? rawValueStr
+            : undefined,
+      },
+    ];
+
+    const completionInfo = document.createElement("div");
+    completionInfo.classList.add("completion-info");
+    render(
+      html`
+        <ha-code-editor-completion-items
+          .items=${completionItems}
+        ></ha-code-editor-completion-items>
+      `,
+      completionInfo
+    );
+
+    return completionInfo;
+  };
+
   private _getCompletionInfo = (
     completion: Completion
   ): CompletionInfo | Promise<CompletionInfo> | null => {
-    if (this.hass && completion.label in this.hass.states) {
+    if (
+      this._states &&
+      typeof completion.apply === "string" &&
+      completion.apply in this._states
+    ) {
       return this._renderInfo(completion);
     }
 
     if (completion.label.startsWith("mdi:")) {
       return renderIcon(completion);
+    }
+
+    // Attribute completions attach an info function directly on the object.
+    if (typeof completion.info === "function") {
+      return completion.info(completion);
     }
 
     return null;
@@ -771,23 +1094,570 @@ export class HaCodeEditor extends ReactiveElement {
     });
   };
 
-  private _getStates = memoizeOne((states: HassEntities): Completion[] => {
-    if (!states) {
-      return [];
+  private _getStates = memoizeOne(
+    (
+      states: HassEntityStates,
+      formatEntityName: HomeAssistantFormatters["formatEntityName"],
+      registries: HomeAssistantRegistries
+    ): Completion[] => {
+      const options = Object.keys(states).map((key) => {
+        const name = formatEntityName(states[key]);
+        const { friendlyName } = computeEntitySearchLabels(
+          states[key],
+          registries
+        );
+        return {
+          type: "variable",
+          // label is used for searching, so include the names and entity_id here
+          label: [name, friendlyName !== name && friendlyName, key]
+            .filter(Boolean)
+            .join(" "),
+          displayLabel: key,
+          detail: name || undefined,
+          apply: key,
+        };
+      });
+
+      return options;
+    }
+  );
+
+  private _getEntityCompletions(): Completion[] {
+    if (!this._states || !this._formatters || !this._registries) return [];
+    return this._getStates(
+      this._states,
+      this._formatters.formatEntityName,
+      this._registries
+    );
+  }
+
+  // Map of HA Jinja function name → (arg index → JinjaArgType).
+  // Derived from the snippet definitions in jinja_ha_completions.ts.
+  private get _jinjaFunctionArgTypes() {
+    return this._loadedCodeMirror!.JINJA_FUNCTION_ARG_TYPES;
+  }
+
+  // The accessible properties on TemplateStateBase (from HA core source).
+  // These are valid completions at `states.<domain>.<entity>.___`.
+  private static readonly _STATE_FIELDS: string[] = [
+    "state",
+    "attributes",
+    "last_changed",
+    "last_updated",
+    "context",
+    "domain",
+    "object_id",
+    "name",
+    "entity_id",
+    "state_with_unit",
+  ];
+
+  /**
+   * Handles `states.<domain>.<entity>.<field>.<attr>` dot-notation completions.
+   *
+   * Walks the MemberExpression chain in the Jinja syntax tree rooted at the
+   * `states` VariableName and offers completions depending on depth:
+   *   - `states.`           → all domains
+   *   - `states.<d>.`       → all entity object_ids for that domain
+   *   - `states.<d>.<e>.`   → fixed state fields
+   *   - `states.<d>.<e>.attributes.` → attribute names from hass.states
+   *
+   * Returns undefined to fall through when the cursor is not inside a
+   * `states.` chain; returns null/CompletionResult to short-circuit.
+   */
+  private _statesDotNotationCompletions(
+    context: CompletionContext
+  ): CompletionResult | null | undefined {
+    if (!this._states) return undefined;
+
+    const { state: editorState, pos } = context;
+    const tree = this._loadedCodeMirror!.syntaxTree(editorState);
+    const node = tree.resolveInner(pos, -1);
+
+    // We act on two cursor positions:
+    //   (a) cursor is ON a PropertyName node   → partially typed identifier
+    //   (b) cursor is on/just-after a "." node → right after the dot
+    // In both cases the parent is a MemberExpression.
+    const memberNode = node.parent;
+    // "from" for the completion result (start of what the user is currently typing)
+    let completionFrom: number;
+
+    if (
+      node.name === "PropertyName" &&
+      memberNode?.name === "MemberExpression"
+    ) {
+      // Cursor is on a PropertyName — replace from start of that name.
+      completionFrom = node.from;
+    } else if (node.name === "." && memberNode?.name === "MemberExpression") {
+      // Cursor just after "." — insert from current position.
+      completionFrom = pos;
+    } else {
+      return undefined;
     }
 
-    const options = Object.keys(states).map((key) => ({
-      type: "variable",
-      label: key,
-      detail: states[key].attributes.friendly_name,
-    }));
+    // Walk up the MemberExpression chain to collect property segments and
+    // find the root VariableName.
+    //
+    // Each MemberExpression has the shape:  <object> "." <PropertyName>
+    // so the last PropertyName in the chain is the one directly under the
+    // outermost member expression.  We walk *up* to find the root, collecting
+    // each intermediate PropertyName text along the way.
+    //
+    // Example for  states.light.living_room.attributes  at cursor after the
+    // last dot:
+    //   MemberExpression          <- memberNode (cursor's parent)
+    //     MemberExpression        <- depth 3  (states.light.living_room)
+    //       MemberExpression      <- depth 2  (states.light)
+    //         VariableName "states"
+    //         "."
+    //         PropertyName "light"
+    //       "."
+    //       PropertyName "living_room"
+    //     "."
+    //     (no PropertyName yet — cursor is right here)
 
-    return options;
-  });
+    // Collect the segments bottom-up (innermost first).
+    const segments: string[] = [];
+    let cur = memberNode; // the MemberExpression directly containing the cursor
+
+    // If cursor is on a PropertyName, that is part of *this* MemberExpression;
+    // skip it — we don't want to include what the user is currently typing.
+    // We want the segments that lead *up to* the current position.
+
+    // Walk up through parent MemberExpressions collecting PropertyName texts.
+    // Each MemberExpression's last PropertyName child is the segment for that
+    // level — but we skip the innermost one if the cursor is on a PropertyName
+    // (that's the partial input, not a committed segment).
+    let skipFirst = node.name === "PropertyName";
+
+    while (cur?.name === "MemberExpression") {
+      // The PropertyName child of this MemberExpression is its rightmost segment.
+      let propChild = cur.lastChild;
+      while (propChild && propChild.name !== "PropertyName") {
+        propChild = propChild.prevSibling;
+      }
+      if (propChild) {
+        if (skipFirst) {
+          skipFirst = false;
+        } else {
+          segments.unshift(
+            editorState.doc.sliceString(propChild.from, propChild.to)
+          );
+        }
+      }
+      // The object side is the first child of the MemberExpression
+      const objectChild = cur.firstChild;
+      if (!objectChild) break;
+      if (objectChild.name === "VariableName") {
+        // Check if this is the root "states" variable
+        const varName = editorState.doc.sliceString(
+          objectChild.from,
+          objectChild.to
+        );
+        if (varName !== "states") return undefined; // not a states chain
+        break; // found root
+      }
+      if (objectChild.name !== "MemberExpression") return undefined;
+      cur = objectChild;
+    }
+
+    // Verify we actually found a root VariableName "states" (cur must be a
+    // MemberExpression whose first child is VariableName "states").
+    const rootObject = cur?.firstChild;
+    if (!rootObject || rootObject.name !== "VariableName") return undefined;
+    if (
+      editorState.doc.sliceString(rootObject.from, rootObject.to) !== "states"
+    ) {
+      return undefined;
+    }
+
+    const depth = segments.length; // number of segments already committed
+
+    switch (depth) {
+      case 0: {
+        // states.   → offer all unique domains
+        const domains = [
+          ...new Set(Object.keys(this._states).map((id) => id.split(".")[0])),
+        ].sort();
+        return {
+          from: completionFrom,
+          options: domains.map((d) => ({ label: d, type: "variable" })),
+          validFor: /^\w*$/,
+        };
+      }
+      case 1: {
+        // states.<domain>.   → offer entity object_ids for that domain
+        const [domain] = segments;
+        const entities = Object.keys(this._states)
+          .filter((id) => id.startsWith(`${domain}.`))
+          .map((id) => id.split(".").slice(1).join("."));
+        if (!entities.length) return { from: completionFrom, options: [] };
+        return {
+          from: completionFrom,
+          options: entities.map((e) => ({ label: e, type: "variable" })),
+          validFor: /^\w*$/,
+        };
+      }
+      case 2: {
+        // states.<domain>.<entity>.   → fixed state fields
+        return {
+          from: completionFrom,
+          options: HaCodeEditor._STATE_FIELDS.map((f) => ({
+            label: f,
+            type: "property",
+          })),
+          validFor: /^\w*$/,
+        };
+      }
+      case 3: {
+        // states.<domain>.<entity>.<field>.
+        const [domain, entity, field] = segments;
+        if (field !== "attributes") {
+          // No further completions for non-attribute fields
+          return { from: completionFrom, options: [] };
+        }
+        // Offer attribute names from the entity's state object
+        const entityId = `${domain}.${entity}`;
+        const entityState = this._states[entityId];
+        if (!entityState) return { from: completionFrom, options: [] };
+        const attrNames = Object.keys(entityState.attributes).sort();
+        return {
+          from: completionFrom,
+          options: attrNames.map((a) => ({ label: a, type: "property" })),
+          validFor: /^\w*$/,
+        };
+      }
+      default:
+        // Depth ≥ 4 — no further completions
+        return { from: completionFrom, options: [] };
+    }
+  }
+
+  /**
+   * Returns completions when inside a quoted Jinja string argument of a known
+   * HA function, or inside a states['...'] subscript.
+   * Returns undefined to signal the caller should fall through to other logic.
+   */
+  private _jinjaStringArgCompletions(
+    context: CompletionContext
+  ): CompletionResult | null | undefined {
+    const { state: editorState, pos } = context;
+    const node = this._loadedCodeMirror!.syntaxTree(editorState).resolveInner(
+      pos,
+      -1
+    );
+
+    // Must be inside a StringLiteral
+    if (node.name !== "StringLiteral") return undefined;
+
+    // Case 1: states['entity_id'] — StringLiteral inside SubscriptExpression
+    // whose object is the `states` variable.
+    const subscript = node.parent;
+    if (subscript?.name === "SubscriptExpression") {
+      const obj = subscript.firstChild;
+      if (obj && editorState.doc.sliceString(obj.from, obj.to) === "states") {
+        return this._completionResultForArgType("entity_id", node);
+      }
+    }
+
+    // Case 2: string argument of a known HA function call.
+    const argList = node.parent;
+    if (argList?.name !== "ArgumentList") return undefined;
+
+    const callExpr = argList.parent;
+    if (callExpr?.name !== "CallExpression") return undefined;
+
+    const fnNode = callExpr.firstChild;
+    if (!fnNode) return undefined;
+
+    const fnName = editorState.doc.sliceString(fnNode.from, fnNode.to);
+    const argTypeMap = this._jinjaFunctionArgTypes.get(fnName);
+    if (!argTypeMap) return undefined;
+
+    // Walk ArgumentList children to find the zero-based index of this node.
+    // Children are: "(" arg0 "," arg1 "," arg2 ... ")" — skip punctuation.
+    let argIndex = 0;
+    let child = argList.firstChild?.nextSibling; // skip opening "("
+    while (child) {
+      if (child.name === ")") break;
+      if (child.name !== ",") {
+        if (child.from === node.from) break;
+        argIndex++;
+      }
+      child = child.nextSibling;
+    }
+
+    const argType = argTypeMap.get(argIndex);
+    if (!argType) return undefined;
+
+    // For attribute completions, try to resolve the entity_id from the
+    // sibling argument whose type is entity_id in the same call.
+    if (argType === "attribute") {
+      const entityId = this._entityIdFromSiblingArg(
+        argList,
+        argTypeMap,
+        editorState
+      );
+      return this._attributeCompletionResult(node, entityId);
+    }
+
+    return this._completionResultForArgType(argType, node);
+  }
+
+  /**
+   * Scans the ArgumentList for the first argument whose type is `entity_id`
+   * and returns the literal string value it contains, or null if not found /
+   * not a plain string literal.
+   */
+  private _entityIdFromSiblingArg(
+    argList: SyntaxNode,
+    argTypeMap: Map<number, JinjaArgType>,
+    editorState: CompletionContext["state"]
+  ): string | null {
+    // Find the index of the entity_id argument in the type map.
+    let entityArgIndex: number | undefined;
+    for (const [idx, type] of argTypeMap) {
+      if (type === "entity_id") {
+        entityArgIndex = idx;
+        break;
+      }
+    }
+    if (entityArgIndex === undefined) return null;
+
+    // Walk the ArgumentList to find that argument node.
+    let idx = 0;
+    let child = argList.firstChild?.nextSibling; // skip "("
+    while (child) {
+      if (child.name === ")") break;
+      if (child.name !== ",") {
+        if (idx === entityArgIndex) {
+          // child should be a StringLiteral — extract its content without quotes.
+          if (child.name !== "StringLiteral") return null;
+          const raw = editorState.doc.sliceString(child.from, child.to);
+          // Strip surrounding quote character (single or double).
+          return raw.slice(1, -1);
+        }
+        idx++;
+      }
+      child = child.nextSibling;
+    }
+    return null;
+  }
+
+  /**
+   * Dispatches to the appropriate completion result builder for the given
+   * argument type. Add new cases here as completion sources are implemented.
+   *
+   * Always returns a CompletionResult (never null) so that other completion
+   * sources are suppressed when the cursor is inside a known typed string arg.
+   * An empty options list is returned when no completions are available.
+   */
+  private _completionResultForArgType(
+    argType: JinjaArgType,
+    stringNode: { from: number; to: number }
+  ): CompletionResult {
+    const from = stringNode.from + 1;
+    const empty: CompletionResult = { from, options: [] };
+    switch (argType) {
+      case "entity_id":
+        return this._entityCompletionResult(stringNode) ?? empty;
+      case "device_id":
+        return this._deviceCompletionResult(stringNode) ?? empty;
+      case "area_id":
+        return this._areaCompletionResult(stringNode) ?? empty;
+      case "floor_id":
+        return this._floorCompletionResult(stringNode) ?? empty;
+      case "label_id":
+        return this._labelCompletionResult(stringNode) ?? empty;
+      case "attribute":
+        // No entity context available — return empty to suppress other sources.
+        return empty;
+      default:
+        return empty;
+    }
+  }
+
+  /**
+   * Build a CompletionResult for attribute names of a specific entity.
+   * `entityId` may be null when the sibling entity arg is not yet filled in,
+   * in which case an empty result is returned (other sources stay suppressed).
+   */
+  private _attributeCompletionResult(
+    stringNode: { from: number; to: number },
+    entityId: string | null
+  ): CompletionResult {
+    const from = stringNode.from + 1;
+    const empty: CompletionResult = { from, options: [] };
+    if (!entityId || !this._states) return empty;
+    const entityState = this._states[entityId];
+    if (!entityState) return empty;
+    const attrs = Object.keys(entityState.attributes).sort();
+    if (!attrs.length) return empty;
+    return {
+      from,
+      options: attrs.map((a) => ({
+        label: a,
+        type: "property",
+        info: () => this._renderAttributeInfo(entityId, a),
+      })),
+      validFor: /^[\w.]*$/,
+    };
+  }
+
+  /** Build a CompletionResult for entity IDs, with `from` set inside the quotes. */
+  private _entityCompletionResult(stringNode: {
+    from: number;
+    to: number;
+  }): CompletionResult | null {
+    const states = this._getEntityCompletions();
+    if (!states.length) return null;
+    // from is stringNode.from + 1 to skip the opening quote character.
+    const from = stringNode.from + 1;
+    // Always offer completions inside a known entity-string context, including
+    // immediately after the opening quote (e.g. after snippet insertion).
+    return {
+      from,
+      options: states,
+      validFor: /^[\w.]*$/,
+    };
+  }
+
+  private _getDevices = memoizeOne(
+    (devices: HomeAssistant["devices"]): Completion[] =>
+      Object.values(devices)
+        .filter((device) => !device.disabled_by)
+        .map((device) => {
+          const name = computeDeviceName(device);
+          return {
+            type: "variable",
+            label: `${name} ${device.id}`,
+            displayLabel: name ?? device.id,
+            detail: device.id,
+            apply: device.id,
+          };
+        })
+  );
+
+  /** Build a CompletionResult for device IDs, with `from` set inside the quotes. */
+  private _deviceCompletionResult(stringNode: {
+    from: number;
+    to: number;
+  }): CompletionResult | null {
+    if (!this._registries?.devices) return null;
+    const devices = this._getDevices(this._registries.devices);
+    if (!devices.length) return null;
+    return {
+      from: stringNode.from + 1,
+      options: devices,
+      validFor: /^[^"]*$/,
+    };
+  }
+
+  private _getAreas = memoizeOne(
+    (areas: HomeAssistant["areas"]): Completion[] =>
+      Object.values(areas).map((area) => {
+        const name = computeAreaName(area) ?? area.area_id;
+        return {
+          type: "variable",
+          label: `${name} ${area.area_id}`, // label is used for searching, so include both name and ID here
+          displayLabel: name,
+          detail: area.area_id,
+          apply: area.area_id,
+        };
+      })
+  );
+
+  /** Build a CompletionResult for area IDs, with `from` set inside the quotes. */
+  private _areaCompletionResult(stringNode: {
+    from: number;
+    to: number;
+  }): CompletionResult | null {
+    if (!this._registries?.areas) return null;
+    const areas = this._getAreas(this._registries.areas);
+    if (!areas.length) return null;
+    return {
+      from: stringNode.from + 1,
+      options: areas,
+      validFor: /^[^"]*$/,
+    };
+  }
+
+  private _getFloors = memoizeOne(
+    (floors: HomeAssistant["floors"]): Completion[] =>
+      Object.values(floors).map((floor) => {
+        const name = computeFloorName(floor) ?? floor.floor_id;
+        return {
+          type: "variable",
+          label: `${name} ${floor.floor_id}`, // label is used for searching, so include both name and ID here
+          displayLabel: name,
+          detail: floor.floor_id,
+          apply: floor.floor_id,
+        };
+      })
+  );
+
+  /** Build a CompletionResult for floor IDs, with `from` set inside the quotes. */
+  private _floorCompletionResult(stringNode: {
+    from: number;
+    to: number;
+  }): CompletionResult | null {
+    if (!this._registries?.floors) return null;
+    const floors = this._getFloors(this._registries.floors);
+    if (!floors.length) return null;
+    return {
+      from: stringNode.from + 1,
+      options: floors,
+      validFor: /^[^"]*$/,
+    };
+  }
+
+  private _getLabels = memoizeOne(
+    (labels: LabelRegistryEntry[]): Completion[] =>
+      labels.map((label) => {
+        const name = label.name.trim() || label.label_id;
+        return {
+          type: "variable",
+          label: `${name} ${label.label_id}`, // label is used for searching, so include both name and ID here
+          displayLabel: name,
+          detail: label.label_id,
+          apply: label.label_id,
+        };
+      })
+  );
+
+  /** Build a CompletionResult for label IDs, with `from` set inside the quotes. */
+  private _labelCompletionResult(stringNode: {
+    from: number;
+    to: number;
+  }): CompletionResult | null {
+    if (!this._labels?.length) return null;
+    const labels = this._getLabels(this._labels);
+    if (!labels.length) return null;
+    return {
+      from: stringNode.from + 1,
+      options: labels,
+      validFor: /^[^"]*$/,
+    };
+  }
 
   private _entityCompletions(
     context: CompletionContext
   ): CompletionResult | null | Promise<CompletionResult | null> {
+    // Jinja context: offer entity completions inside string arguments of
+    // entity-accepting functions, and inside states['...'] subscripts.
+    if (this.mode === "yaml" || this.mode === "jinja2") {
+      // First try states.<domain>.<entity>.<field> dot-notation completions.
+      const statesDotResult = this._statesDotNotationCompletions(context);
+      if (statesDotResult !== undefined) {
+        return statesDotResult;
+      }
+
+      const jinjaEntityResult = this._jinjaStringArgCompletions(context);
+      if (jinjaEntityResult !== undefined) {
+        return jinjaEntityResult;
+      }
+    }
+
     // Check for YAML mode and entity-related fields
     if (this.mode === "yaml") {
       const currentLine = context.state.doc.lineAt(context.pos);
@@ -819,14 +1689,22 @@ export class HaCodeEditor extends ReactiveElement {
       const listItemMatch = lineText.match(/^\s*-\s+/);
 
       if (entityFieldMatch) {
-        // Calculate the position after the entity field
+        // Calculate the position after the entity field key+colon.
+        // The regex consumes trailing spaces too, so afterField lands right
+        // where the entity ID should start. If the cursor is sitting directly
+        // after the colon with no space (e.g. "entity:|"), we need to insert
+        // a space before the entity ID, so we shift `from` back to the colon
+        // and use an `apply` that prepends the space.
         const afterField = currentLine.from + entityFieldMatch[0].length;
+        const needsSpace =
+          afterField > 0 &&
+          context.state.doc.sliceString(afterField - 1, afterField) === ":";
 
         // If cursor is after the entity field, show all entities
         if (context.pos >= afterField) {
-          const states = this._getStates(this.hass!.states);
+          const states = this._getEntityCompletions();
 
-          if (!states || !states.length) {
+          if (!states.length) {
             return null;
           }
 
@@ -836,15 +1714,19 @@ export class HaCodeEditor extends ReactiveElement {
           // Filter states based on what's typed
           const filteredStates = typedText
             ? states.filter((entityState) =>
-                entityState.label
-                  .toLowerCase()
+                entityState.displayLabel
+                  ?.toLowerCase()
                   .startsWith(typedText.toLowerCase())
               )
             : states;
 
+          const options = needsSpace
+            ? filteredStates.map((s) => ({ ...s, apply: ` ${s.label}` }))
+            : filteredStates;
+
           return {
             from: afterField,
-            options: filteredStates,
+            options,
             validFor: /^[a-z_]*\.?\w*$/,
           };
         }
@@ -875,9 +1757,9 @@ export class HaCodeEditor extends ReactiveElement {
             const afterListMarker = currentLine.from + listItemMatch[0].length;
 
             if (context.pos >= afterListMarker) {
-              const states = this._getStates(this.hass!.states);
+              const states = this._getEntityCompletions();
 
-              if (!states || !states.length) {
+              if (!states.length) {
                 return null;
               }
 
@@ -890,8 +1772,8 @@ export class HaCodeEditor extends ReactiveElement {
               // Filter states based on what's typed
               const filteredStates = typedText
                 ? states.filter((entityState) =>
-                    entityState.label
-                      .toLowerCase()
+                    entityState.displayLabel
+                      ?.toLowerCase()
                       .startsWith(typedText.toLowerCase())
                   )
                 : states;
@@ -919,7 +1801,13 @@ export class HaCodeEditor extends ReactiveElement {
       }
     }
 
-    // Original entity completion logic for non-YAML or when not in entity_id field
+    // Original entity completion logic for non-YAML or when not in entity_id field.
+    // Not used in jinja2 mode — Jinja string-arg completions are handled above via
+    // _jinjaStringArgCompletions() which is context-aware.
+    if (this.mode === "jinja2") {
+      return null;
+    }
+
     const entityWord = context.matchBefore(/[a-z_]{3,}\.\w*/);
 
     if (
@@ -929,9 +1817,9 @@ export class HaCodeEditor extends ReactiveElement {
       return null;
     }
 
-    const states = this._getStates(this.hass!.states);
+    const states = this._getEntityCompletions();
 
-    if (!states || !states.length) {
+    if (!states.length) {
       return null;
     }
 
@@ -987,17 +1875,6 @@ export class HaCodeEditor extends ReactiveElement {
     this._value = update.state.doc.toString();
     this._canCopy = this._value?.length > 0;
     fireEvent(this, "value-changed", { value: this._value });
-  };
-
-  private _getFoldingExtensions = (): Extension => {
-    if (this.mode === "yaml") {
-      return [
-        this._loadedCodeMirror!.foldGutter(),
-        this._loadedCodeMirror!.foldingOnIndent,
-      ];
-    }
-
-    return [];
   };
 
   static get styles(): CSSResultGroup {
@@ -1072,6 +1949,10 @@ export class HaCodeEditor extends ReactiveElement {
 
         :host(.hasToolbar) .cm-editor {
           padding-top: var(--code-editor-toolbar-height);
+        }
+
+        :host(.fullscreen) {
+          --code-mirror-min-height: 100%;
         }
 
         :host(.fullscreen) .cm-editor {

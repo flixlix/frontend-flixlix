@@ -3,6 +3,7 @@ import { customElement } from "lit/decorators";
 import { computeDeviceName } from "../../../../common/entity/compute_device_name";
 import { getEntityContext } from "../../../../common/entity/context/get_entity_context";
 import {
+  excludeEntities,
   findEntities,
   generateEntityFilter,
 } from "../../../../common/entity/entity_filter";
@@ -17,6 +18,7 @@ import type {
 } from "../../cards/types";
 import type { ButtonHeadingBadgeConfig } from "../../heading-badges/types";
 import { computeAreaTileCardConfig } from "../areas/helpers/areas-strategy-helper";
+import type { LovelaceStrategyDependency } from "../types";
 import {
   getSummaryLabel,
   HOME_SUMMARIES,
@@ -28,11 +30,21 @@ import {
 export interface HomeAreaViewStrategyConfig {
   type: "home-area";
   area?: string;
+  climate_hidden_entities?: string[];
+  light_hidden_entities?: string[];
+  security_hidden_entities?: string[];
   home_panel?: boolean;
 }
 
 @customElement("home-area-view-strategy")
 export class HomeAreaViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [
+    "entities",
+    "devices",
+    "areas",
+    "panels",
+  ];
+
   static async generate(
     config: HomeAreaViewStrategyConfig,
     hass: HomeAssistant
@@ -67,22 +79,45 @@ export class HomeAreaViewStrategy extends ReactiveElement {
       });
     }
 
-    const computeTileCard = computeAreaTileCardConfig(hass, area.name, true);
+    const computeTileCard = computeAreaTileCardConfig(hass, true);
 
-    const areaFilter = generateEntityFilter(hass, {
-      area: config.area,
-    });
+    const areaFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        area: config.area,
+      }
+    );
 
     const allEntities = Object.keys(hass.states);
     const areaEntities = allEntities.filter(areaFilter);
+
+    const hiddenEntities: Partial<Record<HomeSummary, string[]>> = {
+      climate: config.climate_hidden_entities,
+      light: config.light_hidden_entities,
+      security: config.security_hidden_entities,
+    };
 
     const entitiesBySummary = HOME_SUMMARIES.reduce(
       (acc, summary) => {
         const summariesFilters = HOME_SUMMARIES_FILTERS[summary];
         const filterFunctions = summariesFilters.map((filter) =>
-          generateEntityFilter(hass, filter)
+          generateEntityFilter(
+            hass.states,
+            hass.entities,
+            hass.devices,
+            hass.areas,
+            hass.floors,
+            filter
+          )
         );
-        acc[summary] = findEntities(areaEntities, filterFunctions);
+        acc[summary] = excludeEntities(
+          findEntities(areaEntities, filterFunctions),
+          hiddenEntities[summary]
+        );
         return acc;
       },
       {} as Record<HomeSummary, string[]>
@@ -123,12 +158,14 @@ export class HomeAreaViewStrategy extends ReactiveElement {
                 type: "button",
                 icon: "mdi:power",
                 text: hass.localize("ui.panel.lovelace.strategy.light.off"),
+                label: hass.localize(
+                  "ui.panel.lovelace.strategy.light.turn_on_area",
+                  { area: area.name }
+                ),
                 tap_action: {
                   action: "perform-action",
                   perform_action: "light.turn_on",
-                  target: {
-                    area_id: config.area,
-                  },
+                  target: { entity_id: light },
                 },
                 visibility: [
                   {
@@ -142,12 +179,14 @@ export class HomeAreaViewStrategy extends ReactiveElement {
                 icon: "mdi:power",
                 color: "orange",
                 text: hass.localize("ui.panel.lovelace.strategy.light.on"),
+                label: hass.localize(
+                  "ui.panel.lovelace.strategy.light.turn_off_area",
+                  { area: area.name }
+                ),
                 tap_action: {
                   action: "perform-action",
                   perform_action: "light.turn_off",
-                  target: {
-                    area_id: config.area,
-                  },
+                  target: { entity_id: light },
                 },
                 visibility: [anyOnCondition],
               } satisfies ButtonHeadingBadgeConfig,
@@ -217,14 +256,21 @@ export class HomeAreaViewStrategy extends ReactiveElement {
     }
 
     const deviceSections: LovelaceSectionRawConfig[] = [];
-
-    const summaryEntities = Object.values(entitiesBySummary).flat();
+    const { maintenance, ...partialEntitiesBySummary } = entitiesBySummary;
+    const summaryEntities = Object.values(partialEntitiesBySummary).flat();
 
     // Scenes section
-    const sceneFilter = generateEntityFilter(hass, {
-      domain: "scene",
-      entity_category: "none",
-    });
+    const sceneFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        domain: "scene",
+        entity_category: "none",
+      }
+    );
     const scenes = areaEntities.filter(sceneFilter);
 
     if (scenes.length > 0) {
@@ -248,10 +294,17 @@ export class HomeAreaViewStrategy extends ReactiveElement {
     }
 
     // Automations section
-    const automationFilter = generateEntityFilter(hass, {
-      domain: "automation",
-      entity_category: "none",
-    });
+    const automationFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        domain: "automation",
+        entity_category: "none",
+      }
+    );
     const automations = areaEntities.filter(automationFilter);
 
     // Rest of entities grouped by device
@@ -298,14 +351,28 @@ export class HomeAreaViewStrategy extends ReactiveElement {
       });
     }
 
-    const batteryFilter = generateEntityFilter(hass, {
-      domain: "sensor",
-      device_class: "battery",
-    });
+    const batteryFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        domain: "sensor",
+        device_class: "battery",
+      }
+    );
 
-    const primaryFilter = generateEntityFilter(hass, {
-      entity_category: "none",
-    });
+    const primaryFilter = generateEntityFilter(
+      hass.states,
+      hass.entities,
+      hass.devices,
+      hass.areas,
+      hass.floors,
+      {
+        entity_category: "none",
+      }
+    );
 
     for (const deviceEntities of otherDeviceEntities) {
       if (deviceEntities.entities.length === 0) continue;
@@ -323,7 +390,7 @@ export class HomeAreaViewStrategy extends ReactiveElement {
 
       const deviceId = deviceEntities.device_id;
       const device = hass.devices[deviceId];
-      let heading = "";
+      let heading: string;
       if (device) {
         heading =
           computeDeviceName(device) ||
@@ -411,7 +478,6 @@ export class HomeAreaViewStrategy extends ReactiveElement {
           {
             type: "empty-state",
             icon: area.icon || "mdi:shape-square-rounded-plus",
-            icon_color: "primary",
             content_only: true,
             title: hass.localize(
               "ui.panel.lovelace.strategy.home-area.no_devices_title"

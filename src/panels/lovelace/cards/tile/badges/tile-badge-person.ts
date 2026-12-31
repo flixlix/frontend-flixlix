@@ -1,27 +1,39 @@
 import { mdiHome, mdiHomeExportOutline } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type {
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
 import { html } from "lit";
 import { styleMap } from "lit/directives/style-map";
 import { stateColorCss } from "../../../../../common/entity/state_color";
 import "../../../../../components/ha-icon";
 import "../../../../../components/ha-svg-icon";
 import "../../../../../components/tile/ha-tile-badge";
-import type { HomeAssistant } from "../../../../../types";
-import type { RenderBadgeFunction } from "./tile-badge";
+import { computeZoneTrackerState } from "../../../../../data/zone";
 
-function getZone(entity: HassEntity, hass: HomeAssistant) {
+function getZone(
+  entity: HassEntityState,
+  zoneStates: HassEntityStates | undefined
+) {
   const state = entity.state;
   if (state === "home" || state === "not_home") return undefined;
 
-  const zones = Object.values(hass.states).filter((stateObj) =>
-    stateObj.entity_id.startsWith("zone.")
-  );
+  // Zone names aren't unique, so check the zones the entity is in first
+  const zoneIds: string[] = [
+    ...(entity.attributes.in_zones ?? []),
+    ...Object.keys(zoneStates ?? {}),
+  ];
 
-  return zones.find((z) => state === z.attributes.friendly_name);
+  return zoneIds
+    .map((zoneId) => zoneStates?.[zoneId])
+    .find((zone) => zone && state === computeZoneTrackerState(zone));
 }
 
-export const renderPersonBadge: RenderBadgeFunction = (stateObj, hass) => {
-  const zone = getZone(stateObj, hass);
+export const renderPersonBadge = (
+  stateObj: HassEntityState,
+  zoneStates: HassEntityStates | undefined
+) => {
+  const zone = getZone(stateObj, zoneStates);
 
   const zoneIcon = zone?.attributes.icon;
 

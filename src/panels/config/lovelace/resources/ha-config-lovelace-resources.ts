@@ -3,17 +3,24 @@ import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoize from "memoize-one";
+import { DataTableSettingsController } from "../../../../common/controllers/data-table-settings-controller";
+import { consume } from "../../../../common/decorators/consume";
 import { stringCompare } from "../../../../common/string/compare";
 import type { LocalizeFunc } from "../../../../common/translations/localize";
 import type {
   DataTableColumnContainer,
   RowClickedEvent,
-  SortingChangedEvent,
 } from "../../../../components/data-table/ha-data-table";
 import "../../../../components/ha-card";
-import "../../../../components/ha-fab";
+import "../../../../components/ha-button";
 import "../../../../components/ha-icon-button";
 import "../../../../components/ha-svg-icon";
+import {
+  apiContext,
+  configContext,
+  connectionContext,
+  internationalizationContext,
+} from "../../../../data/context";
 import type {
   LovelaceInfo,
   LovelaceResource,
@@ -33,7 +40,12 @@ import "../../../../layouts/hass-loading-screen";
 import "../../../../layouts/hass-subpage";
 import "../../../../layouts/hass-tabs-subpage-data-table";
 import { haStyle } from "../../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../../types";
+import type {
+  HomeAssistantApi,
+  HomeAssistantConnection,
+  HomeAssistantInternationalization,
+  Route,
+} from "../../../../types";
 import { loadLovelaceResources } from "../../../lovelace/common/load-resources";
 import { lovelaceResourcesTabs } from "../ha-config-lovelace";
 import { showResourceDetailDialog } from "./show-dialog-lovelace-resource-detail";
@@ -41,8 +53,6 @@ import { storage } from "../../../../common/decorators/storage";
 
 @customElement("ha-config-lovelace-resources")
 export class HaConfigLovelaceResources extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
   @property({ type: Boolean }) public narrow = false;
@@ -51,23 +61,32 @@ export class HaConfigLovelaceResources extends LitElement {
 
   @state() private _resources: LovelaceResource[] = [];
 
+  @state() private _loaded = false;
+
   @state() private _lovelaceInfo?: LovelaceInfo;
 
   @state()
-  @storage({
-    storage: "sessionStorage",
-    key: "lovelace-resources-table-search",
-    state: true,
-    subscribe: false,
-  })
-  private _filter = "";
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
-  @storage({
-    key: "lovelace-resources-table-sort",
-    state: false,
-    subscribe: false,
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => Boolean(value?.config?.safe_mode),
   })
-  private _activeSorting?: SortingChangedEvent;
+  private _safeMode = false;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: HomeAssistantConnection;
+
+  private _tableSettings = new DataTableSettingsController(this, {
+    search: "lovelace-resources-table-search",
+    sorting: "lovelace-resources-table-sort",
+  });
 
   @storage({
     key: "lovelace-resources-table-column-order",
@@ -106,9 +125,11 @@ export class HaConfigLovelaceResources extends LitElement {
         sortable: true,
         filterable: true,
         template: (resource) => html`
-          ${this.hass.localize(
-            `ui.panel.config.lovelace.resources.types.${resource.type}`
-          ) || resource.type}
+          ${
+            localize(
+              `ui.panel.config.lovelace.resources.types.${resource.type}`
+            ) || resource.type
+          }
         `,
       },
       delete: {
@@ -123,7 +144,7 @@ export class HaConfigLovelaceResources extends LitElement {
         template: (resource) =>
           html`<ha-icon-button
             @click=${this._removeResource}
-            .label=${this.hass.localize("ui.common.delete")}
+            .label=${localize("ui.common.delete")}
             .path=${mdiDelete}
             .resource=${resource}
           ></ha-icon-button>`,
@@ -132,17 +153,16 @@ export class HaConfigLovelaceResources extends LitElement {
   );
 
   protected render(): TemplateResult {
-    if (!this.hass || this._resources === undefined) {
+    if (!this._loaded) {
       return html` <hass-loading-screen></hass-loading-screen> `;
     }
 
-    if (this.hass.config.safe_mode) {
+    if (this._safeMode) {
       return html`
         <hass-subpage
-          .hass=${this.hass}
           .narrow=${this.narrow}
           back-path="/config"
-          .header=${this.hass.localize(
+          .header=${this._i18n.localize(
             "ui.panel.config.lovelace.resources.caption"
           )}
         >
@@ -150,12 +170,12 @@ export class HaConfigLovelaceResources extends LitElement {
             <ha-card outlined>
               <div class="card-content">
                 <h2>
-                  ${this.hass.localize(
+                  ${this._i18n.localize(
                     "ui.panel.config.lovelace.resources.unavailable"
                   )}
                 </h2>
                 <p>
-                  ${this.hass.localize(
+                  ${this._i18n.localize(
                     "ui.panel.config.lovelace.resources.unavailable_safe_mode"
                   )}
                 </p>
@@ -170,70 +190,70 @@ export class HaConfigLovelaceResources extends LitElement {
 
     return html`
       <hass-tabs-subpage-data-table
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
+        back-path="/config/lovelace/dashboards"
         .tabs=${lovelaceResourcesTabs}
-        .columns=${this._columns(this.hass.language, this.hass.localize)}
+        .columns=${this._columns(this._i18n.language, this._i18n.localize)}
         .data=${this._resources}
-        .noDataText=${this.hass.localize(
+        .noDataText=${this._i18n.localize(
           "ui.panel.config.lovelace.resources.picker.no_resources"
         )}
-        .initialSorting=${this._activeSorting}
+        .initialSorting=${this._tableSettings.sorting}
         .columnOrder=${this._activeColumnOrder}
         .hiddenColumns=${this._activeHiddenColumns}
         @columns-changed=${this._handleColumnsChanged}
-        @sorting-changed=${this._handleSortingChanged}
-        .filter=${this._filter}
-        @search-changed=${this._handleSearchChange}
+        @sorting-changed=${this._tableSettings.sortingChanged}
+        .filter=${this._tableSettings.search}
+        @search-changed=${this._tableSettings.searchChanged}
+        sync-url
         @row-click=${this._editResource}
         has-fab
         clickable
       >
-        ${isYamlMode
-          ? html`
-              <ha-icon-button
-                slot="toolbar-icon"
-                .label=${this.hass.localize(
-                  "ui.panel.config.lovelace.resources.reload_resources"
-                )}
-                .path=${mdiRefresh}
-                @click=${this._handleReloadResources}
-              ></ha-icon-button>
-            `
-          : ""}
-        <ha-fab
-          slot="fab"
-          .label=${this.hass.localize(
+        ${
+          isYamlMode
+            ? html`
+                <ha-icon-button
+                  slot="toolbar-icon"
+                  .label=${this._i18n.localize(
+                    "ui.panel.config.lovelace.resources.reload_resources"
+                  )}
+                  .path=${mdiRefresh}
+                  @click=${this._handleReloadResources}
+                ></ha-icon-button>
+              `
+            : ""
+        }
+        <ha-button slot="fab" size="l" @click=${this._addResource}>
+          <ha-svg-icon slot="start" .path=${mdiPlus}></ha-svg-icon>
+          ${this._i18n.localize(
             "ui.panel.config.lovelace.resources.picker.add_resource"
           )}
-          extended
-          @click=${this._addResource}
-        >
-          <ha-svg-icon slot="icon" .path=${mdiPlus}></ha-svg-icon>
-        </ha-fab>
+        </ha-button>
       </hass-tabs-subpage-data-table>
     `;
   }
 
-  protected firstUpdated(changedProps: PropertyValues) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     this._fetchData();
   }
 
   private async _fetchData() {
     const [resources, lovelaceInfo] = await Promise.all([
-      fetchResources(this.hass.connection),
-      fetchLovelaceInfo(this.hass),
+      fetchResources(this._connection.connection),
+      fetchLovelaceInfo(this._api.callWS),
     ]);
     this._resources = resources;
     this._lovelaceInfo = lovelaceInfo;
+    this._loaded = true;
   }
 
   private _editResource(ev: CustomEvent) {
     if (this._lovelaceInfo?.resource_mode !== "storage") {
       showAlertDialog(this, {
-        text: this.hass!.localize(
+        text: this._i18n.localize(
           "ui.panel.config.lovelace.resources.cant_edit_yaml"
         ),
       });
@@ -247,7 +267,7 @@ export class HaConfigLovelaceResources extends LitElement {
   private _addResource() {
     if (this._lovelaceInfo?.resource_mode !== "storage") {
       showAlertDialog(this, {
-        text: this.hass!.localize(
+        text: this._i18n.localize(
           "ui.panel.config.lovelace.resources.cant_edit_yaml"
         ),
       });
@@ -260,18 +280,22 @@ export class HaConfigLovelaceResources extends LitElement {
     showResourceDetailDialog(this, {
       resource,
       createResource: async (values) => {
-        const created = await createResource(this.hass!, values);
+        const created = await createResource(this._api.callWS, values);
         this._resources = this._resources!.concat(created).sort((res1, res2) =>
-          stringCompare(res1.url, res2.url, this.hass!.locale.language)
+          stringCompare(res1.url, res2.url, this._i18n.locale.language)
         );
-        loadLovelaceResources([created], this.hass!);
+        loadLovelaceResources([created], this._connection.hassUrl);
       },
       updateResource: async (values) => {
-        const updated = await updateResource(this.hass!, resource!.id, values);
+        const updated = await updateResource(
+          this._api.callWS,
+          resource!.id,
+          values
+        );
         this._resources = this._resources!.map((res) =>
           res === resource ? updated : res
         );
-        loadLovelaceResources([updated], this.hass!);
+        loadLovelaceResources([updated], this._connection.hassUrl);
       },
     });
   }
@@ -279,7 +303,7 @@ export class HaConfigLovelaceResources extends LitElement {
   private _removeResource = async (event: any) => {
     if (this._lovelaceInfo?.resource_mode !== "storage") {
       showAlertDialog(this, {
-        text: this.hass!.localize(
+        text: this._i18n.localize(
           "ui.panel.config.lovelace.resources.cant_edit_yaml"
         ),
       });
@@ -290,15 +314,15 @@ export class HaConfigLovelaceResources extends LitElement {
 
     if (
       !(await showConfirmationDialog(this, {
-        title: this.hass!.localize(
+        title: this._i18n.localize(
           "ui.panel.config.lovelace.resources.confirm_delete_title"
         ),
-        text: this.hass!.localize(
+        text: this._i18n.localize(
           "ui.panel.config.lovelace.resources.confirm_delete_text",
           { url: resource.url }
         ),
-        dismissText: this.hass!.localize("ui.common.cancel"),
-        confirmText: this.hass!.localize("ui.common.delete"),
+        dismissText: this._i18n.localize("ui.common.cancel"),
+        confirmText: this._i18n.localize("ui.common.delete"),
         destructive: true,
       }))
     ) {
@@ -306,17 +330,17 @@ export class HaConfigLovelaceResources extends LitElement {
     }
 
     try {
-      await deleteResource(this.hass!, resource.id);
+      await deleteResource(this._api.callWS, resource.id);
       this._resources = this._resources!.filter(({ id }) => id !== resource.id);
       showConfirmationDialog(this, {
-        title: this.hass!.localize(
+        title: this._i18n.localize(
           "ui.panel.config.lovelace.resources.refresh_header"
         ),
-        text: this.hass!.localize(
+        text: this._i18n.localize(
           "ui.panel.config.lovelace.resources.refresh_body"
         ),
-        confirmText: this.hass.localize("ui.common.refresh"),
-        dismissText: this.hass.localize("ui.common.not_now"),
+        confirmText: this._i18n.localize("ui.common.refresh"),
+        dismissText: this._i18n.localize("ui.common.not_now"),
         confirm: () => location.reload(),
       });
       return true;
@@ -325,30 +349,22 @@ export class HaConfigLovelaceResources extends LitElement {
     }
   };
 
-  private _handleSortingChanged(ev: CustomEvent) {
-    this._activeSorting = ev.detail;
-  }
-
-  private _handleSearchChange(ev: CustomEvent) {
-    this._filter = ev.detail.value;
-  }
-
   private _handleColumnsChanged(ev: CustomEvent) {
     this._activeColumnOrder = ev.detail.columnOrder;
     this._activeHiddenColumns = ev.detail.hiddenColumns;
   }
 
   private _handleReloadResources() {
-    this.hass.callService("lovelace", "reload_resources");
+    this._api.callService("lovelace", "reload_resources");
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.lovelace.resources.reload_refresh_header"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.lovelace.resources.reload_refresh_body"
       ),
-      confirmText: this.hass.localize("ui.common.refresh"),
-      dismissText: this.hass.localize("ui.common.not_now"),
+      confirmText: this._i18n.localize("ui.common.refresh"),
+      dismissText: this._i18n.localize("ui.common.not_now"),
       confirm: () => location.reload(),
     });
   }
@@ -358,8 +374,8 @@ export class HaConfigLovelaceResources extends LitElement {
       haStyle,
       css`
         .content {
-          padding: 28px 20px 0;
-          max-width: 1040px;
+          padding: 28px var(--ha-content-gutter) 0;
+          max-width: var(--ha-content-width-narrow);
           margin: 0 auto;
         }
         h2 {

@@ -1,57 +1,54 @@
-import type { PropertyValues } from "lit";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import type { ContextType } from "@lit/context";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
-import { computeStateDomain } from "../../common/entity/compute_state_domain";
+import { consume } from "../../common/decorators/consume";
+import { consumeEntityStates } from "../../common/decorators/consume-context-entry";
+import { computeDomain } from "../../common/entity/compute_domain";
 import type { User } from "../../data/user";
 import { computeUserInitials } from "../../data/user";
-import type { CurrentUser, HomeAssistant } from "../../types";
+import { connectionContext, entitiesContext } from "../../data/context";
+import type { CurrentUser } from "../../types";
 
 @customElement("ha-user-badge")
 class UserBadge extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public user?: User | CurrentUser;
 
-  @state() private _personPicture?: string;
+  @state()
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection?: ContextType<typeof connectionContext>;
 
-  private _personEntityId?: string;
+  // Read by the @consumeEntityStates decorator below.
+  @state()
+  @consume({
+    context: entitiesContext,
+    subscribe: true,
+    transform: (entities) =>
+      Object.keys(entities ?? {}).filter(
+        (entityId) => computeDomain(entityId) === "person"
+      ),
+  })
+  protected _personEntityIds?: string[];
 
-  public willUpdate(changedProps: PropertyValues<this>) {
-    super.willUpdate(changedProps);
-    if (changedProps.has("user")) {
-      this._getPersonPicture();
-      return;
-    }
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-    if (
-      this._personEntityId &&
-      oldHass &&
-      this.hass.states[this._personEntityId] !==
-        oldHass.states[this._personEntityId]
-    ) {
-      const entityState = this.hass.states[this._personEntityId];
-      if (entityState) {
-        this._personPicture = entityState.attributes.entity_picture;
-      } else {
-        this._getPersonPicture();
-      }
-    } else if (!this._personEntityId && oldHass) {
-      this._getPersonPicture();
-    }
-  }
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_personEntityIds"] })
+  private _personStates?: Record<string, HassEntityState> | null;
 
   protected render() {
-    if (!this.hass || !this.user) {
+    if (!this.user) {
       return nothing;
     }
-    const picture = this._personPicture;
+    const userId = this.user.id;
+    const picture = Object.values(this._personStates ?? {}).find(
+      (entity) => entity.attributes.user_id === userId
+    )?.attributes.entity_picture as string | undefined;
 
-    if (picture) {
+    if (picture && this._connection) {
       return html`<div
         style=${styleMap({
-          backgroundImage: `url(${this.hass.hassUrl(picture)})`,
+          backgroundImage: `url(${this._connection.hassUrl(picture)})`,
         })}
         class="picture"
       ></div>`;
@@ -64,24 +61,6 @@ class UserBadge extends LitElement {
     </div>`;
   }
 
-  private _getPersonPicture() {
-    this._personEntityId = undefined;
-    this._personPicture = undefined;
-    if (!this.hass || !this.user) {
-      return;
-    }
-    for (const entity of Object.values(this.hass.states)) {
-      if (
-        entity.attributes.user_id === this.user.id &&
-        computeStateDomain(entity) === "person"
-      ) {
-        this._personEntityId = entity.entity_id;
-        this._personPicture = entity.attributes.entity_picture;
-        break;
-      }
-    }
-  }
-
   static styles = css`
     :host {
       display: block;
@@ -92,7 +71,7 @@ class UserBadge extends LitElement {
       width: 100%;
       height: 100%;
       background-size: cover;
-      border-radius: var(--ha-border-radius-circle);
+      border-radius: var(--ha-picture-border-radius);
     }
     .initials {
       display: inline-flex;
@@ -101,7 +80,7 @@ class UserBadge extends LitElement {
       box-sizing: border-box;
       width: 100%;
       height: 100%;
-      border-radius: var(--ha-border-radius-circle);
+      border-radius: var(--ha-picture-border-radius);
       background-color: var(--light-primary-color);
       text-decoration: none;
       color: var(--text-light-primary-color, var(--primary-text-color));

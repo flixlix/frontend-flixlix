@@ -1,30 +1,41 @@
 import { mdiClose, mdiContentCopy, mdiDownload } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import type { ContextType } from "@lit/context";
+import { customElement, query, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { copyToClipboard } from "../../../../common/util/copy-clipboard";
 import "../../../../components/ha-button";
+import "../../../../components/ha-dialog";
 import "../../../../components/ha-dialog-footer";
 import "../../../../components/ha-icon-button";
-import "../../../../components/ha-icon-button-prev";
-import "../../../../components/ha-dialog";
-import "../../../../components/ha-md-list";
-import "../../../../components/ha-md-list-item";
+import "../../../../components/item/ha-row-item";
 import { downloadEmergencyKit } from "../../../../data/backup";
+import {
+  configContext,
+  internationalizationContext,
+} from "../../../../data/context";
 import type { HassDialog } from "../../../../dialogs/make-dialog-manager";
 import { haStyle, haStyleDialog } from "../../../../resources/styles";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantConfig } from "../../../../types";
 import { showToast } from "../../../../util/toast";
 import type { ShowBackupEncryptionKeyDialogParams } from "./show-dialog-show-backup-encryption-key";
 
 @customElement("ha-dialog-show-backup-encryption-key")
 class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
 
   @state() private _open = false;
 
   @state() private _params?: ShowBackupEncryptionKeyDialogParams;
+
+  @query("div") private _copyContainer?: HTMLElement;
 
   public showDialog(params: ShowBackupEncryptionKeyDialogParams): void {
     this._params = params;
@@ -47,22 +58,20 @@ class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._i18n.localize(
           "ui.panel.config.backup.dialogs.show_encryption_key.title"
         )}
-        prevent-scrim-close
         @closed=${this.closeDialog}
       >
         <ha-icon-button
           slot="headerNavigationIcon"
           data-dialog="close"
-          .label=${this.hass.localize("ui.common.close")}
+          .label=${this._i18n.localize("ui.common.close")}
           .path=${mdiClose}
         ></ha-icon-button>
         <p>
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.backup.dialogs.show_encryption_key.description"
           )}
         </p>
@@ -70,32 +79,31 @@ class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
           <p>${this._params?.currentKey}</p>
           <ha-icon-button
             .path=${mdiContentCopy}
+            .label=${this._i18n.localize("ui.common.copy")}
             @click=${this._copyKeyToClipboard}
           ></ha-icon-button>
         </div>
-        <ha-md-list>
-          <ha-md-list-item>
-            <span slot="headline">
-              ${this.hass.localize(
-                "ui.panel.config.backup.encryption_key.download_emergency_kit"
-              )}
-            </span>
-            <span slot="supporting-text">
-              ${this.hass.localize(
-                "ui.panel.config.backup.encryption_key.download_emergency_kit_description"
-              )}
-            </span>
-            <ha-button slot="end" @click=${this._download}>
-              <ha-svg-icon .path=${mdiDownload} slot="start"></ha-svg-icon>
-              ${this.hass.localize(
-                "ui.panel.config.backup.encryption_key.download_emergency_kit_action"
-              )}
-            </ha-button>
-          </ha-md-list-item>
-        </ha-md-list>
+        <ha-row-item wrap-supporting-text>
+          <span slot="headline">
+            ${this._i18n.localize(
+              "ui.panel.config.backup.encryption_key.download_emergency_kit"
+            )}
+          </span>
+          <span slot="supporting-text">
+            ${this._i18n.localize(
+              "ui.panel.config.backup.encryption_key.download_emergency_kit_description"
+            )}
+          </span>
+          <ha-button slot="end" appearance="filled" @click=${this._download}>
+            <ha-svg-icon .path=${mdiDownload} slot="start"></ha-svg-icon>
+            ${this._i18n.localize(
+              "ui.panel.config.backup.encryption_key.download_emergency_kit_action"
+            )}
+          </ha-button>
+        </ha-row-item>
         <ha-dialog-footer slot="footer">
           <ha-button slot="primaryAction" @click=${this.closeDialog}>
-            ${this.hass.localize("ui.common.close")}
+            ${this._i18n.localize("ui.common.close")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
@@ -106,12 +114,9 @@ class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
     if (!this._params?.currentKey) {
       return;
     }
-    await copyToClipboard(
-      this._params?.currentKey,
-      this.renderRoot.querySelector("div")!
-    );
+    await copyToClipboard(this._params?.currentKey, this._copyContainer!);
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._i18n.localize("ui.common.copied_clipboard"),
     });
   }
 
@@ -119,7 +124,14 @@ class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
     if (!this._params?.currentKey) {
       return;
     }
-    downloadEmergencyKit(this.hass, this._params.currentKey, "old");
+    downloadEmergencyKit(
+      this._i18n.localize,
+      this._i18n.locale,
+      this._hassConfig.config,
+      this._hassConfig.auth.data.hassUrl,
+      this._params.currentKey,
+      "old"
+    );
   }
 
   static get styles(): CSSResultGroup {
@@ -130,10 +142,8 @@ class DialogShowBackupEncryptionKey extends LitElement implements HassDialog {
         ha-dialog {
           --dialog-content-padding: var(--ha-space-2) var(--ha-space-6);
         }
-        ha-md-list {
-          background: none;
-          --md-list-item-leading-space: 0;
-          --md-list-item-trailing-space: 0;
+        ha-row-item {
+          --ha-row-item-padding-inline: 0;
         }
         .encryption-key {
           border: 1px solid var(--divider-color);

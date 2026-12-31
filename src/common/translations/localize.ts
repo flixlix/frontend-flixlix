@@ -3,6 +3,7 @@ import type { HTMLTemplateResult } from "lit";
 import { polyfillLocaleData } from "../../resources/polyfills/locale-data-polyfill";
 import type { Resources, TranslationDict } from "../../types";
 import { fireEvent } from "../dom/fire_event";
+import { NAME_PLACEHOLDERS } from "./name-placeholders";
 
 // Exclude some patterns from key type checking for now
 // These are intended to be removed as errors are fixed
@@ -14,11 +15,8 @@ export type LocalizeKeys =
   | `ui.card.weather.attributes.${string}`
   | `ui.card.weather.cardinal_direction.${string}`
   | `ui.card.lawn_mower.actions.${string}`
-  | `ui.common.${string}`
   | `ui.components.calendar.event.rrule.${string}`
   | `ui.components.selectors.file.${string}`
-  | `ui.components.logbook.messages.detected_device_classes.${string}`
-  | `ui.components.logbook.messages.cleared_device_classes.${string}`
   | `ui.dialogs.entity_registry.editor.${string}`
   | `ui.dialogs.more_info_control.lawn_mower.${string}`
   | `ui.dialogs.more_info_control.vacuum.${string}`
@@ -27,6 +25,7 @@ export type LocalizeKeys =
   | `ui.dialogs.unsupported.reasons.${string}`
   | `ui.panel.config.${string}.${"caption" | "description"}`
   | `ui.panel.config.dashboard.${string}`
+  | `ui.panel.config.mqtt.${string}`
   | `ui.panel.config.storage.segments.${string}`
   | `ui.panel.config.zha.${string}`
   | `ui.panel.config.zwave_js.${string}`
@@ -116,8 +115,7 @@ export const computeLocalize = async <Keys extends string = LocalizeKeys>(
 
     const messageKey = key + translatedValue;
     let translatedMessage = cache._localizationCache![messageKey] as
-      | IntlMessageFormat
-      | undefined;
+      IntlMessageFormat | undefined;
 
     if (!translatedMessage) {
       try {
@@ -143,7 +141,10 @@ export const computeLocalize = async <Keys extends string = LocalizeKeys>(
     }
 
     try {
-      return translatedMessage.format<string>(argObject) as string;
+      return translatedMessage.format<string>({
+        ...NAME_PLACEHOLDERS,
+        ...argObject,
+      }) as string;
     } catch (err: any) {
       // eslint-disable-next-line no-console
       console.error("Translation error", key, language, err);

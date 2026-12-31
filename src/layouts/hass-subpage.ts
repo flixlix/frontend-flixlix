@@ -3,16 +3,16 @@ import { css, html, LitElement } from "lit";
 import { customElement, eventOptions, property } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { restoreScroll } from "../common/decorators/restore-scroll";
-import { goBack } from "../common/navigate";
+import type { HASSDomTargetEvent } from "../common/dom/fire_event";
+import { getHistoryState } from "../common/navigate";
+import { sanitizeNavigationPath } from "../common/url/sanitize-navigation-path";
+import { handleBackClick } from "./back-navigation";
 import "../components/ha-icon-button-arrow-prev";
 import "../components/ha-menu-button";
 import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
 
 @customElement("hass-subpage")
 class HassSubpage extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property() public header?: string;
 
   @property({ type: Boolean, attribute: "main-page" }) public mainPage = false;
@@ -29,29 +29,21 @@ class HassSubpage extends LitElement {
   @restoreScroll(".content") private _savedScrollPos?: number;
 
   protected render(): TemplateResult {
+    const backPath = sanitizeNavigationPath(this.backPath);
+
     return html`
       <div class="toolbar ${classMap({ narrow: this.narrow })}">
         <div class="toolbar-content">
-          ${this.mainPage || history.state?.root
-            ? html`
-                <ha-menu-button
-                  .hass=${this.hass}
-                  .narrow=${this.narrow}
-                ></ha-menu-button>
-              `
-            : this.backPath
-              ? html`
-                  <ha-icon-button-arrow-prev
-                    href=${this.backPath}
-                    .hass=${this.hass}
-                  ></ha-icon-button-arrow-prev>
-                `
+          ${
+            this.mainPage || (!backPath && getHistoryState()?.root)
+              ? html`<ha-menu-button></ha-menu-button>`
               : html`
                   <ha-icon-button-arrow-prev
-                    .hass=${this.hass}
+                    .href=${backPath}
                     @click=${this._backTapped}
                   ></ha-icon-button-arrow-prev>
-                `}
+                `
+          }
 
           <div class="main-title">
             <slot name="header">${this.header}</slot>
@@ -76,16 +68,12 @@ class HassSubpage extends LitElement {
   }
 
   @eventOptions({ passive: true })
-  private _saveScrollPos(e: Event) {
+  private _saveScrollPos(e: HASSDomTargetEvent<HTMLDivElement>) {
     this._savedScrollPos = (e.target as HTMLDivElement).scrollTop;
   }
 
-  private _backTapped(): void {
-    if (this.backCallback) {
-      this.backCallback();
-      return;
-    }
-    goBack();
+  private _backTapped(ev: MouseEvent): void {
+    handleBackClick(ev, this.backPath, this.backCallback);
   }
 
   static get styles(): CSSResultGroup {
@@ -95,7 +83,6 @@ class HassSubpage extends LitElement {
         :host {
           display: block;
           height: 100%;
-          background-color: var(--primary-background-color);
           overflow: hidden;
           position: relative;
         }
@@ -170,7 +157,6 @@ class HassSubpage extends LitElement {
           margin-right: var(--safe-area-inset-right);
           overflow-y: auto;
           overflow: auto;
-          -webkit-overflow-scrolling: touch;
         }
         .content.not-scrollable {
           overflow: hidden;
@@ -199,6 +185,7 @@ class HassSubpage extends LitElement {
           flex-wrap: wrap;
           justify-content: flex-end;
           gap: var(--ha-space-2);
+          --ha-button-box-shadow: var(--ha-box-shadow-l);
         }
         :host([narrow]) #fab.tabs {
           bottom: calc(84px + var(--safe-area-inset-bottom, 0px));

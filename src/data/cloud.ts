@@ -1,12 +1,17 @@
+import type { Connection } from "home-assistant-js-websocket";
 import type { EntityDomainFilter } from "../common/entity/entity_domain_filter";
 import type { HomeAssistant } from "../types";
 
-type StrictConnectionMode = "disabled" | "guard_page" | "drop_connection";
+export interface CloudAutoLogin {
+  email: string;
+  failed: string | null;
+}
 
 interface CloudStatusNotLoggedIn {
   logged_in: false;
   cloud: "disconnected" | "connecting" | "connected";
   http_use_ssl: boolean;
+  auto_login: CloudAutoLogin | null;
 }
 
 export interface CertificateInformation {
@@ -21,46 +26,71 @@ export interface CloudPreferences {
   alexa_enabled: boolean;
   remote_enabled: boolean;
   remote_allow_remote_enable: boolean;
-  strict_connection: StrictConnectionMode;
-  google_secure_devices_pin: string | undefined;
+  google_secure_devices_pin: string | null;
   cloudhooks: Record<string, CloudWebhook>;
+  alexa_default_expose: string[] | null;
   alexa_report_state: boolean;
+  google_default_expose: string[] | null;
   google_report_state: boolean;
   tts_default_voice: [string, string];
   cloud_ice_servers_enabled: boolean;
+  onboarded_items: string[];
+  onboarding_postponed_until: string | null;
 }
+
+export type RemoteCertificateStatus =
+  "error" | "generating" | "loading" | "loaded" | "ready";
 
 export interface CloudStatusLoggedIn {
   logged_in: true;
+  auto_login: null;
   cloud: "disconnected" | "connecting" | "connected";
   cloud_last_disconnect_reason: { clean: boolean; reason: string } | null;
   email: string;
   google_registered: boolean;
+  google_local_connected: boolean;
   google_entities: EntityDomainFilter;
-  google_domains: string[];
   alexa_registered: boolean;
   alexa_entities: EntityDomainFilter;
   prefs: CloudPreferences;
-  remote_domain: string | undefined;
+  remote_domain: string | null;
   remote_connected: boolean;
-  remote_certificate: undefined | CertificateInformation;
-  remote_certificate_status:
-    | null
-    | "error"
-    | "generating"
-    | "loaded"
-    | "loading"
-    | "ready";
+  remote_certificate: CertificateInformation | null;
+  remote_certificate_status: RemoteCertificateStatus | null;
   http_use_ssl: boolean;
   active_subscription: boolean;
+  onboarding_postponed: boolean;
+  onboarding_completed: boolean;
 }
 
 export type CloudStatus = CloudStatusNotLoggedIn | CloudStatusLoggedIn;
+
+export const cloudStatusAutoLogin = (
+  status: CloudStatus | undefined
+): CloudAutoLogin | null =>
+  !status || status.logged_in ? null : (status.auto_login ?? null);
+
+// Onboarding items the backend tracks. Mirrors ONBOARDING_ITEMS in the cloud
+// integration; onboarding is complete once every item has been onboarded.
+export const ONBOARDING_ITEMS = [
+  "remote",
+  "backup",
+  "voice",
+  "streaming",
+] as const;
+
+export type CloudOnboardingItem = (typeof ONBOARDING_ITEMS)[number];
+
+type SubscriptionStatus =
+  "active" | "canceled" | "expired" | "trialing" | "unknown";
 
 export interface SubscriptionInfo {
   human_description: string;
   provider: string;
   plan_renewal_date?: number;
+  subscription?: {
+    status?: SubscriptionStatus;
+  };
 }
 
 export interface CloudWebhook {
@@ -71,7 +101,6 @@ export interface CloudWebhook {
 }
 
 interface CloudLoginBase {
-  hass: HomeAssistant;
   email: string;
   check_connection?: boolean;
 }
@@ -84,69 +113,89 @@ export interface CloudLoginMFA extends CloudLoginBase {
   code: string;
 }
 
-export const cloudLogin = ({
-  hass,
-  ...rest
-}: CloudLoginPassword | CloudLoginMFA) =>
-  hass.callApi<{ success: boolean; cloud_pipeline?: string }>(
-    "POST",
-    "cloud/login",
-    rest
-  );
+export type CloudEvent =
+  | { type: "login" | "logout" | "auto_login_cancelled" }
+  | { type: "auto_login_failed"; translation_key: string | null };
 
-export const cloudLogout = (hass: HomeAssistant) =>
-  hass.callApi("POST", "cloud/logout");
+export const cloudLogin = (
+  callApi: HomeAssistant["callApi"],
+  params: CloudLoginPassword | CloudLoginMFA
+) => callApi<{ success: boolean }>("POST", "cloud/login", params);
 
-export const cloudForgotPassword = (hass: HomeAssistant, email: string) =>
-  hass.callApi("POST", "cloud/forgot_password", {
+export const cloudLogout = (callApi: HomeAssistant["callApi"]) =>
+  callApi("POST", "cloud/logout");
+
+export const cloudForgotPassword = (
+  callApi: HomeAssistant["callApi"],
+  email: string
+) =>
+  callApi("POST", "cloud/forgot_password", {
     email,
   });
 
-export const cloudRegister = (
-  hass: HomeAssistant,
+export const cloudRegisterAutoLogin = (
+  callApi: HomeAssistant["callApi"],
   email: string,
   password: string
 ) =>
-  hass.callApi("POST", "cloud/register", {
+  callApi("POST", "cloud/register_auto_login", {
     email,
     password,
   });
 
-export const cloudResendVerification = (hass: HomeAssistant, email: string) =>
-  hass.callApi("POST", "cloud/resend_confirm", {
-    email,
+export const attemptCloudAutoLoginNow = (callWS: HomeAssistant["callWS"]) =>
+  callWS({ type: "cloud/attempt_auto_login_now" });
+
+export const resendCloudAutoLoginConfirm = (callWS: HomeAssistant["callWS"]) =>
+  callWS({ type: "cloud/resend_auto_login_confirm" });
+
+export const cancelCloudAutoLogin = (callWS: HomeAssistant["callWS"]) =>
+  callWS({ type: "cloud/cancel_auto_login" });
+
+export const subscribeCloudEvents = (
+  connection: Connection,
+  callback: (event: CloudEvent) => void
+) =>
+  connection.subscribeMessage<CloudEvent>(callback, {
+    type: "cloud/subscribe_events",
   });
 
-export const fetchCloudStatus = (hass: HomeAssistant) =>
-  hass.callWS<CloudStatus>({ type: "cloud/status" });
+export const fetchCloudStatus = (callWS: HomeAssistant["callWS"]) =>
+  callWS<CloudStatus>({ type: "cloud/status" });
 
-export const createCloudhook = (hass: HomeAssistant, webhookId: string) =>
-  hass.callWS<CloudWebhook>({
+export const createCloudhook = (
+  callWS: HomeAssistant["callWS"],
+  webhookId: string
+) =>
+  callWS<CloudWebhook>({
     type: "cloud/cloudhook/create",
     webhook_id: webhookId,
   });
 
-export const deleteCloudhook = (hass: HomeAssistant, webhookId: string) =>
-  hass.callWS({
+export const deleteCloudhook = (
+  callWS: HomeAssistant["callWS"],
+  webhookId: string
+) =>
+  callWS({
     type: "cloud/cloudhook/delete",
     webhook_id: webhookId,
   });
 
-export const connectCloudRemote = (hass: HomeAssistant) =>
-  hass.callWS({
+export const connectCloudRemote = (callWS: HomeAssistant["callWS"]) =>
+  callWS({
     type: "cloud/remote/connect",
   });
 
-export const disconnectCloudRemote = (hass: HomeAssistant) =>
-  hass.callWS({
+export const disconnectCloudRemote = (callWS: HomeAssistant["callWS"]) =>
+  callWS({
     type: "cloud/remote/disconnect",
   });
 
-export const fetchCloudSubscriptionInfo = (hass: HomeAssistant) =>
-  hass.callWS<SubscriptionInfo>({ type: "cloud/subscription" });
+export const fetchCloudSubscriptionInfo = (callWS: HomeAssistant["callWS"]) =>
+  callWS<SubscriptionInfo>({ type: "cloud/subscription" });
 
 export const updateCloudPref = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   prefs: {
     google_enabled?: CloudPreferences["google_enabled"];
     alexa_enabled?: CloudPreferences["alexa_enabled"];
@@ -155,33 +204,46 @@ export const updateCloudPref = (
     google_secure_devices_pin?: CloudPreferences["google_secure_devices_pin"];
     tts_default_voice?: CloudPreferences["tts_default_voice"];
     remote_allow_remote_enable?: CloudPreferences["remote_allow_remote_enable"];
-    strict_connection?: CloudPreferences["strict_connection"];
     cloud_ice_servers_enabled?: CloudPreferences["cloud_ice_servers_enabled"];
   }
 ) =>
-  hass.callWS({
+  callWS({
     type: "cloud/update_prefs",
     ...prefs,
   });
 
-export const removeCloudData = (hass: HomeAssistant) =>
-  hass.callWS({
+export const postponeCloudOnboarding = (callWS: HomeAssistant["callWS"]) =>
+  callWS<CloudStatusLoggedIn>({
+    type: "cloud/onboarding/postpone",
+  });
+
+export const completeCloudOnboarding = (
+  callWS: HomeAssistant["callWS"],
+  items: CloudOnboardingItem[]
+) =>
+  callWS<CloudStatusLoggedIn>({
+    type: "cloud/onboarding/complete",
+    items,
+  });
+
+export const removeCloudData = (callWS: HomeAssistant["callWS"]) =>
+  callWS({
     type: "cloud/remove_data",
   });
 
 export const updateCloudGoogleEntityConfig = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entity_id: string,
   disable_2fa: boolean
 ) =>
-  hass.callWS({
+  callWS({
     type: "cloud/google_assistant/entities/update",
     entity_id,
     disable_2fa,
   });
 
-export const cloudSyncGoogleAssistant = (hass: HomeAssistant) =>
-  hass.callApi("POST", "cloud/google_actions/sync");
+export const cloudSyncGoogleAssistant = (callApi: HomeAssistant["callApi"]) =>
+  callApi("POST", "cloud/google_actions/sync");
 
-export const fetchSupportPackage = (hass: HomeAssistant) =>
-  hass.callApi<string>("GET", "cloud/support_package");
+export const fetchSupportPackage = (callApi: HomeAssistant["callApi"]) =>
+  callApi<string>("GET", "cloud/support_package");

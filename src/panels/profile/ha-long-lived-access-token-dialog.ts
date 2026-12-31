@@ -1,25 +1,38 @@
+import type { ContextType } from "@lit/context";
 import { mdiContentCopy, mdiQrcode } from "@mdi/js";
 import type { CSSResultGroup, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { HASSDomCurrentTargetEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import { copyToClipboard } from "../../common/util/copy-clipboard";
 import { withViewTransition } from "../../common/util/view-transition";
 import "../../components/ha-alert";
-import "../../components/ha-textfield";
 import "../../components/ha-button";
+import "../../components/ha-dialog";
 import "../../components/ha-dialog-footer";
 import "../../components/ha-svg-icon";
-import "../../components/ha-dialog";
-import type { HomeAssistant } from "../../types";
-import type { LongLivedAccessTokenDialogParams } from "./show-long-lived-access-token-dialog";
+import "../../components/input/ha-input";
+import type { HaInput } from "../../components/input/ha-input";
+import { apiContext } from "../../data/context";
+import { DirtyStateProviderMixin } from "../../mixins/dirty-state-provider-mixin";
 import { showToast } from "../../util/toast";
+import { getWsErrorMessage } from "../../util/ws-error";
+import type { LongLivedAccessTokenDialogParams } from "./show-long-lived-access-token-dialog";
 
 const QR_LOGO_URL = "/static/icons/favicon-192x192.png";
 
 @customElement("ha-long-lived-access-token-dialog")
-export class HaLongLivedAccessTokenDialog extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+export class HaLongLivedAccessTokenDialog extends DirtyStateProviderMixin<string>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _qrCode?: TemplateResult;
 
@@ -46,6 +59,7 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
     );
     this._renderDialog = true;
     this._open = true;
+    this._initDirtyTracking({ type: "shallow" }, "");
   }
 
   public closeDialog() {
@@ -71,117 +85,134 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this._token
-          ? this.hass.localize(
-              "ui.panel.profile.long_lived_access_tokens.created_title",
-              { name: this._name }
-            )
-          : this.hass.localize(
-              "ui.panel.profile.long_lived_access_tokens.create"
-            )}
-        prevent-scrim-close
+        header-title=${
+          this._token
+            ? this._localize(
+                "ui.panel.profile.long_lived_access_tokens.created_title",
+                { name: this._name }
+              )
+            : this._localize("ui.panel.profile.long_lived_access_tokens.create")
+        }
+        .preventScrimClose=${this.isDirtyState}
         @closed=${this._dialogClosed}
       >
         <div class="content">
-          ${this._errorMessage
-            ? html`<ha-alert alert-type="error"
-                >${this._errorMessage}</ha-alert
-              >`
-            : nothing}
-          ${this._token
-            ? html`
-                <p>
-                  ${this.hass.localize(
-                    "ui.panel.profile.long_lived_access_tokens.prompt_copy_token"
-                  )}
-                </p>
-                <div class="token-row">
-                  <ha-textfield
+          ${
+            this._errorMessage
+              ? html`<ha-alert alert-type="error"
+                  >${this._errorMessage}</ha-alert
+                >`
+              : nothing
+          }
+          ${
+            this._token
+              ? html`
+                  <p>
+                    ${this._localize(
+                      "ui.panel.profile.long_lived_access_tokens.prompt_copy_token"
+                    )}
+                  </p>
+                  <div class="token-row">
+                    <ha-input
+                      autofocus
+                      .value=${this._token}
+                      type="text"
+                      readonly
+                    ></ha-input>
+                    <ha-button appearance="plain" @click=${this._copyToken}>
+                      <ha-svg-icon
+                        slot="start"
+                        .path=${mdiContentCopy}
+                      ></ha-svg-icon>
+                      ${this._localize("ui.common.copy")}
+                    </ha-button>
+                  </div>
+                  <div id="qr">
+                    ${
+                      this._qrCode
+                        ? this._qrCode
+                        : html`
+                            <ha-button
+                              appearance="plain"
+                              @click=${this._generateQR}
+                            >
+                              <ha-svg-icon
+                                slot="start"
+                                .path=${mdiQrcode}
+                              ></ha-svg-icon>
+                              ${this._localize(
+                                "ui.panel.profile.long_lived_access_tokens.generate_qr_code"
+                              )}
+                            </ha-button>
+                          `
+                    }
+                  </div>
+                `
+              : html`
+                  <ha-input
                     autofocus
-                    .value=${this._token}
-                    type="text"
-                    readOnly
-                  ></ha-textfield>
-                  <ha-button appearance="plain" @click=${this._copyToken}>
-                    <ha-svg-icon
-                      slot="start"
-                      .path=${mdiContentCopy}
-                    ></ha-svg-icon>
-                    ${this.hass.localize("ui.common.copy")}
-                  </ha-button>
-                </div>
-                <div id="qr">
-                  ${this._qrCode
-                    ? this._qrCode
-                    : html`
-                        <ha-button
-                          appearance="plain"
-                          @click=${this._generateQR}
-                        >
-                          <ha-svg-icon
-                            slot="start"
-                            .path=${mdiQrcode}
-                          ></ha-svg-icon>
-                          ${this.hass.localize(
-                            "ui.panel.profile.long_lived_access_tokens.generate_qr_code"
-                          )}
-                        </ha-button>
-                      `}
-                </div>
-              `
-            : html`
-                <ha-textfield
-                  autofocus
-                  .value=${this._name}
-                  .label=${this.hass.localize(
-                    "ui.panel.profile.long_lived_access_tokens.name"
-                  )}
-                  .invalid=${this._hasDuplicateName()}
-                  .errorMessage=${this.hass.localize(
-                    "ui.panel.profile.long_lived_access_tokens.name_exists"
-                  )}
-                  required
-                  @input=${this._nameChanged}
-                ></ha-textfield>
-              `}
+                    .value=${this._name}
+                    .label=${this._localize(
+                      "ui.panel.profile.long_lived_access_tokens.name"
+                    )}
+                    .invalid=${this._hasDuplicateName()}
+                    .validationMessage=${this._localize(
+                      "ui.panel.profile.long_lived_access_tokens.name_exists"
+                    )}
+                    required
+                    @input=${this._nameChanged}
+                  ></ha-input>
+                `
+          }
         </div>
         <ha-dialog-footer slot="footer">
-          ${this._token
-            ? nothing
-            : html`<ha-button
-                slot="secondaryAction"
-                appearance="plain"
-                @click=${this.closeDialog}
-              >
-                ${this.hass.localize("ui.common.cancel")}
-              </ha-button>`}
-          ${!this._token
-            ? html`<ha-button
-                slot="primaryAction"
-                .disabled=${this._isCreateDisabled()}
-                @click=${this._createToken}
-              >
-                ${this.hass.localize(
-                  "ui.panel.profile.long_lived_access_tokens.create"
-                )}
-              </ha-button>`
-            : html`<ha-button slot="primaryAction" @click=${this.closeDialog}>
-                ${this.hass.localize("ui.common.close")}
-              </ha-button>`}
+          ${
+            this._token
+              ? nothing
+              : html`<ha-button
+                  slot="secondaryAction"
+                  appearance="plain"
+                  @click=${this.closeDialog}
+                >
+                  ${this._localize("ui.common.cancel")}
+                </ha-button>`
+          }
+          ${
+            !this._token
+              ? html`<ha-button
+                  slot="primaryAction"
+                  .disabled=${this._isCreateDisabled()}
+                  @click=${this._createToken}
+                >
+                  ${this._localize(
+                    "ui.panel.profile.long_lived_access_tokens.create"
+                  )}
+                </ha-button>`
+              : html`<ha-button slot="primaryAction" @click=${this.closeDialog}>
+                  ${this._localize("ui.common.close")}
+                </ha-button>`
+          }
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
-  private _nameChanged(ev: Event) {
-    this._name = (ev.currentTarget as HTMLInputElement).value;
+  private _nameChanged(
+    ev: HASSDomCurrentTargetEvent<Omit<HaInput, "value"> & { value: string }>
+  ) {
+    this._name = ev.currentTarget.value;
     this._errorMessage = undefined;
+    this._updateDirtyState(this._name);
   }
 
   private _isCreateDisabled() {
-    return this._loading || !this._name.trim() || this._hasDuplicateName();
+    return (
+      this._loading ||
+      !this._name.trim() ||
+      this._hasDuplicateName() ||
+      !this.isDirtyState
+    );
   }
 
   private async _createToken(): Promise<void> {
@@ -195,15 +226,17 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
     this._errorMessage = undefined;
 
     try {
-      this._token = await this.hass.callWS<string>({
+      this._token = await this._api.callWS<string>({
         type: "auth/long_lived_access_token",
         lifespan: 3650,
         client_name: name,
       });
       this._name = name;
+      this._markDirtyStateClean();
       this._createdCallback();
     } catch (err: unknown) {
-      this._errorMessage = err instanceof Error ? err.message : String(err);
+      this._errorMessage =
+        getWsErrorMessage(err) ?? this._localize("ui.common.unknown_error");
     } finally {
       this._loading = false;
     }
@@ -216,7 +249,7 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
 
     await copyToClipboard(this._token);
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._localize("ui.common.copied_clipboard"),
     });
   }
 
@@ -255,7 +288,7 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
 
     await withViewTransition(() => {
       this._qrCode = html`<img
-          alt=${this.hass.localize(
+          alt=${this._localize(
             "ui.panel.profile.long_lived_access_tokens.qr_code_image",
             { name: this._name }
           )}
@@ -285,14 +318,11 @@ export class HaLongLivedAccessTokenDialog extends LitElement {
           gap: var(--ha-space-2);
           align-items: center;
         }
-        .token-row ha-textfield {
+        .token-row ha-input {
           flex: 1;
         }
         p {
           margin: 0;
-        }
-        ha-textfield {
-          display: block;
         }
       `,
     ];

@@ -3,6 +3,7 @@ import { assert, beforeEach, describe, expect, it } from "vitest";
 import {
   computeStateDisplay,
   computeStateDisplayFromEntityAttributes,
+  computeStateToParts,
 } from "../../../src/common/entity/compute_state_display";
 import { UNKNOWN } from "../../../src/data/entity/entity";
 import type { EntityRegistryDisplayEntry } from "../../../src/data/entity/entity_registry";
@@ -23,8 +24,6 @@ describe("computeStateDisplay", () => {
   const localize = (message, ...args) =>
     message + (args.length ? ": " + args.join(",") : "");
 
-  const numericDeviceClasses = [];
-
   beforeEach(() => {
     localeData = {
       language: "en",
@@ -43,14 +42,7 @@ describe("computeStateDisplay", () => {
       attributes: {},
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
       "component.binary_sensor.entity_component._.state.off"
     );
   });
@@ -64,14 +56,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
       "component.binary_sensor.entity_component.moisture.state.off"
     );
   });
@@ -91,14 +76,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "component.binary_sensor.entity_component.invalid_device_class.state.off"
     );
   });
@@ -112,15 +90,8 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
-      "123 m"
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
+      "123\u00A0m"
     );
   });
 
@@ -139,15 +110,8 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        entities
-      ),
-      "1,234 component.custom_integration.entity.sensor.custom_translation.unit_of_measurement"
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, entities),
+      "1,234\u00A0component.custom_integration.entity.sensor.custom_translation.unit_of_measurement"
     );
   });
 
@@ -160,15 +124,8 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
-      "1,234.5 m"
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
+      "1,234.5\u00A0m"
     );
   });
 
@@ -181,14 +138,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
       "1,234.5"
     );
   });
@@ -208,14 +158,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "state.default.unknown"
     );
   });
@@ -235,14 +178,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "state.default.unavailable"
     );
   });
@@ -262,14 +198,7 @@ describe("computeStateDisplay", () => {
       attributes: {},
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "component.sensor.entity_component._.state.custom_state"
     );
   });
@@ -293,11 +222,10 @@ describe("computeStateDisplay", () => {
           localize,
           stateObj,
           localeData,
-          numericDeviceClasses,
           demoConfig,
           entities
         ),
-        `1,234 component.custom_integration.entity.${domain}.custom_translation.unit_of_measurement`
+        `1,234\u00A0component.custom_integration.entity.${domain}.custom_translation.unit_of_measurement`
       );
     };
     it("Localizes counter domain", () => {
@@ -308,6 +236,138 @@ describe("computeStateDisplay", () => {
     });
     it("Localizes input_number domain", () => {
       testDomain("input_number");
+    });
+  });
+
+  describe("Localizes date sensor state", () => {
+    const stateObj: any = {
+      entity_id: "sensor.test",
+      state: "2017-11-18",
+      attributes: { device_class: "date" },
+    };
+
+    it.each([
+      ["en", "11/18/2017"],
+      ["de", "18.11.2017"],
+    ])("Uses the language's date format: %s", (language, expected) => {
+      localeData.language = language;
+      assert.strictEqual(
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
+        expected
+      );
+    });
+
+    it.each([
+      [DateFormat.DMY, "18/11/2017"],
+      [DateFormat.MDY, "11/18/2017"],
+      [DateFormat.YMD, "2017/11/18"],
+    ])("Uses the selected date format %s", (dateFormat, expected) => {
+      localeData.date_format = dateFormat;
+      assert.strictEqual(
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
+        expected
+      );
+    });
+
+    it("Uses the system date format independently of the language", () => {
+      const locale = { ...localeData, date_format: DateFormat.system };
+      const englishDisplay = computeStateDisplay(
+        localize,
+        stateObj,
+        { ...locale, language: "en" },
+        demoConfig,
+        {}
+      );
+      const germanDisplay = computeStateDisplay(
+        localize,
+        stateObj,
+        { ...locale, language: "de" },
+        demoConfig,
+        {}
+      );
+      assert.strictEqual(germanDisplay, englishDisplay);
+    });
+
+    it("Does not shift the calendar date to the server timezone", () => {
+      localeData.time_zone = TimeZone.server;
+      assert.strictEqual(
+        computeStateDisplay(
+          localize,
+          stateObj,
+          localeData,
+          {
+            ...demoConfig,
+            time_zone: "Pacific/Honolulu",
+          },
+          {}
+        ),
+        "11/18/2017"
+      );
+    });
+
+    it("Formats an explicitly supplied state", () => {
+      assert.strictEqual(
+        computeStateDisplay(
+          localize,
+          stateObj,
+          localeData,
+          demoConfig,
+          {},
+          "2021-07-04"
+        ),
+        "7/4/2021"
+      );
+    });
+
+    it.each(["unknown", "unavailable"])("Localizes %s", (state) => {
+      assert.strictEqual(
+        computeStateDisplay(
+          localize,
+          stateObj,
+          localeData,
+          demoConfig,
+          {},
+          state
+        ),
+        `state.default.${state}`
+      );
+    });
+
+    it("Formats a leap day", () => {
+      assert.strictEqual(
+        computeStateDisplay(
+          localize,
+          stateObj,
+          localeData,
+          demoConfig,
+          {},
+          "2020-02-29"
+        ),
+        "2/29/2020"
+      );
+    });
+
+    it.each([
+      "",
+      "not-a-date",
+      "2017-99-99",
+      "2021-02-29",
+      "2024-04-31",
+      "2024-01",
+      "2024-001",
+      "2024-W01-1",
+    ])("Returns an invalid date unchanged: %s", (state) => {
+      assert.strictEqual(
+        computeStateDisplay(
+          localize,
+          stateObj,
+          localeData,
+          demoConfig,
+          {},
+          state
+        ),
+        state
+      );
     });
   });
 
@@ -328,36 +388,23 @@ describe("computeStateDisplay", () => {
     };
     it("Uses am/pm time format", () => {
       assert.strictEqual(
-        computeStateDisplay(
-          localize,
-          stateObj,
-          localeData,
-          numericDeviceClasses,
-          demoConfig,
-          {}
-        ),
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
         "November 18, 2017 at 11:12 PM"
       );
     });
     it("Uses 24h time format", () => {
       localeData.time_format = TimeFormat.twenty_four;
       assert.strictEqual(
-        computeStateDisplay(
-          localize,
-          stateObj,
-          localeData,
-          numericDeviceClasses,
-          demoConfig,
-          {}
-        ),
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
         "November 18, 2017 at 23:12"
       );
     });
   });
 
-  it("Localizes input_datetime with date", () => {
+  it.each(["date", "input_datetime"])("Localizes %s with date", (domain) => {
+    localeData.date_format = DateFormat.DMY;
     const stateObj: any = {
-      entity_id: "input_datetime.test",
+      entity_id: `${domain}.test`,
       state: "2017-11-18",
       attributes: {
         has_date: true,
@@ -371,15 +418,8 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
-      "November 18, 2017"
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
+      "18/11/2017"
     );
   });
 
@@ -401,28 +441,14 @@ describe("computeStateDisplay", () => {
     it("Uses am/pm time format", () => {
       localeData.time_format = TimeFormat.am_pm;
       assert.strictEqual(
-        computeStateDisplay(
-          localize,
-          stateObj,
-          localeData,
-          numericDeviceClasses,
-          demoConfig,
-          {}
-        ),
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
         "11:12 PM"
       );
     });
     it("Uses 24h time format", () => {
       localeData.time_format = TimeFormat.twenty_four;
       assert.strictEqual(
-        computeStateDisplay(
-          localize,
-          stateObj,
-          localeData,
-          numericDeviceClasses,
-          demoConfig,
-          {}
-        ),
+        computeStateDisplay(localize, stateObj, localeData, demoConfig, {}),
         "23:12"
       );
     });
@@ -449,7 +475,6 @@ describe("computeStateDisplay", () => {
           localize,
           stateObj,
           localeData,
-          numericDeviceClasses,
           demoConfig,
           {},
           "2021-07-04 15:40:03"
@@ -464,7 +489,6 @@ describe("computeStateDisplay", () => {
           localize,
           stateObj,
           localeData,
-          numericDeviceClasses,
           demoConfig,
           {},
           "2021-07-04 15:40:03"
@@ -494,12 +518,11 @@ describe("computeStateDisplay", () => {
         localize,
         stateObj,
         localeData,
-        numericDeviceClasses,
         demoConfig,
         {},
         "2021-07-04"
       ),
-      "July 4, 2021"
+      "7/4/2021"
     );
   });
 
@@ -525,7 +548,6 @@ describe("computeStateDisplay", () => {
           localize,
           stateObj,
           localeData,
-          numericDeviceClasses,
           demoConfig,
           {},
           "17:05:07"
@@ -540,7 +562,6 @@ describe("computeStateDisplay", () => {
           localize,
           stateObj,
           localeData,
-          numericDeviceClasses,
           demoConfig,
           {},
           "17:05:07"
@@ -563,14 +584,7 @@ describe("computeStateDisplay", () => {
       attributes: {},
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "state.default.unavailable"
     );
   });
@@ -585,14 +599,7 @@ describe("computeStateDisplay", () => {
       attributes: {},
     };
     assert.strictEqual(
-      computeStateDisplay(
-        altLocalize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        {}
-      ),
+      computeStateDisplay(altLocalize, stateObj, localeData, demoConfig, {}),
       "My Custom State"
     );
   });
@@ -610,14 +617,7 @@ describe("computeStateDisplay", () => {
       },
     };
     assert.strictEqual(
-      computeStateDisplay(
-        localize,
-        stateObj,
-        localeData,
-        numericDeviceClasses,
-        demoConfig,
-        entities
-      ),
+      computeStateDisplay(localize, stateObj, localeData, demoConfig, entities),
       "component.custom_integration.entity.sensor.custom_translation.state.custom_state"
     );
   });
@@ -631,7 +631,6 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       {
         language: "en",
       } as FrontendLocaleData,
-      [],
       {} as HassConfig,
       {
         display_precision: 2,
@@ -652,7 +651,6 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       {
         language: "en",
       } as FrontendLocaleData,
-      [],
       {} as HassConfig,
       undefined,
       "number.test",
@@ -662,7 +660,7 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       },
       "12"
     );
-    expect(result).toBe("12 s");
+    expect(result).toBe("12\u00A0s");
   });
 
   it("Should format monetary device_class", () => {
@@ -672,7 +670,6 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       {
         language: "en",
       } as FrontendLocaleData,
-      [],
       {} as HassConfig,
       undefined,
       "number.test",
@@ -692,7 +689,6 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       {
         language: "en",
       } as FrontendLocaleData,
-      [],
       {} as HassConfig,
       undefined,
       "number.test",
@@ -702,7 +698,41 @@ describe("computeStateDisplayFromEntityAttributes with numeric device classes", 
       },
       "-12"
     );
-    expect(result).toBe("-$12.00");
+    // Joined output matches native Intl formatting
+    const expected = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: 2,
+    }).format(-12);
+    expect(result).toBe(expected);
+  });
+
+  it("Splits a negative monetary value into multiple value parts", () => {
+    const parts = computeStateToParts(
+      // eslint-disable-next-line @typescript-eslint/no-empty-function
+      (() => {}) as any,
+      {
+        entity_id: "sensor.balance",
+        state: "-12.95",
+        attributes: {
+          device_class: "monetary",
+          unit_of_measurement: "USD",
+        },
+      } as any,
+      {
+        language: "en",
+      } as FrontendLocaleData,
+      {} as HassConfig,
+      {} as any
+    );
+
+    const valueParts = parts.filter((part) => part.type === "value");
+
+    // The currency symbol splits the number, so the minus sign ends up in a
+    // separate value part from the digits. Taking only the first value part
+    // (as the gauge card did) would drop everything but the sign.
+    expect(valueParts.length).toBeGreaterThan(1);
+    expect(valueParts.map((part) => part.value).join("")).toBe("-12.95");
   });
 });
 
@@ -714,7 +744,6 @@ describe("computeStateDisplayFromEntityAttributes datetime device calss", () => 
       {
         language: "en",
       } as FrontendLocaleData,
-      [],
       {} as HassConfig,
       undefined,
       "button.test",

@@ -1,5 +1,5 @@
+import type { ContextType } from "@lit/context";
 import "@home-assistant/webawesome/dist/components/divider/divider";
-import { consume } from "@lit/context";
 
 import {
   mdiCog,
@@ -15,37 +15,53 @@ import {
   mdiPlaylistEdit,
   mdiTag,
 } from "@mdi/js";
-import type { HassEvent } from "home-assistant-js-websocket";
+import type { HassEntityState, HassEvent } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import memoizeOne from "memoize-one";
-import { transform } from "../../../common/decorators/transform";
+import { consume } from "../../../common/decorators/consume";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDeviceNameDisplay } from "../../../common/entity/compute_device_name";
 import { computeDomain } from "../../../common/entity/compute_domain";
-import { computeStateName } from "../../../common/entity/compute_state_name";
+import { computeEntityPickerDisplay } from "../../../common/entity/compute_entity_name_display";
 import { goBack, navigate } from "../../../common/navigate";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import { computeRTL } from "../../../common/util/compute_rtl";
 import { promiseTimeout } from "../../../common/util/promise-timeout";
 import { afterNextRender } from "../../../common/util/render-status";
 import "../../../components/device/ha-device-picker";
-import "../../../components/entity/ha-entities-picker";
 import "../../../components/ha-alert";
 import "../../../components/ha-button";
 import "../../../components/ha-card";
 import "../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
-import "../../../components/ha-fab";
 import "../../../components/ha-icon-button";
-import "../../../components/ha-list";
 import "../../../components/ha-svg-icon";
-import { fullEntitiesContext } from "../../../data/context";
+import "../../../components/item/ha-list-item-base";
+import "../../../components/item/ha-list-item-button";
+import "../../../components/list/ha-list-base";
+import type { HaYamlEditor } from "../../../components/ha-yaml-editor";
+import {
+  apiContext,
+  connectionContext,
+  fireRelatedContext,
+  fullEntitiesContext,
+  internationalizationContext,
+  registriesContext,
+  statesContext,
+  type RelatedContextItem,
+} from "../../../data/context";
 import type { DeviceRegistryEntry } from "../../../data/device/device_registry";
+import { UNAVAILABLE } from "../../../data/entity/entity";
 import type { EntityRegistryEntry } from "../../../data/entity/entity_registry";
-import { updateEntityRegistryEntry } from "../../../data/entity/entity_registry";
+import {
+  entityRegistryByEntityId,
+  updateEntityRegistryEntry,
+} from "../../../data/entity/entity_registry";
+import { domainToName } from "../../../data/integration";
 import type {
   SceneConfig,
   SceneEntities,
@@ -60,6 +76,7 @@ import {
   getSceneEditorInitData,
   saveScene,
   SCENE_IGNORED_DOMAINS,
+  sceneEntityStateObj,
   showSceneEditor,
 } from "../../../data/scene";
 import {
@@ -68,10 +85,11 @@ import {
 } from "../../../dialogs/generic/show-dialog-box";
 import { showMoreInfoDialog } from "../../../dialogs/more-info/show-ha-more-info-dialog";
 import "../../../layouts/hass-subpage";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
 import { KeyboardShortcutMixin } from "../../../mixins/keyboard-shortcut-mixin";
 import { PreventUnsavedMixin } from "../../../mixins/prevent-unsaved-mixin";
 import { haStyle } from "../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../types";
+import type { Route } from "../../../types";
 import { showToast } from "../../../util/toast";
 import { showAutomationSaveTimeoutDialog } from "../automation/automation-save-timeout-dialog/show-dialog-automation-save-timeout";
 import { showAssignCategoryDialog } from "../category/show-dialog-assign-category";
@@ -90,10 +108,26 @@ interface DeviceEntities {
 type DeviceEntitiesLookup = Record<string, string[]>;
 
 @customElement("ha-scene-editor")
-export class HaSceneEditor extends PreventUnsavedMixin(
-  KeyboardShortcutMixin(LitElement)
+export class HaSceneEditor extends DirtyStateProviderMixin<number>()(
+  PreventUnsavedMixin(KeyboardShortcutMixin(LitElement))
 ) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries!: ContextType<typeof registriesContext>;
+
+  @state()
+  @consume({ context: statesContext, subscribe: true })
+  private _states!: ContextType<typeof statesContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection?: ContextType<typeof connectionContext>;
 
   @property({ type: Boolean }) public narrow = false;
 
@@ -105,9 +139,9 @@ export class HaSceneEditor extends PreventUnsavedMixin(
 
   @property({ attribute: false }) public scenes!: SceneEntity[];
 
-  @state() private _dirty = false;
-
   @state() private _errors?: string;
+
+  private _sceneRevision = 0;
 
   @state() private _yamlErrors?: string;
 
@@ -121,23 +155,22 @@ export class HaSceneEditor extends PreventUnsavedMixin(
 
   @state()
   @consume({ context: fullEntitiesContext, subscribe: true })
-  @transform<EntityRegistryEntry[], EntityRegistryEntry>({
-    transformer: function (this: HaSceneEditor, value) {
-      return value?.find(
-        ({ entity_id }) => entity_id === this._scene?.entity_id
-      );
-    },
-    watch: ["_scene"],
-  })
-  private _registryEntry?: EntityRegistryEntry;
-
-  @state()
-  @consume({ context: fullEntitiesContext, subscribe: true })
   private _entityRegistryEntries: EntityRegistryEntry[] = [];
+
+  private get _registryEntry(): EntityRegistryEntry | undefined {
+    const entityId = this._scene?.entity_id;
+    return entityId
+      ? this._entityRegistryEntries.find(
+          ({ entity_id }) => entity_id === entityId
+        )
+      : undefined;
+  }
 
   @state() private _scene?: SceneEntity;
 
   @state() private _mode: "review" | "live" | "yaml" = "review";
+
+  @query("ha-yaml-editor") private _yamlEditor?: HaYamlEditor;
 
   private _storedStates: SceneEntities = {};
 
@@ -151,6 +184,8 @@ export class HaSceneEditor extends PreventUnsavedMixin(
 
   private _entityRegistryUpdate?: EntityRegistryUpdate;
 
+  private _relatedContext?: RelatedContextItem;
+
   private _newSceneId?: string;
 
   private _entityRegCreated?: (
@@ -162,7 +197,8 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       entities: string[],
       devices: string[],
       deviceEntityLookup: DeviceEntitiesLookup,
-      deviceRegs: DeviceRegistryEntry[]
+      deviceRegs: DeviceRegistryEntry[],
+      localize: LocalizeFunc
     ) => {
       const outputDevices: DeviceEntities[] = [];
 
@@ -176,11 +212,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           const device = deviceLookup[deviceId];
           const deviceEntities: string[] = deviceEntityLookup[deviceId] || [];
           outputDevices.push({
-            name: computeDeviceNameDisplay(
-              device,
-              this.hass,
-              this._deviceEntityLookup[device.id]
-            ),
+            name: computeDeviceNameDisplay(device, localize),
             id: device.id,
             entities: deviceEntities,
           });
@@ -209,24 +241,34 @@ export class HaSceneEditor extends PreventUnsavedMixin(
 
   public disconnectedCallback() {
     super.disconnectedCallback();
-    if (this._unsubscribeEvents) {
+    // Hidden-tab panel suspend detaches an ancestor and later reattaches
+    // this same instance. Direct removal (route change) has no parentNode,
+    // so we still tear down even if the tab is hidden — e.g. saving a new
+    // scene remounts the itemId editor.
+    // Leave the live subscription in place on suspend so the websocket
+    // library can restore it after reconnect; a fresh subscribe here races
+    // the closed socket.
+    if (document.hidden && this.parentNode) {
+      return;
+    }
+    if (this._mode === "live") {
+      this._exitLiveMode();
+    } else if (this._unsubscribeEvents) {
       this._unsubscribeEvents();
       this._unsubscribeEvents = undefined;
     }
   }
 
   protected render() {
-    if (!this.hass) {
-      return nothing;
-    }
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
         .backCallback=${this._backTapped}
-        .header=${this._config?.name ||
-        this.hass.localize("ui.panel.config.scene.editor.default_name")}
+        .header=${
+          this._config?.name ||
+          this._i18n.localize("ui.panel.config.scene.editor.default_name")
+        }
       >
         <ha-dropdown
           slot="toolbar-icon"
@@ -235,7 +277,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         >
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this._i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
 
@@ -243,12 +285,12 @@ export class HaSceneEditor extends PreventUnsavedMixin(
             value="apply"
             .disabled=${!this.sceneId || this._mode === "live"}
           >
-            ${this.hass.localize("ui.panel.config.scene.picker.apply")}
+            ${this._i18n.localize("ui.panel.config.scene.picker.apply")}
             <ha-svg-icon slot="icon" .path=${mdiPlay}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item value="show-info" .disabled=${!this.sceneId}>
-            ${this.hass.localize("ui.panel.config.scene.picker.show_info")}
+            ${this._i18n.localize("ui.panel.config.scene.picker.show_info")}
             <ha-svg-icon
               slot="icon"
               .path=${mdiInformationOutline}
@@ -256,26 +298,26 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           </ha-dropdown-item>
 
           <ha-dropdown-item value="show-settings" .disabled=${!this.sceneId}>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.automation.picker.show_settings"
             )}
             <ha-svg-icon slot="icon" .path=${mdiCog}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item value="edit-category" .disabled=${!this.sceneId}>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               `ui.panel.config.scene.picker.${this._registryEntry?.categories?.scene ? "edit_category" : "assign_category"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiTag}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item value="rename" .disabled=${!this.sceneId}>
-            ${this.hass.localize("ui.panel.config.scene.editor.rename")}
+            ${this._i18n.localize("ui.panel.config.scene.editor.rename")}
             <ha-svg-icon slot="icon" .path=${mdiPencil}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item value="toggle-yaml">
-            ${this.hass.localize(
+            ${this._i18n.localize(
               `ui.panel.config.automation.editor.edit_${this._mode !== "yaml" ? "yaml" : "ui"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiPlaylistEdit}></ha-svg-icon>
@@ -284,7 +326,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           <wa-divider></wa-divider>
 
           <ha-dropdown-item value="duplicate" .disabled=${!this.sceneId}>
-            ${this.hass.localize(
+            ${this._i18n.localize(
               "ui.panel.config.scene.picker.duplicate_scene"
             )}
             <ha-svg-icon slot="icon" .path=${mdiContentDuplicate}></ha-svg-icon>
@@ -295,7 +337,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
             .disabled=${!this.sceneId}
             class=${classMap({ warning: Boolean(this.sceneId) })}
           >
-            ${this.hass.localize("ui.panel.config.scene.picker.delete_scene")}
+            ${this._i18n.localize("ui.panel.config.scene.picker.delete_scene")}
             <ha-svg-icon
               class=${classMap({ warning: Boolean(this.sceneId) })}
               slot="icon"
@@ -306,30 +348,28 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         </ha-dropdown>
         ${this._errors ? html` <div class="errors">${this._errors}</div> ` : ""}
         ${this._mode === "yaml" ? this._renderYamlMode() : this._renderUiMode()}
-        <ha-fab
+        <ha-button
           slot="fab"
-          .label=${this.hass.localize("ui.panel.config.scene.editor.save")}
-          extended
+          size="l"
           .disabled=${this._saving}
           @click=${this._saveScene}
           class=${classMap({
-            dirty: this._dirty || !this.sceneId,
+            dirty: this.isDirtyState || !this.sceneId,
             saving: this._saving,
           })}
         >
-          <ha-svg-icon slot="icon" .path=${mdiContentSave}></ha-svg-icon>
-        </ha-fab>
+          <ha-svg-icon slot="start" .path=${mdiContentSave}></ha-svg-icon>
+          ${this._i18n.localize("ui.panel.config.scene.editor.save")}
+        </ha-button>
       </hass-subpage>
     `;
   }
 
   private _renderYamlMode() {
     return html` <ha-yaml-editor
-      .hass=${this.hass}
       .defaultValue=${this._config}
       @value-changed=${this._yamlChanged}
       @editor-save=${this._saveScene}
-      .showErrors=${false}
       disable-fullscreen
     ></ha-yaml-editor>`;
   }
@@ -339,217 +379,300 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       this._entities,
       this._devices,
       this._deviceEntityLookup,
-      Object.values(this.hass.devices)
+      Object.values(this._registries.devices ?? {}),
+      this._i18n.localize
+    );
+    const entityRegistryLookup = entityRegistryByEntityId(
+      this._entityRegistryEntries
     );
     return html` <div
       id="root"
       class=${classMap({
-        rtl: computeRTL(this.hass),
+        rtl: computeRTL(
+          this._i18n.language,
+          this._i18n.translationMetadata.translations
+        ),
       })}
     >
-      ${this._config
-        ? html`
-            <div
-              class=${classMap({
-                container: true,
-                narrow: !this.isWide,
-              })}
-            >
-              <ha-alert
-                alert-type="info"
-                .narrow=${this.narrow}
-                .title=${this.hass.localize(
-                  `ui.panel.config.scene.editor.${this._mode === "live" ? "live_edit" : "review_mode"}`
-                )}
+      ${
+        this._config
+          ? html`
+              <div
+                class=${classMap({
+                  container: true,
+                  narrow: !this.isWide,
+                })}
               >
-                ${this.hass.localize(
-                  `ui.panel.config.scene.editor.${this._mode === "live" ? "live_edit_detail" : "review_mode_detail"}`
-                )}
-                <span slot="icon">
-                  <ha-svg-icon
-                    .path=${this._mode === "live"
-                      ? mdiMotionPlayOutline
-                      : mdiEye}
-                  ></ha-svg-icon>
-                </span>
-                <ha-button
-                  size="small"
-                  slot="action"
-                  @click=${this._toggleLiveMode}
-                >
-                  ${this.hass.localize(
-                    `ui.panel.config.scene.editor.${this._mode === "live" ? "switch_to_review_mode" : "live_edit"}`
+                <ha-alert
+                  alert-type="info"
+                  .narrow=${this.narrow}
+                  .title=${this._i18n.localize(
+                    `ui.panel.config.scene.editor.${this._mode === "live" ? "live_edit" : "review_mode"}`
                   )}
-                </ha-button>
-              </ha-alert>
-            </div>
-
-            <ha-config-section vertical .isWide=${this.isWide}>
-              <div slot="header">
-                ${this.hass.localize(
-                  "ui.panel.config.scene.editor.devices.header"
-                )}
-              </div>
-              ${this._mode === "live" || devices.length === 0
-                ? html`<div slot="introduction">
-                    ${this.hass.localize(
-                      `ui.panel.config.scene.editor.devices.introduction${this._mode === "review" ? "_review" : ""}`
+                >
+                  ${this._i18n.localize(
+                    `ui.panel.config.scene.editor.${this._mode === "live" ? "live_edit_detail" : "review_mode_detail"}`
+                  )}
+                  <span slot="icon">
+                    <ha-svg-icon
+                      .path=${
+                        this._mode === "live" ? mdiMotionPlayOutline : mdiEye
+                      }
+                    ></ha-svg-icon>
+                  </span>
+                  <ha-button
+                    size="s"
+                    slot="action"
+                    @click=${this._toggleLiveMode}
+                  >
+                    ${this._i18n.localize(
+                      `ui.panel.config.scene.editor.${this._mode === "live" ? "switch_to_review_mode" : "live_edit"}`
                     )}
-                  </div>`
-                : nothing}
-              ${devices.map(
-                (device) => html`
-                  <ha-card outlined>
-                    <h1 class="card-header">
-                      ${device.name}
-                      <ha-icon-button
-                        .path=${mdiDelete}
-                        .label=${this.hass.localize(
-                          "ui.panel.config.scene.editor.devices.delete"
+                  </ha-button>
+                </ha-alert>
+              </div>
+
+              <ha-config-section vertical .isWide=${this.isWide}>
+                <div slot="header">
+                  ${this._i18n.localize(
+                    "ui.panel.config.scene.editor.devices.header"
+                  )}
+                </div>
+                ${
+                  this._mode === "live" || devices.length === 0
+                    ? html`<div slot="introduction">
+                        ${this._i18n.localize(
+                          `ui.panel.config.scene.editor.devices.introduction${this._mode === "review" ? "_review" : ""}`
                         )}
-                        .device=${device.id}
-                        @click=${this._deleteDevice}
-                      ></ha-icon-button>
-                    </h1>
-                    <ha-list>
-                      ${device.entities.map((entityId) => {
-                        const entityStateObj = this.hass.states[entityId];
-                        if (!entityStateObj) {
-                          return nothing;
-                        }
-                        return html`
-                          <ha-list-item
-                            hasMeta
-                            .graphic=${this._mode === "live"
-                              ? "icon"
-                              : undefined}
-                            .entityId=${entityId}
-                            @click=${this._mode === "live"
-                              ? this._showMoreInfo
-                              : undefined}
-                            .noninteractive=${this._mode === "review"}
-                          >
-                            ${this._mode === "live"
-                              ? html`
-                                  <state-badge
-                                    .hass=${this.hass}
-                                    .stateObj=${entityStateObj}
-                                    slot="graphic"
-                                  ></state-badge>
-                                `
-                              : nothing}
-                            ${computeStateName(entityStateObj)}
-                          </ha-list-item>
-                        `;
-                      })}
-                    </ha-list>
-                  </ha-card>
-                `
-              )}
-              ${this._mode === "live"
-                ? html`
-                    <ha-card
-                      outlined
-                      .header=${this.hass.localize(
-                        "ui.panel.config.scene.editor.devices.add"
-                      )}
-                    >
-                      <div class="card-content">
-                        <ha-device-picker
-                          @value-changed=${this._devicePicked}
-                          .hass=${this.hass}
-                          .label=${this.hass.localize(
-                            "ui.panel.config.scene.editor.devices.add"
+                      </div>`
+                    : nothing
+                }
+                ${devices.map(
+                  (device) => html`
+                    <ha-card outlined>
+                      <div class="card-header">
+                        <h1>${device.name}</h1>
+                        <ha-icon-button
+                          .path=${mdiDelete}
+                          .label=${this._i18n.localize(
+                            "ui.panel.config.scene.editor.devices.delete"
                           )}
-                        ></ha-device-picker>
+                          .device=${device.id}
+                          @click=${this._deleteDevice}
+                        ></ha-icon-button>
                       </div>
-                    </ha-card>
-                  `
-                : nothing}
-            </ha-config-section>
-
-            <ha-config-section vertical .isWide=${this.isWide}>
-              <div slot="header">
-                ${this.hass.localize(
-                  "ui.panel.config.scene.editor.entities.header"
-                )}
-              </div>
-              ${this._mode === "live" || entities.length === 0
-                ? html`<div slot="introduction">
-                    ${this.hass.localize(
-                      `ui.panel.config.scene.editor.entities.introduction${this._mode === "review" ? "_review" : ""}`
-                    )}
-                  </div>`
-                : nothing}
-              ${entities.length
-                ? html`
-                    <ha-card outlined class="entities">
-                      <ha-list>
-                        ${entities.map((entityId) => {
-                          const entityStateObj = this.hass.states[entityId];
+                      <ha-list-base>
+                        ${device.entities.map((entityId) => {
+                          const entityStateObj = this._states?.[entityId];
                           if (!entityStateObj) {
                             return nothing;
                           }
-                          return html`
-                            <ha-list-item
-                              class="entity"
-                              hasMeta
-                              .graphic=${this._mode === "live"
-                                ? "icon"
-                                : undefined}
-                              .entityId=${entityId}
-                              @click=${this._mode === "live"
-                                ? this._showMoreInfo
-                                : undefined}
-                              .noninteractive=${this._mode === "review"}
-                            >
-                              ${this._mode === "live"
-                                ? html` <state-badge
-                                    .hass=${this.hass}
-                                    .stateObj=${entityStateObj}
-                                    slot="graphic"
-                                  ></state-badge>`
-                                : nothing}
-                              ${computeStateName(entityStateObj)}
-                              <div slot="meta">
-                                <ha-icon-button
-                                  .path=${mdiDelete}
-                                  .entityId=${entityId}
-                                  .label=${this.hass.localize(
-                                    "ui.panel.config.scene.editor.entities.delete"
-                                  )}
-                                  @click=${this._deleteEntity}
-                                ></ha-icon-button>
-                              </div>
-                            </ha-list-item>
+                          const { primary, secondary } =
+                            computeEntityPickerDisplay(
+                              {
+                                entities: this._registries.entities,
+                                devices: this._registries.devices,
+                                areas: this._registries.areas,
+                                floors: this._registries.floors,
+                                language: this._i18n.language,
+                                translationMetadata:
+                                  this._i18n.translationMetadata,
+                              },
+                              entityStateObj
+                            );
+                          const platform =
+                            entityRegistryLookup[entityId]?.platform;
+                          const integrationName = platform
+                            ? domainToName(this._i18n.localize, platform)
+                            : undefined;
+                          const badgeStateObj = this._badgeStateObj(
+                            entityId,
+                            entityStateObj
+                          );
+                          const rowContent = html`
+                            ${
+                              badgeStateObj
+                                ? html`
+                                    <state-badge
+                                      .stateObj=${badgeStateObj}
+                                      slot="start"
+                                    ></state-badge>
+                                  `
+                                : nothing
+                            }
+                            <span slot="headline">${primary}</span>
+                            ${
+                              secondary
+                                ? html`<span slot="supporting-text"
+                                    >${secondary}</span
+                                  >`
+                                : nothing
+                            }
+                            ${
+                              integrationName
+                                ? html`<span slot="end" class="domain"
+                                    >${integrationName}</span
+                                  >`
+                                : nothing
+                            }
                           `;
+                          return this._mode === "live"
+                            ? html`<ha-list-item-button
+                                class="entity"
+                                .entityId=${entityId}
+                                @click=${this._showMoreInfo}
+                              >
+                                ${rowContent}
+                              </ha-list-item-button>`
+                            : html`<ha-list-item-base class="entity">
+                                ${rowContent}
+                              </ha-list-item-base>`;
                         })}
-                      </ha-list>
+                      </ha-list-base>
                     </ha-card>
                   `
-                : ""}
-              ${this._mode === "live"
-                ? html` <ha-card
-                    outlined
-                    header=${this.hass.localize(
-                      "ui.panel.config.scene.editor.entities.add"
-                    )}
-                  >
-                    <div class="card-content">
-                      <ha-entity-picker
-                        @value-changed=${this._entityPicked}
-                        .excludeDomains=${SCENE_IGNORED_DOMAINS}
-                        .hass=${this.hass}
-                        label=${this.hass.localize(
+                )}
+                ${
+                  this._mode === "live"
+                    ? html`
+                        <ha-card
+                          outlined
+                          .header=${this._i18n.localize(
+                            "ui.panel.config.scene.editor.devices.add"
+                          )}
+                        >
+                          <div class="card-content">
+                            <ha-device-picker
+                              @value-changed=${this._devicePicked}
+                              .label=${this._i18n.localize(
+                                "ui.panel.config.scene.editor.devices.add"
+                              )}
+                            ></ha-device-picker>
+                          </div>
+                        </ha-card>
+                      `
+                    : nothing
+                }
+              </ha-config-section>
+
+              <ha-config-section vertical .isWide=${this.isWide}>
+                <div slot="header">
+                  ${this._i18n.localize(
+                    "ui.panel.config.scene.editor.entities.header"
+                  )}
+                </div>
+                ${
+                  this._mode === "live" || entities.length === 0
+                    ? html`<div slot="introduction">
+                        ${this._i18n.localize(
+                          `ui.panel.config.scene.editor.entities.introduction${this._mode === "review" ? "_review" : ""}`
+                        )}
+                      </div>`
+                    : nothing
+                }
+                ${
+                  entities.length
+                    ? html`
+                        <ha-card outlined class="entities">
+                          <ha-list-base>
+                            ${entities.map((entityId) => {
+                              const entityStateObj = this._states?.[entityId];
+                              if (!entityStateObj) {
+                                return nothing;
+                              }
+                              const { primary, secondary } =
+                                computeEntityPickerDisplay(
+                                  {
+                                    entities: this._registries.entities,
+                                    devices: this._registries.devices,
+                                    areas: this._registries.areas,
+                                    floors: this._registries.floors,
+                                    language: this._i18n.language,
+                                    translationMetadata:
+                                      this._i18n.translationMetadata,
+                                  },
+                                  entityStateObj
+                                );
+                              const domainName = domainToName(
+                                this._i18n.localize,
+                                computeDomain(entityId)
+                              );
+                              const badgeStateObj = this._badgeStateObj(
+                                entityId,
+                                entityStateObj
+                              );
+                              const rowContent = html`
+                                ${
+                                  badgeStateObj
+                                    ? html`
+                                        <state-badge
+                                          .stateObj=${badgeStateObj}
+                                          slot="start"
+                                        ></state-badge>
+                                      `
+                                    : nothing
+                                }
+                                <span slot="headline">${primary}</span>
+                                ${
+                                  secondary
+                                    ? html`<span slot="supporting-text"
+                                        >${secondary}</span
+                                      >`
+                                    : nothing
+                                }
+                                <div slot="end">
+                                  <span class="domain">${domainName}</span>
+                                  <ha-icon-button
+                                    .path=${mdiDelete}
+                                    .entityId=${entityId}
+                                    .label=${this._i18n.localize(
+                                      "ui.panel.config.scene.editor.entities.delete"
+                                    )}
+                                    @click=${this._deleteEntity}
+                                  ></ha-icon-button>
+                                </div>
+                              `;
+                              return this._mode === "live"
+                                ? html`<ha-list-item-button
+                                    class="entity"
+                                    .entityId=${entityId}
+                                    @click=${this._showMoreInfo}
+                                  >
+                                    ${rowContent}
+                                  </ha-list-item-button>`
+                                : html`<ha-list-item-base class="entity">
+                                    ${rowContent}
+                                  </ha-list-item-base>`;
+                            })}
+                          </ha-list-base>
+                        </ha-card>
+                      `
+                    : ""
+                }
+                ${
+                  this._mode === "live"
+                    ? html` <ha-card
+                        outlined
+                        header=${this._i18n.localize(
                           "ui.panel.config.scene.editor.entities.add"
                         )}
-                      ></ha-entity-picker>
-                    </div>
-                  </ha-card>`
-                : nothing}
-            </ha-config-section>
-          `
-        : nothing}
+                      >
+                        <div class="card-content">
+                          <ha-entity-picker
+                            @value-changed=${this._entityPicked}
+                            .excludeDomains=${SCENE_IGNORED_DOMAINS}
+                            label=${this._i18n.localize(
+                              "ui.panel.config.scene.editor.entities.add"
+                            )}
+                          ></ha-entity-picker>
+                        </div>
+                      </ha-card>`
+                    : nothing
+                }
+              </ha-config-section>
+            `
+          : nothing
+      }
     </div>`;
   }
 
@@ -586,18 +709,17 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     if (
       changedProps.has("sceneId") &&
       this.sceneId &&
-      this.hass &&
       // Only refresh config if we picked a new scene. If same ID, don't fetch it.
       (!oldscene || oldscene !== this.sceneId)
     ) {
       this._loadConfig();
     }
 
-    if (changedProps.has("sceneId") && !this.sceneId && this.hass) {
-      this._dirty = false;
+    if (changedProps.has("sceneId") && !this.sceneId) {
+      this._sceneRevision = 0;
       const initData = getSceneEditorInitData();
       this._config = {
-        name: this.hass.localize("ui.panel.config.scene.editor.default_name"),
+        name: this._i18n.localize("ui.panel.config.scene.editor.default_name"),
         entities: {},
         ...initData?.config,
       };
@@ -609,9 +731,13 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           category: "",
         };
       }
-      this._dirty =
+      this._initDirtyTracking({ type: "shallow" }, 0);
+      if (
         initData !== undefined &&
-        (initData.areaId !== undefined || initData.config !== undefined);
+        (initData.areaId !== undefined || initData.config !== undefined)
+      ) {
+        this._updateDirtyState(++this._sceneRevision);
+      }
     }
 
     if (changedProps.has("_entityRegistryEntries")) {
@@ -639,19 +765,53 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       }
     }
 
-    if (changedProps.has("hass")) {
+    if (changedProps.has("_states") && this._states) {
       if (this._scene) {
-        if (this.hass.states[this._scene.entity_id] !== this._scene) {
-          this._scene = this.hass.states[this._scene.entity_id];
+        if (this._states[this._scene.entity_id] !== this._scene) {
+          this._scene = this._states[this._scene.entity_id] as SceneEntity;
         }
       } else if (this.sceneId) {
-        this._scene = Object.values(this.hass.states).find(
+        this._scene = Object.values(this._states).find(
           (stateObj) =>
             stateObj.entity_id.startsWith("scene") &&
             stateObj.attributes?.id === this.sceneId
         );
       }
     }
+
+    if (
+      changedProps.has("sceneId") ||
+      changedProps.has("_scene") ||
+      changedProps.has("_entityRegistryEntries")
+    ) {
+      this._setRelatedContext();
+    }
+  }
+
+  private _setRelatedContext(): void {
+    const context: RelatedContextItem | undefined = this.sceneId
+      ? this._registryEntry?.area_id
+        ? {
+            itemType: "area",
+            itemId: this._registryEntry.area_id,
+          }
+        : this._scene
+          ? {
+              itemType: "scene",
+              itemId: this._scene.entity_id,
+            }
+          : undefined
+      : undefined;
+
+    if (
+      context?.itemType === this._relatedContext?.itemType &&
+      context?.itemId === this._relatedContext?.itemId
+    ) {
+      return;
+    }
+
+    this._relatedContext = context;
+    fireRelatedContext(this, context);
   }
 
   private _handleMenuAction(ev: HaDropdownSelectEvent) {
@@ -662,7 +822,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
 
     switch (action) {
       case "apply":
-        activateScene(this.hass, this._scene!.entity_id);
+        activateScene(this._api.callService, this._scene!.entity_id);
         break;
       case "show-info":
         fireEvent(this, "hass-more-info", { entityId: this._scene!.entity_id });
@@ -680,12 +840,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         this._promptSceneRename();
         break;
       case "toggle-yaml":
-        if (this._mode === "yaml") {
-          this._initEntities(this._config!);
-          this._exitYamlMode();
-        } else {
-          this._enterYamlMode();
-        }
+        this._toggleYamlMode();
         break;
       case "duplicate":
         this._duplicate();
@@ -696,15 +851,26 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     }
   }
 
+  private async _toggleYamlMode() {
+    if (this._mode === "yaml") {
+      this._initEntities(this._config!);
+      this._exitYamlMode();
+    } else {
+      this._enterYamlMode();
+      await this.updateComplete;
+      this._yamlEditor?.focus();
+    }
+  }
+
   private async _exitYamlMode() {
     if (this._yamlErrors) {
       const result = await showConfirmationDialog(this, {
-        text: html`${this.hass.localize(
+        text: html`${this._i18n.localize(
             "ui.panel.config.automation.editor.switch_ui_yaml_error"
           )}<br /><br />${this._yamlErrors}`,
-        confirmText: this.hass!.localize("ui.common.continue"),
+        confirmText: this._i18n.localize("ui.common.continue"),
         destructive: true,
-        dismissText: this.hass!.localize("ui.common.cancel"),
+        dismissText: this._i18n.localize("ui.common.cancel"),
       });
       if (!result) {
         return;
@@ -721,7 +887,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         this._unsubscribeEvents();
         this._unsubscribeEvents = undefined;
       }
-      applyScene(this.hass, this._storedStates);
+      applyScene(this._api.callService, this._storedStates);
     }
     this._mode = "yaml";
   }
@@ -735,15 +901,15 @@ export class HaSceneEditor extends PreventUnsavedMixin(
   }
 
   private async _enterLiveMode() {
-    if (this._dirty) {
+    if (this.isDirtyState) {
       const result = await showConfirmationDialog(this, {
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.scene.editor.enter_live_mode_unsaved"
         ),
-        confirmText: this.hass!.localize(
+        confirmText: this._i18n.localize(
           "ui.panel.config.scene.editor.save_before_live"
         ),
-        dismissText: this.hass!.localize("ui.common.cancel"),
+        dismissText: this._i18n.localize("ui.common.cancel"),
       });
       if (!result) {
         return;
@@ -763,19 +929,20 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       this._unsubscribeEvents();
       this._unsubscribeEvents = undefined;
     }
-    applyScene(this.hass, this._storedStates);
+    applyScene(this._api.callService, this._storedStates);
     this._mode = "review";
   }
 
   private _yamlChanged(ev: CustomEvent) {
     ev.stopPropagation();
-    this._dirty = true;
     if (!ev.detail.isValid) {
       this._yamlErrors = ev.detail.errorMsg;
+      this._updateDirtyState(++this._sceneRevision);
       return;
     }
     this._yamlErrors = undefined;
     this._config = ev.detail.value;
+    this._updateDirtyState(++this._sceneRevision);
     this._errors = undefined;
   }
 
@@ -783,16 +950,27 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     if (!this._scene) {
       return;
     }
-    const { context } = await activateScene(this.hass, this._scene.entity_id);
+    const { context } = await activateScene(
+      this._api.callService,
+      this._scene.entity_id
+    );
     this._activateContextId = context.id;
   }
 
   private async _subscribeEvents() {
-    this._unsubscribeEvents =
-      await this.hass!.connection.subscribeEvents<HassEvent>(
+    if (this._unsubscribeEvents || !this._connection) {
+      return;
+    }
+    const unsubscribe =
+      await this._connection.connection.subscribeEvents<HassEvent>(
         (event) => this._stateChanged(event),
         "state_changed"
       );
+    if (!this.isConnected || this._mode !== "live" || this._unsubscribeEvents) {
+      unsubscribe();
+      return;
+    }
+    this._unsubscribeEvents = unsubscribe;
   }
 
   private _showMoreInfo(ev: Event) {
@@ -803,20 +981,27 @@ export class HaSceneEditor extends PreventUnsavedMixin(
   private async _loadConfig() {
     let config: SceneConfig;
     try {
-      config = await getSceneConfig(this.hass, this.sceneId!);
+      config = await getSceneConfig(this._api.callApi, this.sceneId!);
     } catch (err: any) {
+      if (!this.isConnected) {
+        return;
+      }
       await showAlertDialog(this, {
         text:
           err.status_code === 404
-            ? this.hass.localize(
+            ? this._i18n.localize(
                 "ui.panel.config.scene.editor.load_error_not_editable"
               )
-            : this.hass.localize(
+            : this._i18n.localize(
                 "ui.panel.config.scene.editor.load_error_unknown",
                 { err_no: err.status_code }
               ),
       });
-      goBack("/config");
+      goBack("/config/scene/dashboard");
+      return;
+    }
+
+    if (!this.isConnected) {
       return;
     }
 
@@ -830,7 +1015,8 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       (entity: SceneEntity) => entity.attributes.id === this.sceneId
     );
 
-    this._dirty = false;
+    this._sceneRevision = 0;
+    this._initDirtyTracking({ type: "shallow" }, 0);
     this._config = config;
   }
 
@@ -879,7 +1065,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     this._entities = [...this._entities, entityId];
     this._single_entities.push(entityId);
     this._storeState(entityId);
-    this._dirty = true;
+    this._updateDirtyState(++this._sceneRevision);
   }
 
   private _deleteEntity(ev: Event) {
@@ -897,7 +1083,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     if (this._config!.metadata) {
       delete this._config!.metadata[deleteEntityId];
     }
-    this._dirty = true;
+    this._updateDirtyState(++this._sceneRevision);
   }
 
   private _pickDevice(device_id: string) {
@@ -913,7 +1099,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     deviceEntities.forEach((entityId) => {
       this._storeState(entityId);
     });
-    this._dirty = true;
+    this._updateDirtyState(++this._sceneRevision);
   }
 
   private _devicePicked(ev: CustomEvent) {
@@ -937,7 +1123,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         delete this._config!.entities[entityId];
       });
     }
-    this._dirty = true;
+    this._updateDirtyState(++this._sceneRevision);
   }
 
   private _stateChanged(event: HassEvent) {
@@ -945,7 +1131,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
       event.context.id !== this._activateContextId &&
       this._entities.includes(event.data.entity_id)
     ) {
-      this._dirty = true;
+      this._updateDirtyState(++this._sceneRevision);
     }
   }
 
@@ -957,23 +1143,20 @@ export class HaSceneEditor extends PreventUnsavedMixin(
   };
 
   private _goBack(): void {
-    if (this._mode === "live") {
-      applyScene(this.hass, this._storedStates);
-    }
-    afterNextRender(() => goBack("/config"));
+    afterNextRender(() => goBack("/config/scene/dashboard"));
   }
 
   private _deleteTapped(): void {
     showConfirmationDialog(this, {
-      title: this.hass!.localize(
+      title: this._i18n.localize(
         "ui.panel.config.scene.picker.delete_confirm_title"
       ),
-      text: this.hass!.localize(
+      text: this._i18n.localize(
         "ui.panel.config.scene.picker.delete_confirm_text",
         { name: this._config?.name }
       ),
-      confirmText: this.hass!.localize("ui.common.delete"),
-      dismissText: this.hass!.localize("ui.common.cancel"),
+      confirmText: this._i18n.localize("ui.common.delete"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       confirm: () => this._delete(),
       destructive: true,
     });
@@ -983,28 +1166,30 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     if (!this.sceneId) {
       return;
     }
-    await deleteScene(this.hass, this.sceneId);
-    if (this._mode === "live") {
-      applyScene(this.hass, this._storedStates);
-    }
-    goBack("/config");
+    await deleteScene(this._api.callApi, this.sceneId);
+    goBack("/config/scene/dashboard");
   }
 
-  private async _confirmUnsavedChanged(): Promise<boolean> {
-    if (this._dirty) {
-      return showConfirmationDialog(this, {
-        title: this.hass!.localize(
-          "ui.panel.config.scene.editor.unsaved_confirm_title"
-        ),
-        text: this.hass!.localize(
-          "ui.panel.config.scene.editor.unsaved_confirm_text"
-        ),
-        confirmText: this.hass!.localize("ui.common.leave"),
-        dismissText: this.hass!.localize("ui.common.stay"),
-        destructive: true,
-      });
+  private async _confirmUnsavedChanged(addHistory = true): Promise<boolean> {
+    if (!this.isDirtyState) {
+      return true;
     }
-    return true;
+    const confirmed = await showConfirmationDialog(this, {
+      addHistory,
+      title: this._i18n.localize(
+        "ui.panel.config.scene.editor.unsaved_confirm_title"
+      ),
+      text: this._i18n.localize(
+        "ui.panel.config.scene.editor.unsaved_confirm_text"
+      ),
+      confirmText: this._i18n.localize("ui.common.leave"),
+      dismissText: this._i18n.localize("ui.common.stay"),
+      destructive: true,
+    });
+    if (confirmed) {
+      this._markDirtyStateClean();
+    }
+    return confirmed;
   }
 
   private async _duplicate() {
@@ -1014,7 +1199,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         {
           ...this._config,
           id: undefined,
-          name: `${this._config?.name} (${this.hass.localize(
+          name: `${this._config?.name} (${this._i18n.localize(
             "ui.panel.config.scene.picker.duplicate"
           )})`,
         },
@@ -1023,19 +1208,13 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     }
   }
 
-  private _calculateMetaData(): SceneMetaData {
+  private _calculateMetaData(entities: SceneEntities): SceneMetaData {
     const output: SceneMetaData = {};
 
     for (const entityId of this._single_entities) {
-      const entityState = this._getCurrentState(entityId);
-
-      if (!entityState) {
-        continue;
+      if (entityId in entities) {
+        output[entityId] = { entity_only: true };
       }
-
-      output[entityId] = {
-        entity_only: true,
-      };
     }
 
     return output;
@@ -1045,8 +1224,12 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     const output: SceneEntities = {};
     this._entities.forEach((entityId) => {
       const entityState = this._getCurrentState(entityId);
-      if (entityState) {
-        output[entityId] = entityState;
+      const sceneState =
+        entityState?.state === UNAVAILABLE
+          ? this._config!.entities[entityId]
+          : entityState;
+      if (sceneState != null) {
+        output[entityId] = sceneState;
       }
     });
     return output;
@@ -1064,18 +1247,46 @@ export class HaSceneEditor extends PreventUnsavedMixin(
   }
 
   private _getCurrentState(entityId: string) {
-    const stateObj = this.hass.states[entityId];
+    const stateObj = this._states?.[entityId];
     if (!stateObj) {
       return undefined;
     }
     return { ...stateObj.attributes, state: stateObj.state };
   }
 
+  // Memoized per config so re-renders reuse the same object references and
+  // the state badges skip work when nothing changed.
+  private _sceneStateObjs = memoizeOne((config?: SceneConfig) => {
+    const objs: Record<string, HassEntityState | undefined> = {};
+    for (const entityId of Object.keys(config?.entities ?? {})) {
+      objs[entityId] = sceneEntityStateObj(
+        entityId,
+        config!.entities[entityId]
+      );
+    }
+    return objs;
+  });
+
+  // Picks the state the row's icon should reflect: the live state in live
+  // mode, the scene's stored target in review mode. Undefined in review mode
+  // when the scene holds no usable target for the entity - the row then
+  // renders no badge rather than a live state that could be mistaken for a
+  // target.
+  private _badgeStateObj(
+    entityId: string,
+    entityStateObj: HassEntityState
+  ): HassEntityState | undefined {
+    return this._mode === "live"
+      ? entityStateObj
+      : this._sceneStateObjs(this._config)[entityId];
+  }
+
   private _generateConfigFromLive() {
+    const entities = this._calculateStates();
     this._config = {
       ...this._config!,
-      entities: this._calculateStates(),
-      metadata: this._calculateMetaData(),
+      entities,
+      metadata: this._calculateMetaData(entities),
     };
   }
 
@@ -1112,7 +1323,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     }
 
     try {
-      await saveScene(this.hass, id, this._config!);
+      await saveScene(this._api.callApi, id, this._config!);
       this._errors = undefined;
 
       if (this._entityRegistryUpdate !== undefined) {
@@ -1148,7 +1359,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         }
 
         if (entityId) {
-          await updateEntityRegistryEntry(this.hass, entityId, {
+          await updateEntityRegistryEntry(this._api.callWS, entityId, {
             area_id: this._entityRegistryUpdate.area || null,
             labels: this._entityRegistryUpdate.labels || [],
             categories: {
@@ -1158,7 +1369,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         }
       }
 
-      this._dirty = false;
+      this._markDirtyStateClean();
       if (isNewScene) {
         navigate(`/config/scene/edit/${id}`, { replace: true });
       }
@@ -1181,6 +1392,12 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     };
   }
 
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    return {
+      Y: () => this._toggleYamlMode(),
+    };
+  }
+
   private get _sceneAreaIdCurrent(): string | undefined | null {
     return this._registryEntry?.area_id || undefined;
   }
@@ -1188,10 +1405,10 @@ export class HaSceneEditor extends PreventUnsavedMixin(
   private _editCategory() {
     if (!this._registryEntry) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.scene.picker.no_category_support"
         ),
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.scene.picker.no_category_entity_reg"
         ),
       });
@@ -1213,7 +1430,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         updateConfig: async (newConfig, entityRegistryUpdate) => {
           this._config = newConfig;
           this._entityRegistryUpdate = entityRegistryUpdate;
-          this._dirty = true;
+          this._updateDirtyState(++this._sceneRevision);
           this.requestUpdate();
           resolve(true);
         },
@@ -1232,7 +1449,7 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         updateConfig: async (newConfig, entityRegistryUpdate) => {
           this._config = newConfig;
           this._entityRegistryUpdate = entityRegistryUpdate;
-          this._dirty = true;
+          this._updateDirtyState(++this._sceneRevision);
           this.requestUpdate();
           resolve(true);
         },
@@ -1241,12 +1458,8 @@ export class HaSceneEditor extends PreventUnsavedMixin(
     });
   }
 
-  protected get isDirty() {
-    return this._dirty;
-  }
-
   protected async promptDiscardChanges() {
-    return this._confirmUnsavedChanged();
+    return this._confirmUnsavedChanged(false);
   }
 
   static get styles(): CSSResultGroup {
@@ -1258,12 +1471,12 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           margin-top: 8px;
         }
         .container {
-          padding: 28px 20px 0;
-          max-width: 1040px;
+          padding: 28px var(--ha-content-gutter) 0;
+          max-width: var(--ha-content-width-wide);
           margin: 0 auto;
         }
         .narrow.container {
-          max-width: 640px;
+          max-width: var(--ha-content-width-narrow);
         }
         .errors {
           padding: 20px;
@@ -1279,18 +1492,30 @@ export class HaSceneEditor extends PreventUnsavedMixin(
         ha-card ha-icon-button {
           color: var(--secondary-text-color);
         }
-        .card-header > ha-icon-button {
-          float: right;
-          position: relative;
-          top: -8px;
+        .card-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding-top: var(--ha-space-3);
+          padding-bottom: var(--ha-space-3);
+        }
+        .card-header h1 {
+          margin: 0;
+          min-width: 0;
+          font: inherit;
+          overflow-wrap: anywhere;
+        }
+        .card-header ha-icon-button {
+          flex: none;
         }
         span[slot="introduction"] a {
           color: var(--primary-color);
         }
-        ha-fab {
+        ha-button[slot="fab"] {
           position: relative;
           bottom: calc(-80px - var(--safe-area-inset-bottom));
           transition: bottom 0.3s;
+          --ha-button-box-shadow: var(--ha-box-shadow-l);
         }
         ha-alert {
           display: block;
@@ -1300,23 +1525,32 @@ export class HaSceneEditor extends PreventUnsavedMixin(
           width: max-content;
           white-space: nowrap;
         }
-        ha-fab.dirty {
+        ha-button[slot="fab"].dirty {
           bottom: 0;
         }
-        ha-fab.saving {
+        ha-button[slot="fab"].saving {
           opacity: var(--light-disabled-opacity);
         }
         ha-entity-picker {
           display: block;
           margin-top: 8px;
         }
-        div[slot="meta"] {
+        div[slot="end"] {
           display: flex;
           justify-content: center;
           align-items: center;
+          gap: 8px;
         }
-        ha-list-item.entity {
-          padding-right: 28px;
+        ha-list-item-button,
+        ha-list-item-base {
+          /* let the trailing label size to its content instead of the default
+             fixed meta width, which would clip it */
+          --ha-row-item-gap: var(--ha-space-2);
+        }
+        .domain {
+          font-size: var(--ha-font-size-s);
+          color: var(--secondary-text-color);
+          white-space: nowrap;
         }
       `,
     ];

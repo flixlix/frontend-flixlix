@@ -16,10 +16,12 @@ export class HaCodeEditorCompletionItems extends LitElement {
       (item) => html`
         <span><strong>${item.label}</strong>:</span>
         <span
-          >${item.value}${item.subValue && item.subValue.length > 0
-            ? // prettier-ignore
-              html` (<pre>${item.subValue}</pre>)`
-            : nothing}</span
+          >${item.value}${
+            item.subValue && item.subValue.length > 0
+              ? // prettier-ignore
+                html` (<pre>${item.subValue}</pre>)`
+              : nothing
+          }</span
         >
       `
     );
@@ -44,7 +46,7 @@ export class HaCodeEditorCompletionItems extends LitElement {
     pre {
       margin: 0 3px;
       padding: 3px;
-      background-color: var(--markdown-code-background-color, none);
+      background-color: var(--markdown-code-background-color, transparent);
       border-radius: var(--ha-border-radius-sm);
       line-height: var(--ha-line-height-condensed);
     }

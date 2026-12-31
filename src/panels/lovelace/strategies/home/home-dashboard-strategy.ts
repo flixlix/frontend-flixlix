@@ -1,10 +1,15 @@
 import { STATE_NOT_RUNNING } from "home-assistant-js-websocket";
 import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
+import type { SecurityAlertEntityConfig } from "../../../../data/frontend";
+import type { ShortcutItem } from "../../../../data/home_shortcuts";
 import type { LovelaceConfig } from "../../../../data/lovelace/config/types";
 import type { LovelaceViewRawConfig } from "../../../../data/lovelace/config/view";
 import type { HomeAssistant } from "../../../../types";
-import type { LovelaceStrategyEditor } from "../types";
+import type {
+  LovelaceStrategyEditor,
+  LovelaceStrategyDependency,
+} from "../types";
 import {
   getSummaryLabel,
   HOME_SUMMARIES_ICONS,
@@ -15,12 +20,24 @@ import type { HomeOverviewViewStrategyConfig } from "./home-overview-view-strate
 
 export interface HomeDashboardStrategyConfig {
   type: "home";
+  alert_entities?: SecurityAlertEntityConfig[];
+  maintenance_hidden_entities?: string[];
+  climate_hidden_entities?: string[];
+  light_hidden_entities?: string[];
+  security_hidden_entities?: string[];
   favorite_entities?: string[];
   home_panel?: boolean;
+  hide_welcome_message?: boolean;
+  hide_suggested_entities?: boolean;
+  shortcuts?: ShortcutItem[];
 }
 
 @customElement("home-dashboard-strategy")
 export class HomeDashboardStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [
+    "areas",
+  ];
+
   static async generate(
     config: HomeDashboardStrategyConfig,
     hass: HomeAssistant
@@ -59,6 +76,9 @@ export class HomeDashboardStrategy extends ReactiveElement {
         strategy: {
           type: "home-area",
           area: area.area_id,
+          climate_hidden_entities: config.climate_hidden_entities,
+          light_hidden_entities: config.light_hidden_entities,
+          security_hidden_entities: config.security_hidden_entities,
           home_panel: config.home_panel,
         } satisfies HomeAreaViewStrategyConfig,
       };
@@ -92,8 +112,16 @@ export class HomeDashboardStrategy extends ReactiveElement {
           path: "overview",
           strategy: {
             type: "home-overview",
+            alert_entities: config.alert_entities,
+            maintenance_hidden_entities: config.maintenance_hidden_entities,
+            climate_hidden_entities: config.climate_hidden_entities,
+            light_hidden_entities: config.light_hidden_entities,
+            security_hidden_entities: config.security_hidden_entities,
             favorite_entities: config.favorite_entities,
             home_panel: config.home_panel,
+            hide_welcome_message: config.hide_welcome_message,
+            hide_suggested_entities: config.hide_suggested_entities,
+            shortcuts: config.shortcuts,
           } satisfies HomeOverviewViewStrategyConfig,
         },
         ...areaViews,

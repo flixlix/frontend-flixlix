@@ -1,10 +1,20 @@
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-button";
 import "../../../../components/ha-spinner";
 import "../../../../components/ha-vacuum-segment-area-mapper";
 import type { HaVacuumSegmentAreaMapper } from "../../../../components/ha-vacuum-segment-area-mapper";
+import { apiContext } from "../../../../data/context";
+import {
+  dirtyStateContext,
+  type DirtyStateContext,
+} from "../../../../data/context/dirty-state";
 import type {
   ExtEntityRegistryEntry,
   VacuumEntityOptions,
@@ -13,19 +23,27 @@ import {
   getExtendedEntityRegistryEntry,
   updateEntityRegistryEntry,
 } from "../../../../data/entity/entity_registry";
-import type { HomeAssistant } from "../../../../types";
+import type { ValueChangedEvent } from "../../../../types";
 
 @customElement("ha-more-info-view-vacuum-segment-mapping")
 export class HaMoreInfoViewVacuumSegmentMapping extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public params!: { entityId: string };
+
+  @consume({ context: dirtyStateContext, subscribe: true })
+  @state()
+  private _dirtyState?: DirtyStateContext<
+    Record<string, string[]>,
+    "vacuum-segment-mapping"
+  >;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _areaMapping?: Record<string, string[]>;
 
   @state() private _submitting = false;
-
-  @state() private _dirty = false;
 
   @state() private _error?: string;
 
@@ -39,20 +57,19 @@ export class HaMoreInfoViewVacuumSegmentMapping extends LitElement {
     if (!this.params.entityId) return;
 
     this._entry = await getExtendedEntityRegistryEntry(
-      this.hass,
+      this._api.callWS,
       this.params.entityId
     );
 
-    if (this._entry?.options?.vacuum) {
-      this._areaMapping = this._entry.options.vacuum.area_mapping || {};
-    } else {
-      this._areaMapping = {};
-    }
+    const mapping: Record<string, string[]> =
+      this._entry?.options?.vacuum?.area_mapping || {};
+    this._areaMapping = mapping;
+    this._dirtyState?.setState(mapping, "vacuum-segment-mapping");
   }
 
-  private _valueChanged(ev: CustomEvent) {
+  private _valueChanged(ev: ValueChangedEvent<Record<string, string[]>>) {
     this._areaMapping = ev.detail.value;
-    this._dirty = true;
+    this._dirtyState?.setState(ev.detail.value, "vacuum-segment-mapping");
   }
 
   private async _save() {
@@ -72,11 +89,12 @@ export class HaMoreInfoViewVacuumSegmentMapping extends LitElement {
     };
 
     try {
-      await updateEntityRegistryEntry(this.hass, this.params.entityId, {
+      await updateEntityRegistryEntry(this._api.callWS, this.params.entityId, {
         options_domain: "vacuum",
         options: options,
       });
-      this._dirty = false;
+      this._dirtyState?.markClean();
+      fireEvent(this, "close-child-view");
     } catch (err: any) {
       this._error = err.message;
     } finally {
@@ -91,23 +109,21 @@ export class HaMoreInfoViewVacuumSegmentMapping extends LitElement {
 
     return html`
       <div class="content">
-        ${this._error
-          ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-          : nothing}
+        ${
+          this._error
+            ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+            : nothing
+        }
 
         <ha-vacuum-segment-area-mapper
-          .hass=${this.hass}
           .entityId=${this.params.entityId}
           .value=${this._areaMapping}
           @value-changed=${this._valueChanged}
         ></ha-vacuum-segment-area-mapper>
 
         <div class="footer">
-          <ha-button
-            @click=${this._save}
-            .disabled=${!this._dirty || this._submitting}
-          >
-            ${this.hass.localize("ui.common.save")}
+          <ha-button @click=${this._save} .disabled=${this._submitting}>
+            ${this._localize("ui.common.save")}
           </ha-button>
         </div>
       </div>

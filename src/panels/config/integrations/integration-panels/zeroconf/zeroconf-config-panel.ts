@@ -1,29 +1,30 @@
-import type { CSSResultGroup, TemplateResult } from "lit";
+import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
+import type { Connection, UnsubscribeFunc } from "home-assistant-js-websocket";
+import { DataTableSettingsController } from "../../../../../common/controllers/data-table-settings-controller";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import { connectionContext } from "../../../../../data/context";
 import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import type {
   RowClickedEvent,
   DataTableColumnContainer,
 } from "../../../../../components/data-table/ha-data-table";
-import "../../../../../components/ha-fab";
+
 import "../../../../../components/ha-icon-button";
 import "../../../../../layouts/hass-tabs-subpage-data-table";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant, Route } from "../../../../../types";
+import type { Route } from "../../../../../types";
 import type { ZeroconfDiscoveryData } from "../../../../../data/zeroconf";
-import { SubscribeMixin } from "../../../../../mixins/subscribe-mixin";
 import { storage } from "../../../../../common/decorators/storage";
 import type { HASSDomEvent } from "../../../../../common/dom/fire_event";
 import { subscribeZeroconfDiscovery } from "../../../../../data/zeroconf";
 import { showZeroconfDiscoveryInfoDialog } from "./show-dialog-zeroconf-discovery-info";
 
 @customElement("zeroconf-config-panel")
-export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
+export class ZeroconfConfigPanel extends LitElement {
   @property({ attribute: false }) public route!: Route;
 
   @property({ type: Boolean }) public narrow = false;
@@ -32,12 +33,11 @@ export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
 
   @state() private _data: ZeroconfDiscoveryData[] = [];
 
-  @storage({
-    key: "zeroconf-discovery-table-grouping",
-    state: false,
-    subscribe: false,
-  })
-  private _activeGrouping?: string = "type";
+  private _tableSettings = new DataTableSettingsController(
+    this,
+    { grouping: "zeroconf-discovery-table-grouping" },
+    { defaultGrouping: "type" }
+  );
 
   @storage({
     key: "zeroconf-discovery-table-collapsed",
@@ -46,12 +46,52 @@ export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
   })
   private _activeCollapsed: string[] = [];
 
-  public hassSubscribe(): UnsubscribeFunc[] {
-    return [
-      subscribeZeroconfDiscovery(this.hass.connection, (data) => {
-        this._data = data;
-      }),
-    ];
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: (value) => value?.connection,
+  })
+  private _connection?: Connection;
+
+  private _unsub?: UnsubscribeFunc;
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    if (this.hasUpdated && !this._unsub) {
+      this._subscribe();
+    }
+  }
+
+  public disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this._unsubscribe();
+  }
+
+  protected updated(changedProps: PropertyValues): void {
+    super.updated(changedProps);
+    if (changedProps.has("_connection")) {
+      this._unsubscribe();
+    }
+    if (!this._unsub) {
+      this._subscribe();
+    }
+  }
+
+  private _subscribe(): void {
+    if (!this._connection || !this.isConnected) {
+      return;
+    }
+    this._unsub = subscribeZeroconfDiscovery(this._connection, (data) => {
+      this._data = data;
+    });
+  }
+
+  private _unsubscribe(): void {
+    this._unsub?.();
+    this._unsub = undefined;
   }
 
   private _columns = memoizeOne(
@@ -74,6 +114,7 @@ export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
           filterable: true,
           sortable: true,
           groupable: true,
+          urlName: "type",
         },
         ip_addresses: {
           title: localize("ui.panel.config.zeroconf.ip_addresses"),
@@ -103,20 +144,23 @@ export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
   protected render(): TemplateResult {
     return html`
       <hass-tabs-subpage-data-table
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
-        .columns=${this._columns(this.hass.localize)}
-        .initialGroupColumn=${this._activeGrouping}
+        back-path="/config/integrations/integration/zeroconf"
+        .columns=${this._columns(this._localize)}
+        .initialGroupColumn=${this._tableSettings.grouping}
         .initialCollapsedGroups=${this._activeCollapsed}
-        @grouping-changed=${this._handleGroupingChanged}
+        @grouping-changed=${this._tableSettings.groupingChanged}
         @collapsed-changed=${this._handleCollapseChanged}
+        .filter=${this._tableSettings.search}
+        @search-changed=${this._tableSettings.searchChanged}
         .data=${this._dataWithIds(this._data)}
-        .noDataText=${this.hass.localize(
+        .noDataText=${this._localize(
           "ui.panel.config.zeroconf.no_devices_found"
         )}
         @row-click=${this._handleRowClicked}
         clickable
+        sync-url
       ></hass-tabs-subpage-data-table>
     `;
   }
@@ -126,10 +170,6 @@ export class ZeroconfConfigPanel extends SubscribeMixin(LitElement) {
     showZeroconfDiscoveryInfoDialog(this, {
       entry: entry!,
     });
-  }
-
-  private _handleGroupingChanged(ev: CustomEvent) {
-    this._activeGrouping = ev.detail.value;
   }
 
   private _handleCollapseChanged(ev: CustomEvent) {

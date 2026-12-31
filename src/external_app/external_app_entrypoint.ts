@@ -5,24 +5,37 @@ in core bundle slows things down and causes duplicate registration.
 This is the entry point for providing external app stuff from app entrypoint.
 */
 
+import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
 import { mainWindow } from "../common/dom/get_main_window";
 import { navigate } from "../common/navigate";
 import { showAutomationEditor } from "../data/automation";
+import { getTopOpenDialogTag } from "../dialogs/make-dialog-manager";
 import type { HomeAssistantMain } from "../layouts/home-assistant-main";
+import {
+  loadAddDeviceDialog,
+  showMatterAddDeviceDialog,
+} from "../panels/config/integrations/integration-panels/matter/show-dialog-add-matter-device";
 import type {
   EMIncomingMessageBarCodeScanAborted,
   EMIncomingMessageBarCodeScanResult,
   EMIncomingMessageCommands,
+  EMIncomingMessageMatterAddDevice,
   ImprovDiscoveredDevice,
+  MatterCommissionFinish,
+  MatterSharedDevice,
+  WebRtcStreamStopped,
 } from "./external_messaging";
 
 const barCodeListeners = new Set<
   (
     msg:
-      | EMIncomingMessageBarCodeScanResult
-      | EMIncomingMessageBarCodeScanAborted
+      EMIncomingMessageBarCodeScanResult | EMIncomingMessageBarCodeScanAborted
   ) => boolean
+>();
+
+const matterSharedDeviceListeners = new Set<
+  (device: MatterSharedDevice) => boolean
 >();
 
 export const attachExternalToApp = (hassMainEl: HomeAssistantMain) => {
@@ -41,14 +54,66 @@ export const attachExternalToApp = (hassMainEl: HomeAssistantMain) => {
 export const addExternalBarCodeListener = (
   listener: (
     msg:
-      | EMIncomingMessageBarCodeScanResult
-      | EMIncomingMessageBarCodeScanAborted
+      EMIncomingMessageBarCodeScanResult | EMIncomingMessageBarCodeScanAborted
   ) => boolean
 ) => {
   barCodeListeners.add(listener);
   return () => {
     barCodeListeners.delete(listener);
   };
+};
+
+/** Lets the open Matter dialog take a shared device, by returning true. */
+export const addExternalMatterSharedDeviceListener = (
+  listener: (device: MatterSharedDevice) => boolean
+) => {
+  matterSharedDeviceListeners.add(listener);
+  return () => {
+    matterSharedDeviceListeners.delete(listener);
+  };
+};
+
+// The app adds the device itself on an error, so only report success once the
+// dialog is loaded.
+const addMatterSharedDevice = async (
+  hassMainEl: HomeAssistantMain,
+  msg: EMIncomingMessageMatterAddDevice
+): Promise<void> => {
+  const bus = hassMainEl.hass.auth.external!;
+  try {
+    await loadAddDeviceDialog();
+  } catch (err) {
+    bus.fireMessage({
+      id: msg.id,
+      type: "result",
+      success: false,
+      error: { code: "not_loaded", message: "dialog failed to load" },
+    });
+    // For the recovery from a stale build in logging-mixin
+    throw err;
+  }
+
+  const openDialog = getTopOpenDialogTag();
+  if (!openDialog) {
+    showMatterAddDeviceDialog(hassMainEl, { sharedDevice: msg.payload });
+  } else if (
+    openDialog !== "dialog-matter-add-device" ||
+    ![...matterSharedDeviceListeners].some((listener) => listener(msg.payload))
+  ) {
+    bus.fireMessage({
+      id: msg.id,
+      type: "result",
+      success: false,
+      error: { code: "not_allowed", message: "dialog open" },
+    });
+    return;
+  }
+  bus.fireMessage({
+    id: msg.id,
+    type: "result",
+    success: true,
+    result: null,
+  });
 };
 
 export const handleExternalMessage = (
@@ -91,12 +156,19 @@ export const handleExternalMessage = (
     fireEvent(window, "improv-discovered-device", msg.payload);
   } else if (msg.command === "improv/device_setup_done") {
     fireEvent(window, "improv-device-setup-done");
+  } else if (msg.command === "matter/commission/finish") {
+    fireEvent(window, "matter-commission-finish", msg.payload);
+  } else if (msg.command === "matter/add_device") {
+    addMatterSharedDevice(hassMainEl, msg);
+    return true;
   } else if (msg.command === "bar_code/scan_result") {
     barCodeListeners.forEach((listener) => listener(msg));
   } else if (msg.command === "bar_code/aborted") {
     barCodeListeners.forEach((listener) => listener(msg));
   } else if (msg.command === "kiosk_mode/set") {
     fireEvent(window, "hass-kiosk-mode", { enable: msg.payload.enable });
+  } else if (msg.command === "webrtc/stream/stopped") {
+    fireEvent(window, "webrtc-stream-stopped", msg.payload);
   } else {
     return false;
   }
@@ -115,5 +187,22 @@ declare global {
   interface HASSDomEvents {
     "improv-discovered-device": ImprovDiscoveredDevice;
     "improv-device-setup-done": undefined;
+    "matter-commission-finish": MatterCommissionFinish;
+    "webrtc-stream-stopped": WebRtcStreamStopped;
+  }
+
+  interface GlobalEventHandlersEventMap {
+    "improv-discovered-device": HASSDomEvent<
+      HASSDomEvents["improv-discovered-device"]
+    >;
+    "improv-device-setup-done": HASSDomEvent<
+      HASSDomEvents["improv-device-setup-done"]
+    >;
+    "matter-commission-finish": HASSDomEvent<
+      HASSDomEvents["matter-commission-finish"]
+    >;
+    "webrtc-stream-stopped": HASSDomEvent<
+      HASSDomEvents["webrtc-stream-stopped"]
+    >;
   }
 }

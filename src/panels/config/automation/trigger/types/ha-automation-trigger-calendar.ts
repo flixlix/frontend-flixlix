@@ -1,19 +1,22 @@
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import type { CalendarTrigger } from "../../../../../data/automation";
-import type { HomeAssistant } from "../../../../../types";
 import type { TriggerElement } from "../ha-automation-trigger-row";
-import type { HaDurationData } from "../../../../../components/ha-duration-input";
 import "../../../../../components/ha-form/ha-form";
-import { createDurationData } from "../../../../../common/datetime/create_duration_data";
 import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import type { SchemaUnion } from "../../../../../components/ha-form/types";
+import { AutomationFieldErrorsController } from "../../automation-field-errors";
 
 @customElement("ha-automation-trigger-calendar")
 export class HaCalendarTrigger extends LitElement implements TriggerElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private readonly _fieldErrors = new AutomationFieldErrorsController(this, {
+    inlineFields: ["entity_id", "event", "offset"],
+  });
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public trigger!: CalendarTrigger;
 
@@ -46,25 +49,10 @@ export class HaCalendarTrigger extends LitElement implements TriggerElement {
             ],
           ],
         },
-        { name: "offset", required: true, selector: { duration: {} } },
         {
-          name: "offset_type",
-          type: "select",
+          name: "offset",
           required: true,
-          options: [
-            [
-              "before",
-              localize(
-                "ui.panel.config.automation.editor.triggers.type.calendar.before"
-              ),
-            ],
-            [
-              "after",
-              localize(
-                "ui.panel.config.automation.editor.triggers.type.calendar.after"
-              ),
-            ],
-          ],
+          selector: { duration: { enable_day: true, mode: "offset" } },
         },
       ] as const
   );
@@ -79,28 +67,13 @@ export class HaCalendarTrigger extends LitElement implements TriggerElement {
   }
 
   protected render() {
-    const schema = this._schema(this.hass.localize);
-    // Convert from string representation to ha form duration representation
-    const trigger_offset = this.trigger.offset;
-    const duration: HaDurationData = createDurationData(trigger_offset)!;
-    let offset_type = "after";
-    if (
-      (typeof trigger_offset === "object" && duration!.hours! < 0) ||
-      (typeof trigger_offset === "string" && trigger_offset.startsWith("-"))
-    ) {
-      duration.hours = Math.abs(duration.hours!);
-      offset_type = "before";
-    }
-    const data = {
-      ...this.trigger,
-      offset: duration,
-      offset_type: offset_type,
-    };
+    const schema = this._schema(this._localize);
     return html`
       <ha-form
+        .error=${this._fieldErrors.fields}
+        .computeError=${this._fieldErrors.formError(this._computeLabelCallback)}
         .schema=${schema}
-        .data=${data}
-        .hass=${this.hass}
+        .data=${this.trigger}
         .disabled=${this.disabled}
         .computeLabel=${this._computeLabelCallback}
         @value-changed=${this._valueChanged}
@@ -110,17 +83,7 @@ export class HaCalendarTrigger extends LitElement implements TriggerElement {
 
   private _valueChanged(ev: CustomEvent): void {
     ev.stopPropagation();
-    // Convert back to duration string representation
-    const duration = ev.detail.value.offset;
-    const offsetType = ev.detail.value.offset_type === "before" ? "-" : "";
-    const newTrigger = {
-      ...ev.detail.value,
-      offset: `${offsetType}${duration.hours ?? 0}:${duration.minutes ?? 0}:${
-        duration.seconds ?? 0
-      }`,
-    };
-    delete newTrigger.offset_type;
-    fireEvent(this, "value-changed", { value: newTrigger });
+    fireEvent(this, "value-changed", { value: ev.detail.value });
   }
 
   private _computeLabelCallback = (
@@ -128,10 +91,14 @@ export class HaCalendarTrigger extends LitElement implements TriggerElement {
   ): string => {
     switch (schema.name) {
       case "entity_id":
-        return this.hass.localize("ui.components.entity.entity-picker.entity");
+        return this._localize("ui.components.entity.entity-picker.entity");
       case "event":
-        return this.hass.localize(
+        return this._localize(
           "ui.panel.config.automation.editor.triggers.type.calendar.event"
+        );
+      case "offset":
+        return this._localize(
+          "ui.panel.config.automation.editor.triggers.type.calendar.offset"
         );
     }
     return "";

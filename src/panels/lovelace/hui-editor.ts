@@ -1,15 +1,15 @@
-import { undoDepth } from "@codemirror/commands";
 import { mdiClose } from "@mdi/js";
-import { dump, load } from "js-yaml";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { array, assert, object, optional, string, type } from "superstruct";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import { deepEqual } from "../../common/util/deep-equal";
 import "../../components/ha-button";
-import "../../components/ha-code-editor";
-import type { HaCodeEditor } from "../../components/ha-code-editor";
+import "../../components/ha-yaml-editor";
+import type { HaYamlEditor } from "../../components/ha-yaml-editor";
 import "../../components/ha-icon-button";
 import "../../components/ha-top-app-bar-fixed";
 import type { LovelaceRawConfig } from "../../data/lovelace/config/types";
@@ -18,8 +18,10 @@ import {
   showAlertDialog,
   showConfirmationDialog,
 } from "../../dialogs/generic/show-dialog-box";
+import { DirtyStateProviderMixin } from "../../mixins/dirty-state-provider-mixin";
+import { KeyboardShortcutMixin } from "../../mixins/keyboard-shortcut-mixin";
+import { PreventUnsavedMixin } from "../../mixins/prevent-unsaved-mixin";
 import { haStyle } from "../../resources/styles";
-import type { HomeAssistant } from "../../types";
 import type { Lovelace } from "./types";
 
 const lovelaceStruct = type({
@@ -34,10 +36,10 @@ const strategyStruct = type({
 });
 
 @customElement("hui-editor")
-class LovelaceFullConfigEditor extends LitElement {
+class LovelaceFullConfigEditor extends DirtyStateProviderMixin<string>()(
+  PreventUnsavedMixin(KeyboardShortcutMixin(LitElement))
+) {
   @property({ type: Boolean }) public narrow = false;
-
-  @property({ attribute: false }) public hass!: HomeAssistant;
 
   @property({ attribute: false }) public lovelace?: Lovelace;
 
@@ -45,7 +47,11 @@ class LovelaceFullConfigEditor extends LitElement {
 
   @state() private _saving?: boolean;
 
-  @state() private _changed?: boolean;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  private _config?: LovelaceRawConfig;
+
+  private _yamlError?: string;
 
   protected render(): TemplateResult | undefined {
     return html`
@@ -54,56 +60,54 @@ class LovelaceFullConfigEditor extends LitElement {
           slot="navigationIcon"
           .path=${mdiClose}
           @click=${this._closeEditor}
-          .label=${this.hass!.localize("ui.common.close")}
+          .label=${this._localize("ui.common.close")}
         ></ha-icon-button>
         <div slot="title">
-          ${this.hass!.localize("ui.panel.lovelace.editor.raw_editor.header")}
+          ${this._localize("ui.panel.lovelace.editor.raw_editor.header")}
         </div>
         <div
           slot="actionItems"
           class="save-button
               ${classMap({
-            saved: this._saving === false || this._changed === true,
+            saved: this._saving === false || this.isDirtyState,
           })}"
         >
-          ${this._changed
-            ? this.hass!.localize(
-                "ui.panel.lovelace.editor.raw_editor.unsaved_changes"
-              )
-            : this.hass!.localize("ui.panel.lovelace.editor.raw_editor.saved")}
+          ${
+            this.isDirtyState
+              ? this._localize(
+                  "ui.panel.lovelace.editor.raw_editor.unsaved_changes"
+                )
+              : this._localize("ui.panel.lovelace.editor.raw_editor.saved")
+          }
         </div>
         <ha-button
           slot="actionItems"
           @click=${this._handleSave}
-          .disabled=${!this._changed}
-          >${this.hass!.localize(
+          .disabled=${!this.isDirtyState}
+          >${this._localize(
             "ui.panel.lovelace.editor.raw_editor.save"
           )}</ha-button
         >
         <div class="content">
-          <ha-code-editor
-            mode="yaml"
-            autofocus
-            autocomplete-entities
-            autocomplete-icons
-            .hass=${this.hass}
+          <ha-yaml-editor
             @value-changed=${this._yamlChanged}
             @editor-save=${this._handleSave}
             disable-fullscreen
-            dir="ltr"
           >
-          </ha-code-editor>
+          </ha-yaml-editor>
         </div>
       </ha-top-app-bar-fixed>
     `;
   }
 
-  protected firstUpdated(changedProps: PropertyValues) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
-    this.yamlEditor.value = dump(this.lovelace!.rawConfig);
+    this._setValue();
+    this.yamlEditor.focus();
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
+    super.updated(changedProps);
     const oldLovelace = changedProps.get("lovelace") as Lovelace | undefined;
     if (
       !this._saving &&
@@ -112,8 +116,17 @@ class LovelaceFullConfigEditor extends LitElement {
       oldLovelace.rawConfig !== this.lovelace.rawConfig &&
       !deepEqual(oldLovelace.rawConfig, this.lovelace.rawConfig)
     ) {
-      this.yamlEditor.value = dump(this.lovelace!.rawConfig);
+      this._setValue();
     }
+  }
+
+  private _setValue() {
+    this.yamlEditor.setValue(this.lovelace!.rawConfig);
+    // Baseline the dirty check against the loaded YAML so it resets on save.
+    this._initDirtyTracking(
+      { type: "custom", compare: (a, b) => a === b },
+      this.yamlEditor.yaml
+    );
   }
 
   static get styles(): CSSResultGroup {
@@ -137,8 +150,11 @@ class LovelaceFullConfigEditor extends LitElement {
           font-size: var(--ha-font-size-l);
         }
 
-        ha-code-editor {
+        ha-yaml-editor {
+          display: flex;
+          flex-direction: column;
           height: 100%;
+          min-height: 0;
         }
 
         .save-button {
@@ -154,33 +170,46 @@ class LovelaceFullConfigEditor extends LitElement {
     ];
   }
 
-  private _yamlChanged() {
-    this._changed = undoDepth(this.yamlEditor.codemirror!.state) > 0;
-    if (this._changed && !window.onbeforeunload) {
-      window.onbeforeunload = () => true;
-    } else if (!this._changed && window.onbeforeunload) {
-      window.onbeforeunload = null;
+  private _yamlChanged(ev: CustomEvent) {
+    this._config = ev.detail.isValid ? ev.detail.value : undefined;
+    this._yamlError = ev.detail.errorMsg;
+    this._updateDirtyState(this.yamlEditor.yaml);
+  }
+
+  /**
+   * Also closes the editor: it is a panel state rather than a route, so leaving
+   * by a navigation never reaches `_closeEditor` and the panel can be cached.
+   */
+  private async _confirmDiscard(addHistory: boolean): Promise<boolean> {
+    if (
+      this.isDirtyState &&
+      !(await showConfirmationDialog(this, {
+        addHistory,
+        text: this._localize(
+          "ui.panel.lovelace.editor.raw_editor.confirm_unsaved_changes"
+        ),
+        dismissText: this._localize("ui.common.stay"),
+        confirmText: this._localize("ui.common.leave"),
+      }))
+    ) {
+      return false;
     }
+
+    this._markDirtyStateClean();
+    this.closeEditor?.();
+    return true;
+  }
+
+  protected async promptDiscardChanges(): Promise<boolean> {
+    return this._confirmDiscard(false);
   }
 
   private async _closeEditor() {
-    if (
-      this._changed &&
-      !(await showConfirmationDialog(this, {
-        text: this.hass.localize(
-          "ui.panel.lovelace.editor.raw_editor.confirm_unsaved_changes"
-        ),
-        dismissText: this.hass!.localize("ui.common.stay"),
-        confirmText: this.hass!.localize("ui.common.leave"),
-      }))
-    ) {
-      return;
-    }
+    await this._confirmDiscard(true);
+  }
 
-    window.onbeforeunload = null;
-    if (this.closeEditor) {
-      this.closeEditor();
-    }
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    return { Y: () => this._closeEditor() };
   }
 
   private async _resetConfig() {
@@ -188,14 +217,14 @@ class LovelaceFullConfigEditor extends LitElement {
       await this.lovelace!.deleteConfig();
     } catch (err: any) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._localize(
           "ui.panel.lovelace.editor.raw_editor.error_save_yaml",
           { error: err }
         ),
       });
       return;
     }
-    window.onbeforeunload = null;
+    this._markDirtyStateClean();
     if (this.closeEditor) {
       this.closeEditor();
     }
@@ -204,28 +233,34 @@ class LovelaceFullConfigEditor extends LitElement {
   private async _handleSave() {
     this._saving = true;
 
-    const value = this.yamlEditor.value;
-
-    if (!value) {
+    if (!this.yamlEditor.yaml) {
       showConfirmationDialog(this, {
-        title: this.hass.localize(
+        title: this._localize(
           "ui.panel.lovelace.editor.raw_editor.confirm_reset_config_title"
         ),
-        text: this.hass.localize(
+        text: this._localize(
           "ui.panel.lovelace.editor.raw_editor.confirm_reset_config_text"
         ),
-        confirmText: this.hass.localize("ui.common.reset"),
-        dismissText: this.hass.localize("ui.common.cancel"),
+        confirmText: this._localize("ui.common.reset"),
+        dismissText: this._localize("ui.common.cancel"),
         confirm: () => this._resetConfig(),
         destructive: true,
       });
       return;
     }
 
+    if (this._yamlError) {
+      showAlertDialog(this, {
+        text: this._yamlError,
+      });
+      this._saving = false;
+      return;
+    }
+
     if (this.yamlEditor.hasComments) {
       if (
         !confirm(
-          this.hass.localize(
+          this._localize(
             "ui.panel.lovelace.editor.raw_editor.confirm_unsaved_comments"
           )
         )
@@ -234,19 +269,8 @@ class LovelaceFullConfigEditor extends LitElement {
       }
     }
 
-    let config: LovelaceRawConfig;
-    try {
-      config = load(value) as LovelaceRawConfig;
-    } catch (err: any) {
-      showAlertDialog(this, {
-        text: this.hass.localize(
-          "ui.panel.lovelace.editor.raw_editor.error_parse_yaml",
-          { error: err }
-        ),
-      });
-      this._saving = false;
-      return;
-    }
+    const config: LovelaceRawConfig = this._config!;
+
     try {
       if (isStrategyDashboard(config)) {
         assert(config, strategyStruct);
@@ -255,7 +279,7 @@ class LovelaceFullConfigEditor extends LitElement {
       }
     } catch (err: any) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._localize(
           "ui.panel.lovelace.editor.raw_editor.error_invalid_config",
           { error: err }
         ),
@@ -265,7 +289,7 @@ class LovelaceFullConfigEditor extends LitElement {
     // @ts-ignore
     if (config.resources) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._localize(
           "ui.panel.lovelace.editor.raw_editor.resources_moved"
         ),
       });
@@ -274,19 +298,18 @@ class LovelaceFullConfigEditor extends LitElement {
       await this.lovelace!.saveConfig(config);
     } catch (err: any) {
       showAlertDialog(this, {
-        text: this.hass.localize(
+        text: this._localize(
           "ui.panel.lovelace.editor.raw_editor.error_save_yaml",
           { error: err }
         ),
       });
     }
-    window.onbeforeunload = null;
-    this._changed = false;
+    this._markDirtyStateClean();
     this._saving = false;
   }
 
-  private get yamlEditor(): HaCodeEditor {
-    return this.shadowRoot!.querySelector("ha-code-editor")! as HaCodeEditor;
+  private get yamlEditor(): HaYamlEditor {
+    return this.shadowRoot!.querySelector("ha-yaml-editor")! as HaYamlEditor;
   }
 }
 

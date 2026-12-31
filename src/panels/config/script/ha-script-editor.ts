@@ -1,6 +1,5 @@
 import "@home-assistant/webawesome/dist/components/divider/divider";
 import {
-  mdiAppleKeyboardCommand,
   mdiCog,
   mdiContentSave,
   mdiDebugStepOver,
@@ -19,11 +18,13 @@ import {
   mdiTransitConnection,
   mdiUndo,
 } from "@mdi/js";
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { UndoRedoController } from "../../../common/controllers/undo-redo-controller";
+import { consume } from "../../../common/decorators/consume";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { goBack, navigate } from "../../../common/navigate";
 import { slugify } from "../../../common/string/slugify";
@@ -31,12 +32,12 @@ import { promiseTimeout } from "../../../common/util/promise-timeout";
 import "../../../components/ha-button";
 import "../../../components/ha-dropdown";
 import "../../../components/ha-dropdown-item";
-import "../../../components/ha-fab";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-svg-icon";
 import "../../../components/ha-yaml-editor";
+import type { HaYamlEditor } from "../../../components/ha-yaml-editor";
 import { substituteBlueprint } from "../../../data/blueprint";
-import { validateConfig } from "../../../data/config";
+import { servicesContext, statesContext } from "../../../data/context";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import {
   type EntityRegistryEntry,
@@ -61,11 +62,9 @@ import { showMoreInfoDialog } from "../../../dialogs/more-info/show-ha-more-info
 import "../../../layouts/hass-subpage";
 import { KeyboardShortcutMixin } from "../../../mixins/keyboard-shortcut-mixin";
 import { PreventUnsavedMixin } from "../../../mixins/prevent-unsaved-mixin";
-import { SubscribeMixin } from "../../../mixins/subscribe-mixin";
 import { haStyle } from "../../../resources/styles";
-import type { Entries } from "../../../types";
 import { isMac } from "../../../util/is_mac";
-import { showToast } from "../../../util/toast";
+import { showEditorToast } from "../automation/editor-toast";
 import { showAutomationModeDialog } from "../automation/automation-mode-dialog/show-dialog-automation-mode";
 import { showAutomationSaveDialog } from "../automation/automation-save-dialog/show-dialog-automation-save";
 import { showAutomationSaveTimeoutDialog } from "../automation/automation-save-timeout-dialog/show-dialog-automation-save-timeout";
@@ -79,17 +78,24 @@ import {
 import "./manual-script-editor";
 import type { HaManualScriptEditor } from "./manual-script-editor";
 import type { HaDropdownSelectEvent } from "../../../components/ha-dropdown";
+import { renderCtrlOrCmd } from "../../../common/keyboard/ctrl-or-cmd";
 
 @customElement("ha-script-editor")
-export class HaScriptEditor extends SubscribeMixin(
-  AutomationScriptEditorMixin<ScriptConfig>(
-    PreventUnsavedMixin(KeyboardShortcutMixin(LitElement))
-  )
+export class HaScriptEditor extends AutomationScriptEditorMixin<ScriptConfig>(
+  PreventUnsavedMixin(KeyboardShortcutMixin(LitElement))
 ) {
   @property({ attribute: false }) public scriptId: string | null = null;
 
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: ContextType<typeof statesContext>;
+
+  @consume({ context: servicesContext, subscribe: true })
+  private _services?: ContextType<typeof servicesContext>;
+
   @query("manual-script-editor")
   private _manualEditor?: HaManualScriptEditor;
+
+  @query("ha-yaml-editor") private _yamlEditor?: HaYamlEditor;
 
   private _newScriptId?: string;
 
@@ -97,7 +103,9 @@ export class HaScriptEditor extends SubscribeMixin(
     domain: "script",
     fetchFileConfig: fetchScriptFileConfig,
     normalizeConfig: normalizeScriptConfig,
-    checkValidation: () => this._checkValidation(),
+    validationSections: (config) =>
+      "use_blueprint" in config ? {} : { actions: config.sequence },
+    validationSectionKeys: { actions: "sequence" },
   };
 
   private _undoRedoController = new UndoRedoController<ScriptConfig>(this, {
@@ -105,7 +113,11 @@ export class HaScriptEditor extends SubscribeMixin(
     currentConfig: () => this.config!,
   });
 
-  protected willUpdate(changedProps) {
+  public override get isDirtyState(): boolean {
+    return super.isDirtyState || !!this.yamlErrors;
+  }
+
+  protected willUpdate(changedProps: PropertyValues<this>) {
     super.willUpdate(changedProps);
 
     if (
@@ -113,7 +125,7 @@ export class HaScriptEditor extends SubscribeMixin(
       this._newScriptId &&
       changedProps.has("entityRegistry")
     ) {
-      const script = this.entityRegistry.find(
+      const script = this.entityRegistry?.find(
         (entity: EntityRegistryEntry) =>
           entity.platform === "script" && entity.unique_id === this._newScriptId
       );
@@ -124,114 +136,145 @@ export class HaScriptEditor extends SubscribeMixin(
     }
   }
 
+  private _renderDeprecatedMigratedAlert(): TemplateResult | typeof nothing {
+    if (!this.deprecatedConfigMigrated || this.readOnly) {
+      return nothing;
+    }
+    return html`<ha-alert
+      alert-type="warning"
+      .title=${this.i18n.localize(
+        "ui.panel.config.script.editor.deprecated_migrated.title"
+      )}
+    >
+      ${this.i18n.localize(
+        "ui.panel.config.script.editor.deprecated_migrated.description"
+      )}
+      <ha-button
+        appearance="filled"
+        size="s"
+        variant="warning"
+        slot="action"
+        .disabled=${this.saving}
+        @click=${this._handleSaveScript}
+      >
+        ${this.i18n.localize("ui.common.save")}
+      </ha-button>
+    </ha-alert>`;
+  }
+
   protected render(): TemplateResult | typeof nothing {
     if (!this.config) {
       return this.renderLoading();
     }
 
-    const stateObj = this.currentEntityId
-      ? this.hass.states[this.currentEntityId]
-      : undefined;
+    const stateObj = this.currentStateObj;
 
     const useBlueprint = "use_blueprint" in this.config;
-    const shortcutIcon = isMac
-      ? html`<ha-svg-icon .path=${mdiAppleKeyboardCommand}></ha-svg-icon>`
-      : this.hass.localize("ui.panel.config.automation.editor.ctrl");
+    const shortcutIcon = renderCtrlOrCmd(this.i18n.localize);
 
     return html`
       <hass-subpage
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .route=${this.route}
         .backCallback=${this.backTapped}
-        .header=${this.config.alias ||
-        this.hass.localize("ui.panel.config.script.editor.default_name")}
+        .header=${
+          this.config.alias ||
+          this.i18n.localize("ui.panel.config.script.editor.default_name")
+        }
       >
-        ${this.mode === "gui" && !this.narrow
-          ? html`<ha-icon-button
-                slot="toolbar-icon"
-                .label=${this.hass.localize("ui.common.undo")}
-                .path=${mdiUndo}
-                @click=${this._undo}
-                .disabled=${!this._undoRedoController.canUndo}
-                id="button-undo"
-              >
-              </ha-icon-button>
-              <ha-tooltip placement="bottom" for="button-undo">
-                ${this.hass.localize("ui.common.undo")}
-                <span class="shortcut">
-                  (<span>${shortcutIcon}</span>
-                  <span>+</span>
-                  <span>Z</span>)
-                </span>
-              </ha-tooltip>
-              <ha-icon-button
-                slot="toolbar-icon"
-                .label=${this.hass.localize("ui.common.redo")}
-                .path=${mdiRedo}
-                @click=${this._redo}
-                .disabled=${!this._undoRedoController.canRedo}
-                id="button-redo"
-              >
-              </ha-icon-button>
-              <ha-tooltip placement="bottom" for="button-redo">
-                ${this.hass.localize("ui.common.redo")}
-                <span class="shortcut"
-                  >(
-                  ${isMac
-                    ? html`<span>${shortcutIcon}</span>
-                        <span>+</span>
-                        <span>Shift</span>
-                        <span>+</span>
-                        <span>Z</span>`
-                    : html`<span>${shortcutIcon}</span>
-                        <span>+</span>
-                        <span>Y</span>`})
-                </span>
-              </ha-tooltip>`
-          : nothing}
-        ${this.scriptId && !this.narrow
-          ? html`
-              <ha-button
-                appearance="plain"
-                @click=${this._showTrace}
-                slot="toolbar-icon"
-              >
-                ${this.hass.localize(
-                  "ui.panel.config.script.editor.show_trace"
-                )}
-              </ha-button>
-            `
-          : ""}
+        ${
+          this.mode === "gui" && !this.narrow
+            ? html`<ha-icon-button
+                  slot="toolbar-icon"
+                  .label=${this.i18n.localize("ui.common.undo")}
+                  .path=${mdiUndo}
+                  @click=${this._undo}
+                  .disabled=${!this._undoRedoController.canUndo}
+                  id="button-undo"
+                >
+                </ha-icon-button>
+                <ha-tooltip placement="bottom" for="button-undo">
+                  ${this.i18n.localize("ui.common.undo")}
+                  <span class="shortcut">
+                    (<span>${shortcutIcon}</span>
+                    <span>+</span>
+                    <span>Z</span>)
+                  </span>
+                </ha-tooltip>
+                <ha-icon-button
+                  slot="toolbar-icon"
+                  .label=${this.i18n.localize("ui.common.redo")}
+                  .path=${mdiRedo}
+                  @click=${this._redo}
+                  .disabled=${!this._undoRedoController.canRedo}
+                  id="button-redo"
+                >
+                </ha-icon-button>
+                <ha-tooltip placement="bottom" for="button-redo">
+                  ${this.i18n.localize("ui.common.redo")}
+                  <span class="shortcut"
+                    >(
+                    ${
+                      isMac
+                        ? html`<span>${shortcutIcon}</span>
+                            <span>+</span>
+                            <span>Shift</span>
+                            <span>+</span>
+                            <span>Z</span>`
+                        : html`<span>${shortcutIcon}</span>
+                            <span>+</span>
+                            <span>Y</span>`
+                    })
+                  </span>
+                </ha-tooltip>`
+            : nothing
+        }
+        ${
+          this.scriptId && !this.narrow
+            ? html`
+                <ha-button
+                  appearance="plain"
+                  @click=${this._showTrace}
+                  slot="toolbar-icon"
+                >
+                  ${this.i18n.localize(
+                    "ui.panel.config.script.editor.show_trace"
+                  )}
+                </ha-button>
+              `
+            : ""
+        }
         <ha-dropdown
           slot="toolbar-icon"
           @wa-select=${this._handleDropdownSelect}
         >
           <ha-icon-button
             slot="trigger"
-            .label=${this.hass.localize("ui.common.menu")}
+            .label=${this.i18n.localize("ui.common.menu")}
             .path=${mdiDotsVertical}
           ></ha-icon-button>
 
-          ${this.mode === "gui" && this.narrow
-            ? html`<ha-dropdown-item
-                  value="undo"
-                  .disabled=${!this._undoRedoController.canUndo}
-                >
-                  ${this.hass.localize("ui.common.undo")}
-                  <ha-svg-icon slot="icon" .path=${mdiUndo}></ha-svg-icon>
-                </ha-dropdown-item>
-                <ha-dropdown-item
-                  value="redo"
-                  .disabled=${!this._undoRedoController.canRedo}
-                >
-                  ${this.hass.localize("ui.common.redo")}
-                  <ha-svg-icon slot="icon" .path=${mdiRedo}></ha-svg-icon>
-                </ha-dropdown-item>`
-            : nothing}
+          ${
+            this.mode === "gui" && this.narrow
+              ? html`<ha-dropdown-item
+                    value="undo"
+                    .disabled=${!this._undoRedoController.canUndo}
+                  >
+                    ${this.i18n.localize("ui.common.undo")}
+                    <ha-svg-icon slot="icon" .path=${mdiUndo}></ha-svg-icon>
+                  </ha-dropdown-item>
+                  <ha-dropdown-item
+                    value="redo"
+                    .disabled=${!this._undoRedoController.canRedo}
+                  >
+                    ${this.i18n.localize("ui.common.redo")}
+                    <ha-svg-icon slot="icon" .path=${mdiRedo}></ha-svg-icon>
+                  </ha-dropdown-item>`
+              : nothing
+          }
 
           <ha-dropdown-item .disabled=${!this.scriptId} value="info">
-            ${this.hass.localize("ui.panel.config.script.editor.show_info")}
+            ${this.i18n.localize("ui.panel.config.script.editor.show_info")}
             <ha-svg-icon
               slot="icon"
               .path=${mdiInformationOutline}
@@ -239,82 +282,89 @@ export class HaScriptEditor extends SubscribeMixin(
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!stateObj} value="settings">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               "ui.panel.config.automation.picker.show_settings"
             )}
             <ha-svg-icon slot="icon" .path=${mdiCog}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!stateObj} value="category">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               `ui.panel.config.scene.picker.${this.registryEntry?.categories?.script ? "edit_category" : "assign_category"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiTag}></ha-svg-icon>
           </ha-dropdown-item>
 
           <ha-dropdown-item .disabled=${!this.scriptId} value="run">
-            ${this.hass.localize("ui.panel.config.script.picker.run_script")}
+            ${this.i18n.localize("ui.panel.config.script.picker.run_script")}
             <ha-svg-icon slot="icon" .path=${mdiPlay}></ha-svg-icon>
           </ha-dropdown-item>
 
-          ${this.scriptId && this.narrow
-            ? html`<ha-dropdown-item value="trace">
-                ${this.hass.localize(
-                  "ui.panel.config.automation.editor.show_trace"
-                )}
-                <ha-svg-icon
-                  slot="icon"
-                  .path=${mdiTransitConnection}
-                ></ha-svg-icon>
-              </ha-dropdown-item>`
-            : nothing}
-          ${!useBlueprint && !("fields" in this.config)
-            ? html`
-                <ha-dropdown-item
-                  .disabled=${this.readOnly || this.mode === "yaml"}
-                  value="add_fields"
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.script.editor.field.add_fields"
+          ${
+            this.scriptId && this.narrow
+              ? html`<ha-dropdown-item value="trace">
+                  ${this.i18n.localize(
+                    "ui.panel.config.automation.editor.show_trace"
                   )}
                   <ha-svg-icon
                     slot="icon"
-                    .path=${mdiFormTextbox}
+                    .path=${mdiTransitConnection}
                   ></ha-svg-icon>
-                </ha-dropdown-item>
-              `
-            : nothing}
+                </ha-dropdown-item>`
+              : nothing
+          }
+          ${
+            !useBlueprint && !("fields" in this.config)
+              ? html`
+                  <ha-dropdown-item
+                    .disabled=${this.readOnly || this.mode === "yaml"}
+                    value="add_fields"
+                  >
+                    ${this.i18n.localize(
+                      "ui.panel.config.script.editor.field.add_fields"
+                    )}
+                    <ha-svg-icon
+                      slot="icon"
+                      .path=${mdiFormTextbox}
+                    ></ha-svg-icon>
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
 
           <ha-dropdown-item
             value="rename"
             .disabled=${!this.scriptId || this.readOnly || this.mode === "yaml"}
           >
-            ${this.hass.localize("ui.panel.config.script.editor.rename")}
+            ${this.i18n.localize("ui.panel.config.script.editor.rename")}
             <ha-svg-icon slot="icon" .path=${mdiRenameBox}></ha-svg-icon>
           </ha-dropdown-item>
-          ${!useBlueprint
-            ? html`
-                <ha-dropdown-item
-                  value="change_mode"
-                  .disabled=${this.readOnly || this.mode === "yaml"}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.script.editor.change_mode"
-                  )}
-                  <ha-svg-icon
-                    slot="icon"
-                    .path=${mdiDebugStepOver}
-                  ></ha-svg-icon>
-                </ha-dropdown-item>
-              `
-            : nothing}
+          ${
+            !useBlueprint
+              ? html`
+                  <ha-dropdown-item
+                    value="change_mode"
+                    .disabled=${this.readOnly || this.mode === "yaml"}
+                  >
+                    ${this.i18n.localize(
+                      "ui.panel.config.script.editor.change_mode"
+                    )}
+                    <ha-svg-icon
+                      slot="icon"
+                      .path=${mdiDebugStepOver}
+                    ></ha-svg-icon>
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
 
           <ha-dropdown-item
-            .disabled=${!!this.blueprintConfig ||
-            (!this.readOnly && !this.scriptId)}
+            .disabled=${
+              !!this.blueprintConfig || (!this.readOnly && !this.scriptId)
+            }
             value="duplicate"
           >
-            ${this.hass.localize(
+            ${this.i18n.localize(
               this.readOnly
                 ? "ui.panel.config.script.editor.migrate"
                 : "ui.panel.config.script.editor.duplicate"
@@ -325,22 +375,24 @@ export class HaScriptEditor extends SubscribeMixin(
             ></ha-svg-icon>
           </ha-dropdown-item>
 
-          ${useBlueprint
-            ? html`
-                <ha-dropdown-item
-                  value="take_control"
-                  .disabled=${this.readOnly}
-                >
-                  ${this.hass.localize(
-                    "ui.panel.config.script.editor.take_control"
-                  )}
-                  <ha-svg-icon slot="icon" .path=${mdiFileEdit}></ha-svg-icon>
-                </ha-dropdown-item>
-              `
-            : nothing}
+          ${
+            useBlueprint
+              ? html`
+                  <ha-dropdown-item
+                    value="take_control"
+                    .disabled=${this.readOnly}
+                  >
+                    ${this.i18n.localize(
+                      "ui.panel.config.script.editor.take_control"
+                    )}
+                    <ha-svg-icon slot="icon" .path=${mdiFileEdit}></ha-svg-icon>
+                  </ha-dropdown-item>
+                `
+              : nothing
+          }
 
           <ha-dropdown-item value="toggle_yaml_mode">
-            ${this.hass.localize(
+            ${this.i18n.localize(
               `ui.panel.config.automation.editor.edit_${this.mode === "gui" ? "yaml" : "ui"}`
             )}
             <ha-svg-icon slot="icon" .path=${mdiPlaylistEdit}></ha-svg-icon>
@@ -353,7 +405,7 @@ export class HaScriptEditor extends SubscribeMixin(
             value="delete"
             .variant=${this.scriptId ? "danger" : "default"}
           >
-            ${this.hass.localize("ui.panel.config.script.picker.delete")}
+            ${this.i18n.localize("ui.panel.config.script.picker.delete")}
             <ha-svg-icon
               class=${classMap({ warning: Boolean(this.scriptId) })}
               slot="icon"
@@ -363,137 +415,146 @@ export class HaScriptEditor extends SubscribeMixin(
           </ha-dropdown-item>
         </ha-dropdown>
         <div class=${this.mode === "yaml" ? "yaml-mode" : ""}>
-          ${this.mode === "gui"
-            ? html`
-                <div>
-                  ${useBlueprint
-                    ? html`
-                        <blueprint-script-editor
-                          .hass=${this.hass}
-                          .narrow=${this.narrow}
-                          .isWide=${this.isWide}
-                          .config=${this.config}
-                          .disabled=${this.readOnly}
-                          .saving=${this.saving}
-                          .dirty=${this.dirty}
-                          @value-changed=${this._valueChanged}
-                          @save-script=${this._handleSaveScript}
-                        ></blueprint-script-editor>
-                      `
-                    : html`
-                        <manual-script-editor
-                          .hass=${this.hass}
-                          .narrow=${this.narrow}
-                          .isWide=${this.isWide}
-                          .config=${this.config}
-                          .disabled=${this.readOnly}
-                          .dirty=${this.dirty}
-                          .saving=${this.saving}
-                          @value-changed=${this._valueChanged}
-                          @editor-save=${this._handleSaveScript}
-                          @save-script=${this._handleSaveScript}
-                        >
-                          <div class="alert-wrapper" slot="alerts">
-                            ${this.errors || stateObj?.state === UNAVAILABLE
-                              ? html`<ha-alert
-                                  alert-type="error"
-                                  .title=${stateObj?.state === UNAVAILABLE
-                                    ? this.hass.localize(
-                                        "ui.panel.config.script.editor.unavailable"
-                                      )
-                                    : undefined}
-                                >
-                                  ${this.errors || this.validationErrors}
-                                  ${stateObj?.state === UNAVAILABLE
-                                    ? html`<ha-svg-icon
-                                        slot="icon"
-                                        .path=${mdiRobotConfused}
-                                      ></ha-svg-icon>`
-                                    : nothing}
-                                </ha-alert>`
-                              : nothing}
-                            ${this.blueprintConfig
-                              ? html`<ha-alert alert-type="info">
-                                  ${this.hass.localize(
-                                    "ui.panel.config.script.editor.confirm_take_control"
-                                  )}
-                                  <div slot="action" style="display: flex;">
-                                    <ha-button
-                                      appearance="plain"
-                                      @click=${this.takeControlSave}
-                                      >${this.hass.localize(
-                                        "ui.common.yes"
-                                      )}</ha-button
-                                    >
-                                    <ha-button
-                                      appearance="plain"
-                                      @click=${this.revertBlueprint}
-                                      >${this.hass.localize(
-                                        "ui.common.no"
-                                      )}</ha-button
-                                    >
-                                  </div>
-                                </ha-alert>`
-                              : this.readOnly
-                                ? html`<ha-alert
-                                    alert-type="warning"
-                                    dismissable
-                                    >${this.hass.localize(
-                                      "ui.panel.config.script.editor.read_only"
-                                    )}
-                                    <ha-button
-                                      appearance="plain"
-                                      slot="action"
-                                      @click=${this._duplicate}
-                                    >
-                                      ${this.hass.localize(
-                                        "ui.panel.config.script.editor.migrate"
-                                      )}
-                                    </ha-button>
-                                  </ha-alert>`
-                                : nothing}
-                          </div>
-                        </manual-script-editor>
-                      `}
-                </div>
-              `
-            : this.mode === "yaml"
-              ? html`<ha-yaml-editor
-                    .hass=${this.hass}
-                    .defaultValue=${this._preprocessYaml()}
-                    .readOnly=${this.readOnly}
-                    disable-fullscreen
-                    @value-changed=${this._yamlChanged}
-                    @editor-save=${this._handleSaveScript}
-                    .showErrors=${false}
-                  ></ha-yaml-editor>
-                  <ha-fab
-                    slot="fab"
-                    class=${!this.readOnly && this.dirty ? "dirty" : ""}
-                    .label=${this.hass.localize("ui.common.save")}
-                    .disabled=${this.saving}
-                    extended
-                    @click=${this._handleSaveScript}
-                  >
-                    <ha-svg-icon
-                      slot="icon"
-                      .path=${mdiContentSave}
-                    ></ha-svg-icon>
-                  </ha-fab>`
-              : nothing}
+          ${
+            this.mode === "gui"
+              ? html`
+                  <div>
+                    ${
+                      useBlueprint
+                        ? html`
+                            <blueprint-script-editor
+                              .narrow=${this.narrow}
+                              .isWide=${this.isWide}
+                              .config=${this.config}
+                              .disabled=${this.readOnly}
+                              .saving=${this.saving}
+                              .configErrors=${this.configErrors}
+                              @value-changed=${this._valueChanged}
+                              @save-script=${this._handleSaveScript}
+                            ></blueprint-script-editor>
+                          `
+                        : html`
+                            <manual-script-editor
+                              .narrow=${this.narrow}
+                              .isWide=${this.isWide}
+                              .config=${this.config}
+                              .disabled=${this.readOnly}
+                              .saving=${this.saving}
+                              .configErrors=${this.configErrors}
+                              @value-changed=${this._valueChanged}
+                              @editor-save=${this._handleSaveScript}
+                              @save-script=${this._handleSaveScript}
+                            >
+                              <div class="alert-wrapper" slot="alerts">
+                                ${this._renderDeprecatedMigratedAlert()}
+                                ${
+                                  stateObj?.state === UNAVAILABLE
+                                    ? html`<ha-alert
+                                        alert-type="error"
+                                        .title=${this.i18n.localize(
+                                          "ui.panel.config.script.editor.unavailable"
+                                        )}
+                                      >
+                                        <ha-svg-icon
+                                          slot="icon"
+                                          .path=${mdiRobotConfused}
+                                        ></ha-svg-icon>
+                                      </ha-alert>`
+                                    : nothing
+                                }
+                                ${
+                                  this.blueprintConfig
+                                    ? html`<ha-alert alert-type="info">
+                                        ${this.i18n.localize(
+                                          "ui.panel.config.script.editor.confirm_take_control"
+                                        )}
+                                        <div
+                                          slot="action"
+                                          style="display: flex;"
+                                        >
+                                          <ha-button
+                                            appearance="plain"
+                                            @click=${this.takeControlSave}
+                                            >${this.i18n.localize(
+                                              "ui.common.yes"
+                                            )}</ha-button
+                                          >
+                                          <ha-button
+                                            appearance="plain"
+                                            @click=${this.revertBlueprint}
+                                            >${this.i18n.localize(
+                                              "ui.common.no"
+                                            )}</ha-button
+                                          >
+                                        </div>
+                                      </ha-alert>`
+                                    : this.readOnly
+                                      ? html`<ha-alert
+                                          alert-type="warning"
+                                          dismissable
+                                          >${this.i18n.localize(
+                                            "ui.panel.config.script.editor.read_only"
+                                          )}
+                                          <ha-button
+                                            appearance="plain"
+                                            slot="action"
+                                            @click=${this._duplicate}
+                                          >
+                                            ${this.i18n.localize(
+                                              "ui.panel.config.script.editor.migrate"
+                                            )}
+                                          </ha-button>
+                                        </ha-alert>`
+                                      : nothing
+                                }
+                              </div>
+                            </manual-script-editor>
+                          `
+                    }
+                  </div>
+                `
+              : this.mode === "yaml"
+                ? html`${this._renderDeprecatedMigratedAlert()}
+                    ${this.renderConfigErrorsAlert()}
+                    <ha-yaml-editor
+                      .defaultValue=${this._preprocessYaml()}
+                      .readOnly=${this.readOnly}
+                      disable-fullscreen
+                      require-mapping
+                      @value-changed=${this._yamlChanged}
+                      @editor-save=${this._handleSaveScript}
+                    ></ha-yaml-editor>
+                    <ha-button
+                      slot="fab"
+                      size="l"
+                      class=${!this.readOnly && this.isDirtyState ? "dirty" : ""}
+                      .disabled=${this.saving}
+                      @click=${this._handleSaveScript}
+                    >
+                      <ha-svg-icon
+                        slot="start"
+                        .path=${mdiContentSave}
+                      ></ha-svg-icon>
+                      ${this.i18n.localize("ui.common.save")}
+                    </ha-button>`
+                : nothing
+          }
         </div>
       </hass-subpage>
     `;
   }
 
   private _setEntityId() {
+    if (!this.entityRegistry) {
+      return;
+    }
     const entity = this.entityRegistry.find(
       (ent) => ent.platform === "script" && ent.unique_id === this.scriptId
     );
     this.currentEntityId = entity?.entity_id;
   }
 
-  protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues<this>): void {
     super.updated(changedProps);
 
     const oldScript = changedProps.get("scriptId");
@@ -501,7 +562,6 @@ export class HaScriptEditor extends SubscribeMixin(
       changedProps.has("scriptId") &&
       this.scriptId &&
       !this.entityId &&
-      this.hass &&
       // Only refresh config if we picked a new script. If same ID, don't fetch it.
       (!oldScript || oldScript !== this.scriptId)
     ) {
@@ -517,59 +577,55 @@ export class HaScriptEditor extends SubscribeMixin(
       this._setEntityId();
     }
 
-    if (changedProps.has("scriptId") && !this.scriptId && this.hass) {
+    if (changedProps.has("scriptId") && !this.scriptId) {
       const initData = getScriptEditorInitData();
-      this.dirty = !!initData;
       const baseConfig: Partial<ScriptConfig> = {};
       if (!initData || !("use_blueprint" in initData)) {
         baseConfig.sequence = [];
       }
+      // Spread the init data first, so a duplicated script keeps its key
+      // order. The defaults only fill in what is missing.
+      const missingDefaults =
+        initData && "sequence" in initData ? {} : baseConfig;
       this.config = {
-        ...baseConfig,
-        ...initData,
+        ...(initData ? normalizeScriptConfig(initData) : initData),
+        ...missingDefaults,
       } as ScriptConfig;
+      this._initDirtyTracking(
+        { type: "deep", compareKeyOrder: true },
+        {
+          config: baseConfig as ScriptConfig,
+          entityRegistryUpdate: this.entityRegistryUpdate,
+        }
+      );
+      this._updateDirtyState({
+        config: this.config,
+        entityRegistryUpdate: this.entityRegistryUpdate,
+      });
       this.readOnly = false;
     }
 
     if (changedProps.has("entityId") && this.entityId) {
-      getScriptStateConfig(this.hass, this.entityId).then((c) => {
+      getScriptStateConfig(this.api.callWS, this.entityId).then((c) => {
         this.config = normalizeScriptConfig(c.config);
-        this._checkValidation();
+        this._initDirtyTracking(
+          { type: "deep", compareKeyOrder: true },
+          {
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          }
+        );
+        this.checkValidation();
       });
-      const regEntry = this.entityRegistry.find(
+      const regEntry = this.entityRegistry?.find(
         (ent) => ent.entity_id === this.entityId
       );
       if (regEntry?.unique_id) {
         this.scriptId = regEntry.unique_id;
       }
       this.currentEntityId = this.entityId;
-      this.dirty = false;
       this.readOnly = true;
     }
-  }
-
-  private async _checkValidation() {
-    this.validationErrors = undefined;
-    if (!this.currentEntityId || !this.config) {
-      return;
-    }
-    const stateObj = this.hass.states[this.currentEntityId];
-    if (stateObj?.state !== UNAVAILABLE) {
-      return;
-    }
-    const validation = await validateConfig(this.hass, {
-      actions: this.config.sequence,
-    });
-    this.validationErrors = (
-      Object.entries(validation) as Entries<typeof validation>
-    ).map(([key, value]) =>
-      value.valid
-        ? ""
-        : html`${this.hass.localize(
-              `ui.panel.config.automation.editor.${key}.name`
-            )}:
-            ${value.error}<br />`
-    );
   }
 
   private _valueChanged(ev) {
@@ -578,21 +634,26 @@ export class HaScriptEditor extends SubscribeMixin(
     }
 
     this.config = ev.detail.value;
-    this.errors = undefined;
-    this.dirty = true;
+    this._updateDirtyState({
+      config: this.config!,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
   private async _runScript() {
-    if (hasScriptFields(this.hass, this.currentEntityId!)) {
+    if (
+      this._services &&
+      hasScriptFields(this._services, this.currentEntityId!)
+    ) {
       showMoreInfoDialog(this, {
         entityId: this.currentEntityId!,
       });
       return;
     }
 
-    await triggerScript(this.hass, this.scriptId!);
-    showToast(this, {
-      message: this.hass.localize("ui.notification_toast.triggered", {
+    await triggerScript(this.api.callService, this.scriptId!);
+    showEditorToast(this, {
+      message: this.i18n.localize("ui.notification_toast.triggered", {
         name: this.config!.alias,
       }),
     });
@@ -601,10 +662,10 @@ export class HaScriptEditor extends SubscribeMixin(
   private _editCategory() {
     if (!this.registryEntry) {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this.i18n.localize(
           "ui.panel.config.scene.picker.no_category_support"
         ),
-        text: this.hass.localize(
+        text: this.i18n.localize(
           "ui.panel.config.scene.picker.no_category_entity_reg"
         ),
       });
@@ -629,8 +690,8 @@ export class HaScriptEditor extends SubscribeMixin(
 
   private _idIsUsed(id: string): boolean {
     return (
-      `script.${id}` in this.hass.states ||
-      this.entityRegistry.some((ent) => ent.unique_id === id)
+      (!!this._states && `script.${id}` in this._states) ||
+      (this.entityRegistry?.some((ent) => ent.unique_id === id) ?? false)
     );
   }
 
@@ -638,7 +699,7 @@ export class HaScriptEditor extends SubscribeMixin(
     if (!this.scriptId) {
       return;
     }
-    const entity = this.entityRegistry.find(
+    const entity = this.entityRegistry?.find(
       (entry) => entry.unique_id === this.scriptId
     );
     if (!entity) {
@@ -666,7 +727,10 @@ export class HaScriptEditor extends SubscribeMixin(
     }
 
     this._manualEditor?.addFields();
-    this.dirty = true;
+    this._updateDirtyState({
+      config: this.config!,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
   private _preprocessYaml() {
@@ -675,29 +739,35 @@ export class HaScriptEditor extends SubscribeMixin(
 
   private _yamlChanged(ev: CustomEvent) {
     ev.stopPropagation();
-    this.dirty = true;
     if (!ev.detail.isValid) {
       this.yamlErrors = ev.detail.errorMsg;
       return;
     }
     this.yamlErrors = undefined;
-    this.config = ev.detail.value;
-    this.errors = undefined;
+    this.config = normalizeScriptConfig(ev.detail.value ?? {});
+    this._updateDirtyState({
+      config: this.config!,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
-  protected async confirmUnsavedChanged(): Promise<boolean> {
-    if (!this.dirty) {
+  protected async confirmUnsavedChanged(addHistory = true): Promise<boolean> {
+    if (!this.isDirtyState) {
       return true;
     }
 
     return new Promise<boolean>((resolve) => {
       showAutomationSaveDialog(this, {
+        addHistory,
         config: this.config!,
         domain: "script",
         updateConfig: async (config, entityRegistryUpdate) => {
           this.config = config;
           this.entityRegistryUpdate = entityRegistryUpdate;
-          this.dirty = true;
+          this._updateDirtyState({
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
 
           const id = this.scriptId || String(Date.now());
@@ -709,18 +779,23 @@ export class HaScriptEditor extends SubscribeMixin(
             return;
           }
 
+          this.yamlErrors = undefined;
           resolve(true);
         },
         onClose: () => resolve(false),
-        onDiscard: () => resolve(true),
+        onDiscard: () => {
+          this.yamlErrors = undefined;
+          this._markDirtyStateClean();
+          resolve(true);
+        },
         entityRegistryUpdate: this.entityRegistryUpdate,
         entityRegistryEntry: this.registryEntry,
-        title: this.hass.localize(
+        title: this.i18n.localize(
           this.scriptId
             ? "ui.panel.config.script.editor.leave.unsaved_confirm_title"
             : "ui.panel.config.script.editor.leave.unsaved_new_title"
         ),
-        description: this.hass.localize(
+        description: this.i18n.localize(
           this.scriptId
             ? "ui.panel.config.script.editor.leave.unsaved_confirm_text"
             : "ui.panel.config.script.editor.leave.unsaved_new_text"
@@ -735,7 +810,7 @@ export class HaScriptEditor extends SubscribeMixin(
 
     try {
       const result = await substituteBlueprint(
-        this.hass,
+        this.api.callWS,
         "script",
         config.use_blueprint.path,
         config.use_blueprint.input || {}
@@ -750,22 +825,21 @@ export class HaScriptEditor extends SubscribeMixin(
       this.blueprintConfig = config;
       this.config = newConfig;
       if (this.mode === "yaml") {
-        this.renderRoot.querySelector("ha-yaml-editor")?.setValue(this.config);
+        this._yamlEditor?.setValue(this.config);
       }
       this.readOnly = true;
-      this.errors = undefined;
     } catch (err: any) {
-      this.errors = err.message;
+      showEditorToast(this, { message: err.message });
     }
   }
 
   private async _duplicate() {
     const result = this.readOnly
       ? await showConfirmationDialog(this, {
-          title: this.hass.localize(
+          title: this.i18n.localize(
             "ui.panel.config.script.picker.migrate_script"
           ),
-          text: this.hass.localize(
+          text: this.i18n.localize(
             "ui.panel.config.script.picker.migrate_script_description"
           ),
         })
@@ -774,34 +848,30 @@ export class HaScriptEditor extends SubscribeMixin(
       this.currentEntityId = undefined;
       showScriptEditor({
         ...this.config,
-        alias: this.readOnly
-          ? this.config?.alias
-          : `${this.config?.alias} (${this.hass.localize(
-              "ui.panel.config.script.picker.duplicate"
-            )})`,
+        alias: this.readOnly ? this.config?.alias : undefined,
       });
     }
   }
 
   private async _deleteConfirm() {
     showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this.i18n.localize(
         "ui.panel.config.script.editor.delete_confirm_title"
       ),
-      text: this.hass.localize(
+      text: this.i18n.localize(
         "ui.panel.config.script.editor.delete_confirm_text",
         { name: this.config?.alias }
       ),
-      confirmText: this.hass!.localize("ui.common.delete"),
+      confirmText: this.i18n.localize("ui.common.delete"),
       destructive: true,
-      dismissText: this.hass!.localize("ui.common.cancel"),
+      dismissText: this.i18n.localize("ui.common.cancel"),
       confirm: () => this._delete(),
     });
   }
 
   private async _delete() {
-    await deleteScript(this.hass, this.scriptId!);
-    goBack("/config");
+    await deleteScript(this.api.callApi, this.scriptId!);
+    goBack(this.dashboardPath);
   }
 
   private async _promptScriptAlias(): Promise<boolean> {
@@ -812,13 +882,16 @@ export class HaScriptEditor extends SubscribeMixin(
         updateConfig: async (config, entityRegistryUpdate) => {
           this.config = config;
           this.entityRegistryUpdate = entityRegistryUpdate;
-          this.dirty = true;
+          this._updateDirtyState({
+            config: this.config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
           resolve(true);
         },
         onClose: () => resolve(false),
         entityRegistryUpdate: this.entityRegistryUpdate,
-        entityRegistryEntry: this.entityRegistry.find(
+        entityRegistryEntry: this.entityRegistry?.find(
           (entry) => entry.unique_id === this.scriptId
         ),
       });
@@ -831,7 +904,10 @@ export class HaScriptEditor extends SubscribeMixin(
         config: this.config!,
         updateConfig: (config) => {
           this.config = config;
-          this.dirty = true;
+          this._updateDirtyState({
+            config,
+            entityRegistryUpdate: this.entityRegistryUpdate,
+          });
           this.requestUpdate();
           resolve();
         },
@@ -842,7 +918,7 @@ export class HaScriptEditor extends SubscribeMixin(
 
   private async _handleSaveScript() {
     if (this.yamlErrors) {
-      showToast(this, {
+      showEditorToast(this, {
         message: this.yamlErrors,
       });
       return;
@@ -851,9 +927,11 @@ export class HaScriptEditor extends SubscribeMixin(
     this._manualEditor?.resetPastedConfig();
 
     if (!this.scriptId) {
-      const saved = await this._promptScriptAlias();
-      if (!saved) {
-        return;
+      if (!this.config?.alias) {
+        const saved = await this._promptScriptAlias();
+        if (!saved) {
+          return;
+        }
       }
       this.currentEntityId = this._computeEntityIdFromAlias(this.config!.alias);
     }
@@ -867,6 +945,7 @@ export class HaScriptEditor extends SubscribeMixin(
 
   private async _saveScript(id): Promise<void> {
     this.saving = true;
+    const config = this.config!;
 
     let entityRegPromise: Promise<EntityRegistryEntry> | undefined;
     if (this.entityRegistryUpdate !== undefined && !this.scriptId) {
@@ -877,11 +956,7 @@ export class HaScriptEditor extends SubscribeMixin(
     }
 
     try {
-      await this.hass!.callApi(
-        "POST",
-        "config/script/config/" + id,
-        this.config
-      );
+      await this.api.callApi("POST", "config/script/config/" + id, config);
 
       if (this.entityRegistryUpdate !== undefined) {
         let entityId = this.currentEntityId;
@@ -917,7 +992,7 @@ export class HaScriptEditor extends SubscribeMixin(
         }
 
         if (entityId) {
-          await updateEntityRegistryEntry(this.hass, entityId, {
+          await updateEntityRegistryEntry(this.api.callWS, entityId, {
             categories: {
               script: this.entityRegistryUpdate.category || null,
             },
@@ -927,12 +1002,11 @@ export class HaScriptEditor extends SubscribeMixin(
         }
       }
 
-      this.dirty = false;
-    } catch (errors: any) {
-      this.errors = errors.body?.message || errors.error || errors.body;
-      showToast(this, {
-        message: errors.body?.message || errors.error || errors.body,
-      });
+      this._markDirtyStateClean();
+      this.deprecatedConfigMigrated = false;
+      this.clearConfigErrors();
+    } catch (errors: unknown) {
+      this.showSaveErrors(errors, config);
       throw errors;
     } finally {
       this.saving = false;
@@ -949,6 +1023,36 @@ export class HaScriptEditor extends SubscribeMixin(
       z: () => this._undo(),
       Z: () => this._redo(),
       y: () => this._redo(),
+    };
+  }
+
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    if (this._manualEditor?.sidebarOpen) {
+      return this._manualEditor.canToggleSidebarYamlMode
+        ? { Y: () => this._manualEditor?.toggleSidebarYamlMode() }
+        : {};
+    }
+    return {
+      Y: () => this._toggleYamlMode(),
+    };
+  }
+
+  private async _toggleYamlMode() {
+    if (this.mode === "gui") {
+      this.switchYamlMode();
+      await this.updateComplete;
+      this._yamlEditor?.focus();
+    } else {
+      this.switchUiMode();
+    }
+  }
+
+  protected supportedSingleKeyShortcuts(): SupportedShortcuts {
+    if (!this._manualEditor?.sidebarOpen) {
+      return {};
+    }
+    return {
+      Escape: () => this._manualEditor?.triggerCloseSidebar(),
     };
   }
 
@@ -977,7 +1081,10 @@ export class HaScriptEditor extends SubscribeMixin(
   private _applyUndoRedo(config: ScriptConfig) {
     this._manualEditor?.triggerCloseSidebar();
     this.config = config;
-    this.dirty = true;
+    this._updateDirtyState({
+      config: this.config,
+      entityRegistryUpdate: this.entityRegistryUpdate,
+    });
   }
 
   private _undo() {
@@ -1030,11 +1137,7 @@ export class HaScriptEditor extends SubscribeMixin(
         this._takeControl();
         break;
       case "toggle_yaml_mode":
-        if (this.mode === "gui") {
-          this.switchYamlMode();
-          break;
-        }
-        this.switchUiMode();
+        this._toggleYamlMode();
         break;
       case "delete":
         this._deleteConfirm();

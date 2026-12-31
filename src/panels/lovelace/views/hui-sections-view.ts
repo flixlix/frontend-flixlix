@@ -1,34 +1,43 @@
 import { ResizeController } from "@lit-labs/observers/resize-controller";
+import { ContextProvider } from "@lit/context";
 import { mdiEyeOff, mdiViewGridPlus } from "@mdi/js";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, queryAll, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { repeat } from "lit/directives/repeat";
 import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import type { ConfigPath } from "../../../common/util/config-path";
 import { clamp } from "../../../common/number/clamp";
+import { getHistoryState, updateHistoryState } from "../../../common/navigate";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-ripple";
 import "../../../components/ha-sortable";
 import "../../../components/ha-svg-icon";
+import { maxColumnsContext } from "../common/context";
 import type { LovelaceViewElement } from "../../../data/lovelace";
 import type { LovelaceCardConfig } from "../../../data/lovelace/config/card";
+import {
+  DEFAULT_SECTION_COLUMN_SPAN,
+  isStrategySection,
+} from "../../../data/lovelace/config/section";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
+import { DEFAULT_MAX_COLUMNS } from "./const";
 import type { HomeAssistant } from "../../../types";
 import type { HuiBadge } from "../badges/hui-badge";
 import type { HuiCard } from "../cards/hui-card";
-import "../components/hui-badge-edit-mode";
 import "../components/hui-section-edit-mode";
-import { addSection, moveCard, moveSection } from "../editor/config-util";
-import type { LovelaceCardPath } from "../editor/lovelace-path";
-import {
-  findLovelaceItems,
-  getLovelaceContainerPath,
-  parseLovelaceCardPath,
-} from "../editor/lovelace-path";
+import { addSection } from "../editor/config-util";
+import { getAtPath, moveAtPath } from "../editor/lovelace-path";
+import { showCreateSectionDialog } from "../editor/section-editor/show-create-section-dialog";
 import type { HuiSection } from "../sections/hui-section";
-import "../sections/hui-section-background";
+import {
+  renderSectionContainer,
+  sectionContainerStyles,
+} from "../sections/section-container";
 import type { Lovelace } from "../types";
 import { generateDefaultSection } from "./default-section";
 import "./hui-view-footer";
@@ -36,17 +45,34 @@ import "./hui-view-header";
 import "./hui-view-sidebar";
 import { computeSectionsBackgroundAlignment } from "./sections-background-alignment";
 
-export const DEFAULT_MAX_COLUMNS = 4;
-
 const parsePx = (value: string) => parseInt(value.replace("px", ""));
 
 @customElement("hui-sections-view")
 export class SectionsView extends LitElement implements LovelaceViewElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass!: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant) {
+    this._hass = hass;
+    this._hassChildren?.forEach((element) => {
+      element.hass = hass;
+    });
+  }
+
+  @queryAll(
+    "hui-view-header, hui-section-edit-mode, hui-view-sidebar, hui-view-footer, .imported-cards hui-section"
+  )
+  private _hassChildren?: NodeListOf<HTMLElement & { hass: HomeAssistant }>;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public lovelace?: Lovelace;
 
-  @property({ type: Number }) public index?: number;
+  @property({ attribute: false }) public path?: ConfigPath;
 
   @property({ attribute: false }) public isStrategy = false;
 
@@ -62,41 +88,59 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
 
   @state() private _sectionColumnCount = 0;
 
+  private _maxColumns = 0;
+
+  private _maxColumnsProvider = new ContextProvider(this, {
+    context: maxColumnsContext,
+  });
+
   @state() _dragging = false;
 
   @state() private _sidebarTabActive = false;
 
   @state() private _sidebarVisible = true;
 
+  // Set on connecting, so that the next update reads the sidebar tab from the
+  // page's history state, once `lovelace` has been set
+  private _readSidebarTab = false;
+
   private _contentScrollTop = 0;
 
   private _sidebarScrollTop = 0;
 
-  private _columnsController = new ResizeController(this, {
-    callback: (entries) => {
-      const totalWidth = entries[0]?.contentRect.width;
+  private _measuredColumns?: number;
 
-      if (!totalWidth) return 1;
+  constructor() {
+    super();
+    new ResizeController(this, {
+      skipInitial: true,
+      callback: (entries) => {
+        const totalWidth = entries[0]?.contentRect.width;
 
-      const style = getComputedStyle(this);
-      const container = this.shadowRoot!.querySelector(".container")!;
-      const containerStyle = getComputedStyle(container);
+        if (totalWidth) {
+          this._measuredColumns = this._computeColumnCount(totalWidth);
+        }
+      },
+    });
+  }
 
-      const paddingLeft = parsePx(containerStyle.paddingLeft);
-      const paddingRight = parsePx(containerStyle.paddingRight);
-      const padding = paddingLeft + paddingRight;
-      const minColumnWidth = parsePx(
-        style.getPropertyValue("--column-min-width")
-      );
-      const columnGap = parsePx(containerStyle.columnGap);
+  private _computeColumnCount(totalWidth: number): number {
+    const style = getComputedStyle(this);
+    const minColumnWidth = parsePx(
+      style.getPropertyValue("--column-min-width")
+    );
+    const columnGap = parsePx(style.columnGap);
 
-      const columns = Math.floor(
-        (totalWidth - padding + columnGap) / (minColumnWidth + columnGap)
-      );
-      const maxColumns = this._config?.max_columns ?? DEFAULT_MAX_COLUMNS;
-      return clamp(columns, 1, maxColumns);
-    },
-  });
+    if (!totalWidth || !minColumnWidth || Number.isNaN(columnGap)) {
+      return 1;
+    }
+
+    // The wrapper's side padding is one column gap on each side
+    const columns = Math.floor(
+      (totalWidth - columnGap) / (minColumnWidth + columnGap)
+    );
+    return Math.max(columns, 1);
+  }
 
   public setConfig(config: LovelaceViewConfig): void {
     this._config = config;
@@ -114,7 +158,9 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
   private _computeSectionsCount() {
     this._sectionColumnCount = this.sections
       .filter((section) => !section.hidden)
-      .map((section) => section.config.column_span ?? 1)
+      .map(
+        (section) => section.config.column_span ?? DEFAULT_SECTION_COLUMN_SPAN
+      )
       .reduce((acc, val) => acc + val, 0);
   }
 
@@ -128,20 +174,44 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
       "section-visibility-changed",
       this._sectionVisibilityChanged
     );
-    this._sidebarTabActive = Boolean(window.history.state?.sidebar);
+    this._readSidebarTab = true;
+    this.requestUpdate();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    this._measuredColumns = undefined;
     this.removeEventListener(
       "section-visibility-changed",
       this._sectionVisibilityChanged
     );
   }
 
-  willUpdate(changedProperties: PropertyValues<typeof this>): void {
+  willUpdate(changedProperties: PropertyValues<this>): void {
+    // An embedded dashboard leaves the page's history state alone
+    if (this._readSidebarTab) {
+      this._readSidebarTab = false;
+      this._sidebarTabActive =
+        !this.lovelace?.embedded && Boolean(getHistoryState()?.sidebar);
+    }
     if (changedProperties.has("sections")) {
       this._computeSectionsCount();
+    }
+    this._updateMaxColumnCount();
+  }
+
+  private _updateMaxColumnCount(): void {
+    // The column count is clamped here instead of in the resize callback, so
+    // that it follows the config of the view the element is currently used for
+    const maxColumns = this._config?.max_columns ?? DEFAULT_MAX_COLUMNS;
+    const availableColumns =
+      this._measuredColumns ??
+      (this.isConnected ? this._computeColumnCount(this.clientWidth) : 1);
+    const maxColumnCount = clamp(availableColumns, 1, maxColumns);
+
+    if (maxColumnCount !== this._maxColumns) {
+      this._maxColumns = maxColumnCount;
+      this._maxColumnsProvider.setValue(maxColumnCount);
     }
   }
 
@@ -149,22 +219,31 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
     if (!this.lovelace) return nothing;
 
     const sections = this.sections;
-    const editMode = this.lovelace.editMode;
+    const editMode = this.lovelace.editMode && !this.isStrategy;
     const hasSidebar =
       this._config?.sidebar && (this._sidebarVisible || editMode);
+    const singleColumn = this._maxColumns <= 1;
+
+    // The tab switcher is opt-in: a sidebar enables it by labelling both tabs,
+    // otherwise the sidebar stacks below the content.
+    const useSidebarTabs = Boolean(
+      singleColumn &&
+      hasSidebar &&
+      this._config?.sidebar?.content_label &&
+      this._config?.sidebar?.sidebar_label
+    );
 
     const totalSectionCount =
       this._sectionColumnCount + (editMode ? 1 : 0) + (hasSidebar ? 1 : 0);
 
-    const maxColumnCount = this._columnsController.value ?? 1;
-
     const columnCount = Math.max(
-      Math.min(maxColumnCount, totalSectionCount),
+      Math.min(this._maxColumns, totalSectionCount),
       1
     );
-    // On mobile with sidebar, use full width for whichever view is active
-    const contentColumnCount =
-      hasSidebar && !this.narrow ? Math.max(1, columnCount - 1) : columnCount;
+
+    const contentColumnCount = hasSidebar
+      ? Math.max(1, columnCount - 1)
+      : columnCount;
 
     const sectionNeedsMargin = computeSectionsBackgroundAlignment(
       sections,
@@ -176,7 +255,8 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
         class="wrapper ${classMap({
           "top-margin": Boolean(this._config?.top_margin),
           "has-sidebar": Boolean(hasSidebar),
-          narrow: this.narrow,
+          "single-column": singleColumn,
+          "has-sidebar-tabs": useSidebarTabs,
         })}"
         style=${styleMap({
           "--column-count": columnCount,
@@ -184,33 +264,36 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
         })}
       >
         <hui-view-header
-          .hass=${this.hass}
+          .hass=${this._hass}
           .badges=${this.badges}
           .lovelace=${this.lovelace}
-          .viewIndex=${this.index}
+          .editMode=${editMode}
+          .path=${this.path!}
           .config=${this._config?.header}
         ></hui-view-header>
-        ${this.narrow && hasSidebar
-          ? html`
-              <div class="mobile-tabs">
-                <ha-control-select
-                  .value=${this._sidebarTabActive ? "sidebar" : "content"}
-                  @value-changed=${this._viewChanged}
-                  .options=${[
-                    {
-                      value: "content",
-                      label: this._config!.sidebar!.content_label,
-                    },
-                    {
-                      value: "sidebar",
-                      label: this._config!.sidebar!.sidebar_label,
-                    },
-                  ]}
-                >
-                </ha-control-select>
-              </div>
-            `
-          : nothing}
+        ${
+          useSidebarTabs
+            ? html`
+                <div class="sidebar-tabs">
+                  <ha-control-select
+                    .value=${this._sidebarTabActive ? "sidebar" : "content"}
+                    @value-changed=${this._viewChanged}
+                    .options=${[
+                      {
+                        value: "content",
+                        label: this._config!.sidebar!.content_label,
+                      },
+                      {
+                        value: "sidebar",
+                        label: this._config!.sidebar!.sidebar_label,
+                      },
+                    ]}
+                  >
+                  </ha-control-select>
+                </div>
+              `
+            : nothing
+        }
         <div class="container">
           <ha-sortable
             .disabled=${!editMode}
@@ -218,12 +301,11 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
             group="section"
             handle-selector=".handle"
             draggable-selector=".section"
-            .rollback=${false}
           >
             <div
               class="content ${classMap({
                 dense: Boolean(this._config?.dense_section_placement),
-                "mobile-hidden": this.narrow && this._sidebarTabActive,
+                hidden: useSidebarTabs && this._sidebarTabActive,
               })}"
             >
               ${repeat(
@@ -231,7 +313,7 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
                 (section) => this._getSectionKey(section),
                 (section, idx) => {
                   const columnSpan = Math.min(
-                    section.config.column_span || 1,
+                    section.config.column_span || DEFAULT_SECTION_COLUMN_SPAN,
                     contentColumnCount
                   );
                   const rowSpan = section.config.row_span || 1;
@@ -244,149 +326,166 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
                         "--row-span": rowSpan,
                       })}
                     >
-                      ${editMode
-                        ? html`
-                            <hui-section-edit-mode
-                              .hass=${this.hass}
-                              .lovelace=${this.lovelace}
-                              .index=${idx}
-                              .viewIndex=${this.index}
-                            >
-                              ${this._renderSection(
-                                section,
-                                sectionNeedsMargin.has(idx)
-                              )}
-                            </hui-section-edit-mode>
-                          `
-                        : this._renderSection(
-                            section,
-                            sectionNeedsMargin.has(idx)
-                          )}
+                      ${
+                        editMode
+                          ? html`
+                              <hui-section-edit-mode
+                                .hass=${this._hass}
+                                .lovelace=${this.lovelace}
+                                .path=${[...this.path!, "sections", idx]}
+                                .isStrategy=${isStrategySection(section.config)}
+                              >
+                                ${this._renderSection(
+                                  section,
+                                  sectionNeedsMargin.has(idx)
+                                )}
+                              </hui-section-edit-mode>
+                            `
+                          : this._renderSection(
+                              section,
+                              sectionNeedsMargin.has(idx)
+                            )
+                      }
                     </div>
                   `;
                 }
               )}
-              ${editMode
-                ? html`
-                    <ha-sortable
-                      group="card"
-                      @item-added=${this._handleCardAdded}
-                      draggable-selector=".card"
-                      .rollback=${false}
-                    >
-                      <div class="create-section-container">
-                        <div class="drop-helper" aria-hidden="true">
-                          <p>
-                            ${this.hass.localize(
-                              "ui.panel.lovelace.editor.section.drop_card_create_section"
+              ${
+                editMode
+                  ? html`
+                      <ha-sortable
+                        group="card"
+                        @item-added=${this._handleCardAdded}
+                        draggable-selector=".card"
+                        .rollback=${false}
+                      >
+                        <div class="create-section-container">
+                          <div class="drop-helper" aria-hidden="true">
+                            <p>
+                              ${this._localize(
+                                "ui.panel.lovelace.editor.section.drop_card_create_section"
+                              )}
+                            </p>
+                          </div>
+                          <button
+                            class="create-section"
+                            @click=${this._createSection}
+                            aria-label=${this._localize(
+                              "ui.panel.lovelace.editor.section.create_section"
                             )}
-                          </p>
+                            .title=${this._localize(
+                              "ui.panel.lovelace.editor.section.create_section"
+                            )}
+                          >
+                            <ha-ripple></ha-ripple>
+                            <ha-svg-icon .path=${mdiViewGridPlus}></ha-svg-icon>
+                          </button>
                         </div>
-                        <button
-                          class="create-section"
-                          @click=${this._createSection}
-                          aria-label=${this.hass.localize(
-                            "ui.panel.lovelace.editor.section.create_section"
-                          )}
-                          .title=${this.hass.localize(
-                            "ui.panel.lovelace.editor.section.create_section"
-                          )}
-                        >
-                          <ha-ripple></ha-ripple>
-                          <ha-svg-icon .path=${mdiViewGridPlus}></ha-svg-icon>
-                        </button>
-                      </div>
-                    </ha-sortable>
-                  `
-                : nothing}
+                      </ha-sortable>
+                    `
+                  : nothing
+              }
             </div>
           </ha-sortable>
-          ${this._config?.sidebar
-            ? html`
-                <hui-view-sidebar
-                  class=${classMap({
-                    "mobile-hidden":
-                      !hasSidebar || (this.narrow && !this._sidebarTabActive),
-                  })}
-                  .hass=${this.hass}
-                  .badges=${this.badges}
-                  .lovelace=${this.lovelace}
-                  .viewIndex=${this.index}
-                  .config=${this._config.sidebar}
-                  @sidebar-visibility-changed=${this
-                    ._handleSidebarVisibilityChanged}
-                ></hui-view-sidebar>
-              `
-            : nothing}
+          ${
+            this._config?.sidebar
+              ? html`
+                  <hui-view-sidebar
+                    class=${classMap({
+                      hidden:
+                        !hasSidebar ||
+                        (useSidebarTabs && !this._sidebarTabActive),
+                    })}
+                    .hass=${this._hass}
+                    .badges=${this.badges}
+                    .lovelace=${this.lovelace}
+                    .editMode=${editMode}
+                    .isStrategy=${this.isStrategy}
+                    .path=${this.path!}
+                    .config=${this._config.sidebar}
+                    @sidebar-visibility-changed=${
+                      this._handleSidebarVisibilityChanged
+                    }
+                  ></hui-view-sidebar>
+                `
+              : nothing
+          }
         </div>
         <hui-view-footer
-          .hass=${this.hass}
+          .hass=${this._hass}
           .lovelace=${this.lovelace}
-          .viewIndex=${this.index}
+          .editMode=${editMode}
+          .path=${this.path!}
           .config=${this._config?.footer}
         ></hui-view-footer>
         <div class="imported-cards-section">
-          ${editMode && this._config?.cards?.length
-            ? html`
-                <div class="section imported-cards">
-                  <div class="imported-card-header">
-                    <p class="title">
-                      <ha-svg-icon .path=${mdiEyeOff}></ha-svg-icon>
-                      ${this.hass.localize(
-                        "ui.panel.lovelace.editor.section.imported_cards_title"
+          ${
+            editMode && this._config?.cards?.length
+              ? html`
+                  <div class="section imported-cards">
+                    <div class="imported-card-header">
+                      <p class="title">
+                        <ha-svg-icon .path=${mdiEyeOff}></ha-svg-icon>
+                        ${this._localize(
+                          "ui.panel.lovelace.editor.section.imported_cards_title"
+                        )}
+                      </p>
+                      <p class="subtitle">
+                        ${this._localize(
+                          "ui.panel.lovelace.editor.section.imported_cards_description"
+                        )}
+                      </p>
+                    </div>
+                    <hui-section
+                      .lovelace=${this.lovelace}
+                      .hass=${this._hass}
+                      .config=${this._importedCardSectionConfig(
+                        this._config.cards
                       )}
-                    </p>
-                    <p class="subtitle">
-                      ${this.hass.localize(
-                        "ui.panel.lovelace.editor.section.imported_cards_description"
-                      )}
-                    </p>
+                      .path=${this.path!}
+                      preview
+                      import-only
+                    ></hui-section>
                   </div>
-                  <hui-section
-                    .lovelace=${this.lovelace}
-                    .hass=${this.hass}
-                    .config=${this._importedCardSectionConfig(
-                      this._config.cards
-                    )}
-                    .viewIndex=${this.index}
-                    preview
-                    import-only
-                  ></hui-section>
-                </div>
-              `
-            : nothing}
+                `
+              : nothing
+          }
         </div>
       </div>
     `;
   }
 
   private _handleCardAdded(ev) {
-    const { data } = ev.detail;
-    const oldPath = data as LovelaceCardPath;
-
-    const { cardIndex } = parseLovelaceCardPath(oldPath);
-    const containerPath = getLovelaceContainerPath(oldPath);
-    const cards = findLovelaceItems(
-      "cards",
-      this.lovelace!.config,
-      containerPath
-    );
-    const cardConfig = cards![cardIndex];
+    ev.stopPropagation();
+    // The dropped node only serves as a drop target, the new section renders the card from the config
+    (ev.detail.item as HTMLElement).remove();
+    const oldPath = ev.detail.data as ConfigPath;
+    const config = this.lovelace!.config;
+    const cardConfig = getAtPath<LovelaceCardConfig>(config, oldPath);
+    if (!cardConfig) {
+      return;
+    }
 
     const configWithNewSection = addSection(
-      this.lovelace!.config,
-      this.index!,
-      generateDefaultSection(this.hass.localize, cardConfig.type !== "heading") // If we move a heading card, we don't want to include a heading in the new section
+      config,
+      this.path!,
+      generateDefaultSection(this._localize, cardConfig.type !== "heading") // If we move a heading card, we don't want to include a heading in the new section
     );
-    const viewConfig = configWithNewSection.views[
-      this.index!
-    ] as LovelaceViewConfig;
-    const newPath = [
-      this.index!,
-      viewConfig.sections!.length - 1,
-      1,
-    ] as LovelaceCardPath;
-    const newConfig = moveCard(configWithNewSection, oldPath, newPath);
+    const sectionsPath = [...this.path!, "sections"];
+    const newIndex =
+      getAtPath<unknown[]>(configWithNewSection, sectionsPath)!.length - 1;
+    const cardCount =
+      getAtPath<unknown[]>(configWithNewSection, [
+        ...sectionsPath,
+        newIndex,
+        "cards",
+      ])?.length ?? 0;
+    const newConfig = moveAtPath(configWithNewSection, oldPath, [
+      ...sectionsPath,
+      newIndex,
+      "cards",
+      cardCount,
+    ]);
     this.lovelace!.saveConfig(newConfig);
   }
 
@@ -398,42 +497,24 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
   );
 
   private _renderSection(section: HuiSection, alignBackground: boolean) {
-    const hasBackground = section.config.background !== undefined;
-
-    return html`
-      <div
-        class="section-container ${classMap({
-          "has-background": hasBackground,
-          "align-background": alignBackground,
-        })}"
-      >
-        ${hasBackground
-          ? html`<hui-section-background
-              .background=${section.config.background}
-            ></hui-section-background>`
-          : nothing}
-        ${section}
-      </div>
-    `;
+    return renderSectionContainer(section.config, section, alignBackground);
   }
 
   private _createSection(): void {
-    const newConfig = addSection(
-      this.lovelace!.config,
-      this.index!,
-      generateDefaultSection(this.hass.localize, true)
-    );
-    this.lovelace!.saveConfig(newConfig);
+    showCreateSectionDialog(this, {
+      lovelace: this.lovelace!,
+      containerPath: this.path!,
+    });
   }
 
   private _sectionMoved(ev: CustomEvent) {
     ev.stopPropagation();
     const { oldIndex, newIndex } = ev.detail;
 
-    const newConfig = moveSection(
+    const newConfig = moveAtPath(
       this.lovelace!.config,
-      [this.index!, oldIndex],
-      [this.index!, newIndex]
+      [...this.path!, "sections", oldIndex],
+      [...this.path!, "sections", newIndex]
     );
     this.lovelace!.saveConfig(newConfig);
   }
@@ -448,6 +529,14 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
   }
 
   private _toggleView() {
+    // The page around an embedded dashboard owns the window's history and
+    // scroll position
+    if (this.lovelace?.embedded) {
+      this._sidebarTabActive = !this._sidebarTabActive;
+
+      return;
+    }
+
     // Save current scroll position
     if (this._sidebarTabActive) {
       this._sidebarScrollTop = window.scrollY;
@@ -458,10 +547,7 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
     this._sidebarTabActive = !this._sidebarTabActive;
 
     // Add sidebar state to history
-    window.history.replaceState(
-      { ...window.history.state, sidebar: this._sidebarTabActive },
-      ""
-    );
+    updateHistoryState({ sidebar: this._sidebarTabActive });
 
     // Restore scroll position after view updates
     this.updateComplete.then(() => {
@@ -482,283 +568,274 @@ export class SectionsView extends LitElement implements LovelaceViewElement {
     }
   };
 
-  static styles = css`
-    :host {
-      --row-height: var(--ha-view-sections-row-height, 56px);
-      --row-gap: var(--ha-view-sections-row-gap, 24px);
-      --column-gap: var(--ha-view-sections-column-gap, 32px);
-      --column-max-width: var(--ha-view-sections-column-max-width, 500px);
-      --column-min-width: var(--ha-view-sections-column-min-width, 320px);
-      --narrow-column-gap: var(--ha-view-sections-narrow-column-gap, 8px);
-      --top-margin: var(--ha-view-sections-extra-top-margin, 80px);
-      display: block;
-      flex: 1;
-    }
-
-    @media (max-width: 600px) {
+  static styles = [
+    sectionContainerStyles,
+    css`
       :host {
-        --column-gap: var(--narrow-column-gap);
+        --row-height: var(--ha-view-sections-row-height, 56px);
+        --row-gap: var(--ha-view-sections-row-gap, 24px);
+        --column-gap: var(--ha-view-sections-column-gap, 32px);
+        --column-max-width: var(--ha-view-sections-column-max-width, 500px);
+        --column-min-width: var(--ha-view-sections-column-min-width, 320px);
+        --narrow-column-gap: var(--ha-view-sections-narrow-column-gap, 8px);
+        --top-margin: var(--ha-view-sections-extra-top-margin, 80px);
+        column-gap: var(--column-gap);
+        display: block;
+        flex: 1;
       }
-    }
 
-    .wrapper {
-      display: flex;
-      flex-direction: column;
-      min-height: 100%;
-      padding: 0 var(--column-gap);
-      box-sizing: content-box;
-      margin: 0 auto;
-      max-width: calc(
-        var(--column-count) * var(--column-max-width) +
-          (var(--column-count) - 1) * var(--column-gap)
-      );
-    }
+      @media (max-width: 600px) {
+        :host {
+          --column-gap: var(--narrow-column-gap);
+        }
+      }
 
-    .wrapper.top-margin {
-      margin-top: var(--top-margin);
-    }
-
-    .section {
-      border-radius: var(
-        --ha-section-border-radius,
-        var(--ha-border-radius-xl)
-      );
-      grid-column: span var(--column-span);
-      grid-row: span var(--row-span);
-    }
-
-    .section:has(hui-section[hidden]) {
-      display: none;
-    }
-
-    .section-container {
-      position: relative;
-    }
-
-    .section-container.has-background {
-      padding: var(--ha-space-2);
-      border-radius: var(
-        --ha-section-border-radius,
-        var(--ha-border-radius-xl)
-      );
-    }
-
-    .section-container.align-background {
-      margin-top: var(--ha-space-2);
-      margin-bottom: var(--ha-space-2);
-    }
-
-    .container {
-      display: grid;
-      grid-template-columns: [content-start] repeat(
-          var(--content-column-count),
-          1fr
+      .wrapper {
+        display: flex;
+        flex-direction: column;
+        min-height: 100%;
+        padding: 0 var(--column-gap);
+        box-sizing: content-box;
+        margin: 0 auto;
+        max-width: calc(
+          var(--column-count) * var(--column-max-width) +
+            (var(--column-count) - 1) * var(--column-gap)
         );
-      gap: var(--row-gap) var(--column-gap);
-      padding: var(--row-gap) 0;
-      align-items: flex-start;
-      flex: 1 0 auto;
-    }
+      }
 
-    .wrapper.has-sidebar .container {
-      grid-template-columns:
-        [content-start] repeat(var(--content-column-count), 1fr)
-        [sidebar-start] 1fr;
-    }
+      .wrapper.top-margin {
+        margin-top: var(--top-margin);
+      }
 
-    /* On mobile with sidebar, content and sidebar both take full width */
-    .wrapper.narrow.has-sidebar .container {
-      grid-template-columns: 1fr;
-    }
+      .section {
+        border-radius: var(
+          --ha-section-border-radius,
+          var(--ha-border-radius-xl)
+        );
+        grid-column: span var(--column-span);
+        grid-row: span var(--row-span);
+      }
 
-    hui-view-sidebar {
-      grid-column: sidebar-start / -1;
-    }
+      .section:has(hui-section[hidden]) {
+        display: none;
+      }
 
-    .wrapper.narrow hui-view-sidebar {
-      grid-column: 1 / -1;
-      padding-bottom: calc(
-        var(--ha-space-14) + var(--ha-space-3) + var(--safe-area-inset-bottom)
-      );
-    }
+      .container {
+        display: grid;
+        grid-template-columns: [content-start] repeat(
+            var(--content-column-count),
+            1fr
+          );
+        gap: var(--row-gap) var(--column-gap);
+        padding: var(--row-gap) 0;
+        align-items: flex-start;
+        flex: 1 0 auto;
+      }
 
-    .mobile-hidden {
-      display: none !important;
-    }
+      .wrapper.has-sidebar .container {
+        grid-template-columns:
+          [content-start] repeat(var(--content-column-count), 1fr)
+          [sidebar-start] 1fr;
+      }
 
-    .mobile-tabs {
-      position: fixed;
-      bottom: calc(var(--ha-space-3) + var(--safe-area-inset-bottom));
-      left: 50%;
-      transform: translateX(-50%);
-      padding: 0;
-      z-index: 1;
-    }
+      /* With a single column, content and sidebar stack at full width */
+      .wrapper.single-column.has-sidebar .container {
+        grid-template-columns: 1fr;
+      }
 
-    .mobile-tabs ha-control-select {
-      width: max-content;
-      min-width: 280px;
-      max-width: 90%;
-      --control-select-thickness: var(--ha-space-14);
-      --control-select-border-radius: var(--ha-border-radius-pill);
-      --control-select-background: var(--card-background-color);
-      --control-select-background-opacity: 1;
-      --control-select-color: var(--primary-color);
-      --control-select-padding: 6px;
-      box-shadow: rgba(0, 0, 0, 0.3) 0px 4px 10px 0px;
-    }
+      hui-view-sidebar {
+        grid-column: sidebar-start / -1;
+      }
 
-    ha-sortable {
-      display: contents;
-    }
+      .wrapper.single-column hui-view-sidebar {
+        grid-column: 1 / -1;
+      }
 
-    .content {
-      grid-column: content-start / sidebar-start;
-      grid-row: 1 / -1;
-      display: grid;
-      align-items: start;
-      justify-content: center;
-      grid-template-columns: repeat(var(--content-column-count), 1fr);
-      grid-auto-flow: row;
-      gap: var(--row-gap) var(--column-gap);
-    }
+      .wrapper.has-sidebar-tabs hui-view-sidebar {
+        padding-bottom: calc(
+          var(--ha-space-14) + var(--ha-space-3) + var(--safe-area-inset-bottom)
+        );
+      }
 
-    .wrapper.narrow .content {
-      grid-column: 1 / -1;
-    }
+      .hidden {
+        display: none !important;
+      }
 
-    .wrapper.narrow.has-sidebar .content {
-      padding-bottom: calc(
-        var(--ha-space-14) + var(--ha-space-3) + var(--safe-area-inset-bottom)
-      );
-    }
+      .sidebar-tabs {
+        position: fixed;
+        bottom: calc(var(--ha-space-3) + var(--safe-area-inset-bottom));
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 0;
+        z-index: 1;
+      }
 
-    .content.dense {
-      grid-auto-flow: row dense;
-    }
+      .sidebar-tabs ha-control-select {
+        width: max-content;
+        min-width: 280px;
+        max-width: 90%;
+        --control-select-thickness: var(--ha-space-14);
+        --control-select-border-radius: var(--ha-border-radius-pill);
+        --control-select-background: var(--card-background-color);
+        --control-select-background-opacity: 1;
+        --control-select-color: var(--primary-color);
+        --control-select-padding: 6px;
+        box-shadow: rgba(0, 0, 0, 0.3) 0px 4px 10px 0px;
+      }
 
-    .create-section-container {
-      position: relative;
-      display: flex;
-      flex-direction: column;
-      margin-top: 36px;
-    }
+      ha-sortable {
+        display: contents;
+      }
 
-    .create-section-container .card {
-      display: none;
-    }
+      .content {
+        grid-column: content-start / sidebar-start;
+        grid-row: 1 / -1;
+        display: grid;
+        align-items: start;
+        justify-content: center;
+        grid-template-columns: repeat(var(--content-column-count), 1fr);
+        grid-auto-flow: row;
+        gap: var(--row-gap) var(--column-gap);
+      }
 
-    .create-section-container:has(.card) .drop-helper {
-      display: flex;
-    }
-    .create-section-container:has(.card) .create-section {
-      display: none;
-    }
+      .wrapper.single-column .content {
+        grid-column: 1 / -1;
+      }
 
-    .drop-helper {
-      display: none;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      position: relative;
-      outline: none;
-      background: none;
-      cursor: pointer;
-      border-radius: var(
-        --ha-section-border-radius,
-        var(--ha-border-radius-xl)
-      );
-      border: 2px dashed var(--primary-color);
-      height: calc(var(--row-height) + 2 * (var(--row-gap) + 2px));
-      padding: 8px;
-      box-sizing: border-box;
-      width: 100%;
-      --ha-ripple-color: var(--primary-color);
-      --ha-ripple-hover-opacity: 0.04;
-      --ha-ripple-pressed-opacity: 0.12;
-    }
+      .wrapper.has-sidebar-tabs .content {
+        padding-bottom: calc(
+          var(--ha-space-14) + var(--ha-space-3) + var(--safe-area-inset-bottom)
+        );
+      }
 
-    .drop-helper p {
-      color: var(--primary-text-color);
-      font-size: var(--ha-font-size-l);
-      font-weight: var(--ha-font-weight-normal);
-      line-height: var(--ha-line-height-normal);
-      text-align: center;
-    }
+      .content.dense {
+        grid-auto-flow: row dense;
+      }
 
-    .create-section {
-      display: block;
-      position: relative;
-      outline: none;
-      background: none;
-      cursor: pointer;
-      border-radius: var(
-        --ha-section-border-radius,
-        var(--ha-border-radius-xl)
-      );
-      border: 2px dashed var(--primary-color);
-      order: 1;
-      height: calc(var(--row-height) + 2 * (var(--row-gap) + 2px));
-      padding: 8px;
-      box-sizing: border-box;
-      width: 100%;
-      --ha-ripple-color: var(--primary-color);
-      --ha-ripple-hover-opacity: 0.04;
-      --ha-ripple-pressed-opacity: 0.12;
-    }
+      .create-section-container {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        margin-top: 36px;
+      }
 
-    .create-section:focus {
-      border: 2px solid var(--primary-color);
-    }
+      .create-section-container .card {
+        display: none;
+      }
 
-    .sortable-ghost {
-      border-radius: var(
-        --ha-section-border-radius,
-        var(--ha-border-radius-xl)
-      );
-    }
+      .create-section-container:has(.card) .drop-helper {
+        display: flex;
+      }
+      .create-section-container:has(.card) .create-section {
+        display: none;
+      }
 
-    hui-view-header {
-      display: block;
-      padding-top: var(--row-gap);
-    }
+      .drop-helper {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+        outline: none;
+        background: none;
+        cursor: pointer;
+        border-radius: var(
+          --ha-section-border-radius,
+          var(--ha-border-radius-xl)
+        );
+        border: 2px dashed var(--primary-color);
+        height: calc(var(--row-height) + 2 * (var(--row-gap) + 2px));
+        padding: 8px;
+        box-sizing: border-box;
+        width: 100%;
+        --ha-ripple-color: var(--primary-color);
+        --ha-ripple-hover-opacity: 0.04;
+        --ha-ripple-pressed-opacity: 0.12;
+      }
 
-    hui-view-footer {
-      display: block;
-    }
+      .drop-helper p {
+        color: var(--primary-text-color);
+        font-size: var(--ha-font-size-l);
+        font-weight: var(--ha-font-weight-normal);
+        line-height: var(--ha-line-height-normal);
+        text-align: center;
+      }
 
-    .imported-cards {
-      --column-span: var(--column-count);
-      --row-span: 1;
-      order: 2;
-    }
+      .create-section {
+        display: block;
+        position: relative;
+        outline: none;
+        background: none;
+        cursor: pointer;
+        border-radius: var(
+          --ha-section-border-radius,
+          var(--ha-border-radius-xl)
+        );
+        border: 2px dashed var(--primary-color);
+        color: var(--primary-text-color);
+        order: 1;
+        height: calc(var(--row-height) + 2 * (var(--row-gap) + 2px));
+        padding: 8px;
+        box-sizing: border-box;
+        width: 100%;
+        --ha-ripple-color: var(--primary-color);
+        --ha-ripple-hover-opacity: 0.04;
+        --ha-ripple-pressed-opacity: 0.12;
+      }
 
-    .imported-card-header {
-      margin-top: 36px;
-      padding: 32px 0 16px 0;
-      border-top: 4px dotted var(--divider-color);
-    }
+      .create-section:focus {
+        border: 2px solid var(--primary-color);
+      }
 
-    .imported-card-header .title {
-      margin: 0;
-      color: var(--primary-text-color);
-      font-size: var(--ha-font-size-l);
-      font-weight: var(--ha-font-weight-normal);
-      line-height: var(--ha-line-height-normal);
-      --mdc-icon-size: 18px;
-      display: flex;
-      align-items: center;
-      gap: var(--ha-space-3);
-      margin-bottom: 8px;
-    }
-    .imported-card-header .subtitle {
-      margin: 0;
-      color: var(--secondary-text-color);
-      font-size: var(--ha-font-size-m);
-      font-weight: var(--ha-font-weight-normal);
-      line-height: var(--ha-line-height-condensed);
-    }
-  `;
+      .sortable-ghost {
+        border-radius: var(
+          --ha-section-border-radius,
+          var(--ha-border-radius-xl)
+        );
+      }
+
+      hui-view-header {
+        display: block;
+        padding-top: var(--row-gap);
+      }
+
+      hui-view-footer {
+        display: block;
+      }
+
+      .imported-cards {
+        --column-span: var(--column-count);
+        --row-span: 1;
+        order: 2;
+      }
+
+      .imported-card-header {
+        margin-top: 36px;
+        padding: 32px 0 16px 0;
+        border-top: 4px dotted var(--divider-color);
+      }
+
+      .imported-card-header .title {
+        margin: 0;
+        color: var(--primary-text-color);
+        font-size: var(--ha-font-size-l);
+        font-weight: var(--ha-font-weight-normal);
+        line-height: var(--ha-line-height-normal);
+        --mdc-icon-size: 18px;
+        display: flex;
+        align-items: center;
+        gap: var(--ha-space-3);
+        margin-bottom: 8px;
+      }
+      .imported-card-header .subtitle {
+        margin: 0;
+        color: var(--secondary-text-color);
+        font-size: var(--ha-font-size-m);
+        font-weight: var(--ha-font-weight-normal);
+        line-height: var(--ha-line-height-condensed);
+      }
+    `,
+  ];
 }
 
 declare global {

@@ -1,18 +1,21 @@
-import type { HomeAssistant } from "../../types";
-
 export const subscribePollingCollection = (
-  hass: HomeAssistant,
-  updateData: (hass: HomeAssistant) => void,
+  updateData: () => Promise<void> | void,
   interval: number
 ) => {
-  let timeout;
+  let timeout: number | undefined;
+  let cancelled = false;
   const fetchData = async () => {
     try {
-      await updateData(hass);
+      await updateData();
     } finally {
-      timeout = setTimeout(() => fetchData(), interval);
+      if (!cancelled) {
+        timeout = window.setTimeout(() => fetchData(), interval);
+      }
     }
   };
   fetchData();
-  return () => clearTimeout(timeout);
+  return () => {
+    cancelled = true;
+    clearTimeout(timeout);
+  };
 };

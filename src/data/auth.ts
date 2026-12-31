@@ -6,13 +6,15 @@ export interface AuthUrlSearchParams {
   client_id?: string;
   redirect_uri?: string;
   state?: string;
+  code_challenge?: string;
+  code_challenge_method?: string;
+  response_type?: string;
 }
 
 export interface AuthProvider {
   name: string;
   id: string;
   type: string;
-  users?: Record<string, string>;
 }
 
 export interface Credential {
@@ -41,9 +43,9 @@ export const autocompleteLoginFields = (schema: HaFormSchema[]) =>
   });
 
 export const getSignedPath = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   path: string
-): Promise<SignedPath> => hass.callWS({ type: "auth/sign_path", path });
+): Promise<SignedPath> => callWS({ type: "auth/sign_path", path });
 
 export const fetchAuthProviders = () =>
   fetch("/auth/providers", {
@@ -53,7 +55,10 @@ export const fetchAuthProviders = () =>
 export const createLoginFlow = (
   client_id: string | undefined,
   redirect_uri: string | undefined,
-  handler: (string | null)[]
+  handler: (string | null)[],
+  code_challenge?: string,
+  code_challenge_method?: string,
+  response_type?: string
 ) =>
   fetch("/auth/login_flow", {
     method: "POST",
@@ -62,6 +67,9 @@ export const createLoginFlow = (
       client_id,
       handler,
       redirect_uri,
+      code_challenge,
+      code_challenge_method,
+      response_type,
     }),
   });
 
@@ -87,13 +95,13 @@ export const redirectWithAuthCode = (
   // OAuth 2: 3.1.2 we need to retain query component of a redirect URI
   if (!url.includes("?")) {
     url += "?";
-  } else if (!url.endsWith("&")) {
+  } else if (!url.endsWith("?") && !url.endsWith("&")) {
     url += "&";
   }
 
   url += `code=${encodeURIComponent(authCode)}`;
 
-  if (oauth2State) {
+  if (oauth2State !== undefined) {
     url += `&state=${encodeURIComponent(oauth2State)}`;
   }
   if (storeToken) {
@@ -104,12 +112,12 @@ export const redirectWithAuthCode = (
 };
 
 export const createAuthForUser = async (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   userId: string,
   username: string,
   password: string
 ) =>
-  hass.callWS({
+  callWS({
     type: "config/auth_provider/homeassistant/create",
     user_id: userId,
     username,
@@ -117,44 +125,44 @@ export const createAuthForUser = async (
   });
 
 export const changePassword = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   current_password: string,
   new_password: string
 ) =>
-  hass.callWS({
+  callWS({
     type: "config/auth_provider/homeassistant/change_password",
     current_password,
     new_password,
   });
 
 export const adminChangePassword = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   userId: string,
   password: string
 ) =>
-  hass.callWS<undefined>({
+  callWS<undefined>({
     type: "config/auth_provider/homeassistant/admin_change_password",
     user_id: userId,
     password,
   });
 
 export const adminChangeUsername = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   userId: string,
   username: string
 ) =>
-  hass.callWS<undefined>({
+  callWS<undefined>({
     type: "config/auth_provider/homeassistant/admin_change_username",
     user_id: userId,
     username,
   });
 
 export const deleteAllRefreshTokens = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   token_type?: RefreshTokenType,
   delete_current_token?: boolean
 ) =>
-  hass.callWS({
+  callWS({
     type: "auth/delete_all_refresh_tokens",
     token_type,
     delete_current_token,

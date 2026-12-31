@@ -1,9 +1,8 @@
-import type { LitVirtualizer } from "@lit-labs/virtualizer";
 import type { RenderItemFunction } from "@lit-labs/virtualizer/virtualize";
-import { consume, type ContextType } from "@lit/context";
+import type { ContextType } from "@lit/context";
 import { mdiMagnify, mdiMinusBoxOutline, mdiPlus } from "@mdi/js";
 import Fuse from "fuse.js";
-import { css, html, LitElement, nothing } from "lit";
+import { css, html, LitElement, nothing, type PropertyValues } from "lit";
 import {
   customElement,
   eventOptions,
@@ -11,11 +10,26 @@ import {
   query,
   state,
 } from "lit/decorators";
+import { classMap } from "lit/directives/class-map";
+import { repeat } from "lit/directives/repeat";
 import memoizeOne from "memoize-one";
 import { tinykeys } from "tinykeys";
-import { fireEvent } from "../common/dom/fire_event";
+import { findSectionTitle } from "./list/find-section-title";
+import { initialOptionIndex } from "./list/initial-option-index";
+import {
+  activeOptionStatus,
+  searchResultsStatus,
+} from "./list/search-results-status";
+import { consume } from "../common/decorators/consume";
+import {
+  fireEvent,
+  type HASSDomCurrentTargetEvent,
+  type HASSDomEvent,
+} from "../common/dom/fire_event";
+import { ignoreRepeatedActivation } from "../common/keyboard/ignore-repeated-activation";
 import { caseInsensitiveStringCompare } from "../common/string/compare";
-import { localeContext, localizeContext } from "../data/context";
+import { debounce } from "../common/util/debounce";
+import { internationalizationContext } from "../data/context";
 import { ScrollableFadeMixin } from "../mixins/scrollable-fade-mixin";
 import {
   multiTermSortedSearch,
@@ -29,9 +43,21 @@ import "./chips/ha-filter-chip";
 import "./ha-combo-box-item";
 import "./ha-icon";
 import "./ha-icon-button";
+import "./ha-section-title";
 import "./ha-svg-icon";
 import "./input/ha-input-search";
 import type { HaInputSearch } from "./input/ha-input-search";
+import "./item/ha-list-item-base";
+import "./item/ha-list-item-option";
+import type { HaListItemOption } from "./item/ha-list-item-option";
+import type { HaListBase } from "./list/ha-list-base";
+import "./list/ha-list-selectable";
+import "./list/ha-list-selectable-virtualized";
+import type {
+  HaListVirtualized,
+  HaListVirtualizedItem,
+} from "./list/ha-list-virtualized";
+import type { HaListVisibilityChangedDetail } from "./list/types";
 
 export const DEFAULT_SEARCH_KEYS: FuseWeightedKey[] = [
   {
@@ -52,6 +78,7 @@ export interface PickerComboBoxItem {
   id: string;
   primary: string;
   secondary?: string;
+  disabled?: boolean;
   search_labels?: Record<string, string | null>;
   sorting_label?: string;
   icon_path?: string;
@@ -61,27 +88,44 @@ export interface PickerComboBoxItem {
 
 export interface PickerComboBoxIndexSelectedDetail {
   index: number;
+  item: PickerComboBoxItem;
   newTab?: boolean;
 }
+
+// Under this count the list is rendered without the virtualizer, so it can size the
+// popover to its content instead of filling a fixed height.
+const MAX_PLAIN_LIST_ITEMS = 12;
 
 export const NO_ITEMS_AVAILABLE_ID = "___no_items_available___";
 const PADDING_ID = "___padding___";
 
+/** A row of the virtualized list, wrapping an item or a section title. */
+interface PickerComboBoxRow extends HaListVirtualizedItem {
+  value: PickerComboBoxItem | string;
+}
+
 export const DEFAULT_ROW_RENDERER_CONTENT = (item: PickerComboBoxItem) =>
-  html` ${item.icon
-      ? html`<ha-icon slot="start" .icon=${item.icon}></ha-icon>`
-      : item.icon_path
-        ? html`<ha-svg-icon slot="start" .path=${item.icon_path}></ha-svg-icon>`
-        : nothing}
+  html` ${
+      item.icon
+        ? html`<ha-icon slot="start" .icon=${item.icon}></ha-icon>`
+        : item.icon_path
+          ? html`<ha-svg-icon
+              slot="start"
+              .path=${item.icon_path}
+            ></ha-svg-icon>`
+          : nothing
+    }
     <span slot="headline">${item.primary}</span>
-    ${item.secondary
-      ? html`<span slot="supporting-text">${item.secondary}</span>`
-      : nothing}`;
+    ${
+      item.secondary
+        ? html`<span slot="supporting-text">${item.secondary}</span>`
+        : nothing
+    }`;
 
 const DEFAULT_ROW_RENDERER: RenderItemFunction<PickerComboBoxItem> = (item) =>
-  html`<ha-combo-box-item type="button" compact>
-    ${DEFAULT_ROW_RENDERER_CONTENT(item)}
-  </ha-combo-box-item>`;
+  html`<ha-combo-box-item
+    >${DEFAULT_ROW_RENDERER_CONTENT(item)}</ha-combo-box-item
+  >`;
 
 export type PickerComboBoxSearchFn<T extends PickerComboBoxItem> = (
   search: string,
@@ -106,12 +150,19 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
 
   @property() public label?: string;
 
+  /** Accessible name for the search field and option list. */
+  @property({ attribute: "accessible-label" })
+  public accessibleLabel: string | null = null;
+
+  @property({ attribute: false })
+  public getOptionAnnouncementDetail?: (
+    item: PickerComboBoxItem
+  ) => string | undefined;
+
   @property() public value?: string;
 
   @property({ attribute: false })
   public searchKeys?: FuseWeightedKey[];
-
-  @state() private _listScrolled = false;
 
   @property({ attribute: false })
   public getItems!: (
@@ -128,6 +179,10 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
   @property({ attribute: false })
   public notFoundLabel?: string | ((search: string) => string);
 
+  /** Whether a row from `getItems` counts as a search result for screen readers, so a row offered for any search, like the quick bar's "Ask Assist", can be left out */
+  @property({ attribute: false })
+  public isSearchResult?: (item: PickerComboBoxItem) => boolean;
+
   @property({ attribute: "empty-label" })
   public emptyLabel?: string;
 
@@ -135,6 +190,14 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
   public searchFn?: PickerComboBoxSearchFn<PickerComboBoxItem>;
 
   @property({ reflect: true }) public mode: "popover" | "dialog" = "popover";
+
+  /**
+   * Whether the surface holding the list is done animating in. Defaults to
+   * true so direct embedders render immediately; ha-generic-picker sets it
+   * once its popover has opened, so the virtualizer never measures rows
+   * through the opening animation's scale.
+   */
+  @property({ type: Boolean }) public shown = true;
 
   /** Section filter buttons for the list, section headers needs to be defined in getItems as strings */
   @property({ attribute: false }) public sections?: (
@@ -145,31 +208,26 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     | "separator"
   )[];
 
-  @property({ attribute: false }) public sectionTitleFunction?: (listInfo: {
-    firstIndex: number;
-    lastIndex: number;
-    firstItem: PickerComboBoxItem | string;
-    secondItem: PickerComboBoxItem | string;
-    itemsCount: number;
-  }) => string | undefined;
-
   @property({ attribute: "selected-section" }) public selectedSection?: string;
 
   @property({ type: Boolean, reflect: true }) public clearable = false;
 
-  @query("lit-virtualizer") public virtualizerElement?: LitVirtualizer;
+  @property({ type: Boolean, attribute: "no-sort" }) public noSort = false;
+
+  @property({ attribute: "pin-block" })
+  public pinBlock?: "start" | "center" | "end" | "nearest";
+
+  @query(".list") private _list?: HaListBase;
 
   @query("ha-input-search") private _searchFieldElement?: HaInputSearch;
 
   @state()
-  @consume({ context: localizeContext, subscribe: true })
-  private localize!: ContextType<typeof localizeContext>;
-
-  @state()
-  @consume({ context: localeContext, subscribe: true })
-  private locale!: ContextType<typeof localeContext>;
+  @consume({ context: internationalizationContext, subscribe: true })
+  private i18n?: ContextType<typeof internationalizationContext>;
 
   @state() private _items: PickerComboBoxItem[] = [];
+
+  @state() private _plainList = false;
 
   @state() private _selectedSection?: string;
 
@@ -177,19 +235,33 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     if (this._searchFieldElement) {
       this._searchFieldElement.value = value;
     }
+    this._applySearch(value);
   }
 
   protected get scrollableElement(): HTMLElement | null {
-    return this.virtualizerElement as HTMLElement | null;
+    if (this._plainList) {
+      return this._list ?? null;
+    }
+    return (this._list as HaListVirtualized | undefined)?.scrollElement ?? null;
   }
 
   @state() private _sectionTitle?: string;
 
-  @state() private _valuePinned = true;
+  @state() private _status?: string;
 
   private _allItems: PickerComboBoxItem[] = [];
 
-  private _selectedItemIndex = -1;
+  // Rows from this index on are added by the combo box itself, like "Add custom
+  // item", and belong to no section.
+  private _sectionedItemsCount = 0;
+
+  // Rows the combo box offers for any search, like "Add custom item" and the
+  // additional items, are not search results.
+  private _actionItems = new WeakSet<PickerComboBoxItem>();
+
+  // The virtualized list renders its scroller a moment after it connects, so
+  // the scroll fades attach once it reports its first visible rows.
+  private _virtualScrollElement?: HTMLElement;
 
   static shadowRootOptions = {
     ...LitElement.shadowRootOptions,
@@ -202,78 +274,221 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
 
   protected firstUpdated() {
     this._registerKeyboardShortcuts();
+    // The virtualized list pins the selected row itself.
+    if (this._plainList) {
+      this._scrollToSelectedRow();
+    }
   }
 
-  public willUpdate() {
+  public willUpdate(changedProps: PropertyValues) {
     if (!this.hasUpdated) {
-      loadVirtualizer();
       this._selectedSection = this.selectedSection;
       this._allItems = this._getItems();
       this._items = this._allItems;
+      this._updateListMode();
+    }
+    // New rows make the last message out of date, so clear it at once. The new
+    // one is then read out even when its text is the same as before.
+    if (changedProps.has("_items")) {
+      this._status = undefined;
+    }
+  }
+
+  protected updated(changedProps: PropertyValues) {
+    super.updated(changedProps);
+    // Enter picks the top match while searching, so highlight it whenever the
+    // rows change: typing, a section chip, or refreshed items.
+    if (changedProps.has("_items") && this._search) {
+      this._highlightTopMatch();
+    }
+    if (changedProps.has("_items")) {
+      if (this._search) {
+        this._updateStatus();
+      } else {
+        this._updateStatus.cancel();
+      }
+    }
+  }
+
+  // Scroll before the surface animates in, so the list does not jump at the
+  // end of the animation. Wait a frame for the surface to be positioned.
+  private async _scrollToSelectedRow() {
+    await this._list?.updateComplete;
+    await new Promise(requestAnimationFrame);
+    if (!this._list || !this.value || this._search) {
+      return;
+    }
+    const row = this._list.items[this._getInitialSelectedIndex()];
+    const listRect = this._list.getBoundingClientRect();
+    if (!row || !listRect.height) {
+      return;
+    }
+    // The surface scales in, so convert the measured offset to unscaled pixels.
+    const scale = this._list.offsetHeight / listRect.height;
+    const rowRect = row.getBoundingClientRect();
+    // Center the row, like the virtualized list does.
+    this._list.scrollTop +=
+      (rowRect.top - listRect.top) * scale -
+      (this._list.clientHeight - row.offsetHeight) / 2;
+  }
+
+  // The list resets its active row when it takes new rows, so wait for that
+  // first. Skip if the search was cleared or a key already moved the cursor.
+  private async _highlightTopMatch() {
+    await this._list?.updateComplete;
+    if (this._search && this._list?.getActiveItemIndex() === -1) {
+      this._initializeSelectedIndex();
     }
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this._removeKeyboardShortcuts?.();
+    this._updateStatus.cancel();
+    this._status = undefined;
+  }
+
+  public refreshItems() {
+    this._allItems = this._getItems();
+    if (!this._search || this.sections?.length) {
+      this._items = this._allItems;
+    }
+    this._updateListMode();
+  }
+
+  // Filtering keeps the mode it opened with, only the full list decides it.
+  private _updateListMode() {
+    this._plainList =
+      !this.sections?.length && this._allItems.length <= MAX_PLAIN_LIST_ITEMS;
+    if (!this._plainList) {
+      loadVirtualizer();
+    }
   }
 
   protected render() {
     const searchLabel =
       this.label ??
       (this.allowCustomValue
-        ? (this.localize?.("ui.components.combo-box.search_or_custom") ??
+        ? (this.i18n?.localize?.("ui.components.combo-box.search_or_custom") ??
           "Search | Add custom value")
-        : (this.localize?.("ui.common.search") ?? "Search"));
+        : (this.i18n?.localize?.("ui.common.search") ?? "Search"));
 
     return html`<ha-input-search
         appearance="outlined"
         .placeholder=${searchLabel}
+        .accessibleLabel=${this._listLabel}
         @blur=${this._resetSelectedItem}
         @input=${this._filterChanged}
       >
       </ha-input-search>
       ${this._renderSectionButtons()}
-      ${this.sections?.length
-        ? html`
-            <div class="section-title-wrapper">
-              <div
-                class="section-title ${!this._selectedSection &&
-                this._sectionTitle
-                  ? "show"
-                  : ""}"
-              >
-                ${this._sectionTitle}
+      ${
+        this.sections?.length
+          ? html`
+              <div class="section-title-wrapper">
+                <ha-section-title
+                  class=${classMap({
+                    "section-title": true,
+                    show: !this._selectedSection && !!this._sectionTitle,
+                  })}
+                >
+                  ${this._sectionTitle}
+                </ha-section-title>
               </div>
-            </div>
-          `
-        : nothing}
-      <div class="virtualizer-wrapper">
-        <lit-virtualizer
-          .keyFunction=${this._keyFunction}
-          tabindex="0"
-          scroller
-          .items=${this._items}
-          .renderItem=${this._renderItem}
-          style="min-height: 36px;"
-          class=${this._listScrolled ? "scrolled" : ""}
-          .layout=${this.value && this._valuePinned
-            ? {
-                pin: {
-                  index: this._getInitialSelectedIndex(),
-                  block: "center",
-                },
-              }
-            : undefined}
-          @unpinned=${this._handleUnpinned}
-          @scroll=${this._onScrollList}
-          @focus=${this._focusList}
-          @blur=${this._resetSelectedItem}
-          @visibilityChanged=${this._visibilityChanged}
-        >
-        </lit-virtualizer>
+            `
+          : nothing
+      }
+      <div
+        class=${classMap({
+          "list-wrapper": true,
+          virtualized: !this._plainList,
+        })}
+      >
+        ${this._plainList ? this._renderPlainList() : this._renderVirtualList()}
         ${this.renderScrollableFades()}
+      </div>
+      <div class="visually-hidden" role="status">
+        ${this._status ?? nothing}
       </div>`;
+  }
+
+  private get _listLabel() {
+    return (
+      this.accessibleLabel ||
+      this.label ||
+      this.i18n?.localize?.("ui.common.search") ||
+      "Search"
+    );
+  }
+
+  // DOM focus stays in the search field, so screen readers hear nothing when
+  // the list changes. Announce how many items match instead, once typing
+  // pauses, so the count doesn't compete with each typed character.
+  private _updateStatus = debounce(() => {
+    this._status = searchResultsStatus(
+      this._search,
+      this._items,
+      (item) =>
+        this._isOption(item) &&
+        !this._actionItems.has(item) &&
+        (this.isSearchResult?.(item) ?? true),
+      this.i18n?.localize,
+      this.notFoundLabel
+    );
+  }, 500);
+
+  private _renderPlainList() {
+    return html`
+      <ha-list-selectable
+        aria-label=${this._listLabel}
+        class=${classMap({
+          list: true,
+          "plain-list": true,
+          scrolled: this._contentScrolled,
+        })}
+        virtual-focus
+        controlled
+        tabindex="0"
+        @mousedown=${this._preventBlur}
+        @focus=${this._focusList}
+        @blur=${this._resetSelectedItem}
+      >
+        ${repeat(this._items, this._keyFunction, this._renderPlainRow)}
+      </ha-list-selectable>
+    `;
+  }
+
+  private _renderVirtualList() {
+    // The virtualizer measures its rows, so it must not do it through the scale
+    // the surface animates in with.
+    if (!this.shown) {
+      return nothing;
+    }
+    return html`
+      <ha-list-selectable-virtualized
+        aria-label=${this._listLabel}
+        class=${classMap({
+          list: true,
+          scrolled: this._contentScrolled,
+          "with-sections": !!this.sections?.length,
+        })}
+        virtual-focus
+        controlled
+        tabindex="0"
+        .rows=${this._getRows(this._items)}
+        .rowRenderer=${this._getVirtualRowRenderer(
+          this.rowRenderer,
+          this.value
+        )}
+        .pinIndex=${this.value ? this._getInitialSelectedIndex() : undefined}
+        .pinBlock=${this.pinBlock ?? "center"}
+        @mousedown=${this._preventBlur}
+        @focus=${this._focusList}
+        @blur=${this._resetSelectedItem}
+        @ha-list-visibility-changed=${this._visibilityChanged}
+      >
+      </ha-list-selectable-virtualized>
+    `;
   }
 
   private _renderSectionButtons() {
@@ -292,6 +507,12 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
                 .section-id=${section.id}
                 .selected=${this._selectedSection === section.id}
                 .label=${section.label}
+                aria-label=${
+                  this.i18n?.localize?.(
+                    "ui.components.combo-box.filter_by_section",
+                    { section: section.label }
+                  ) || section.label
+                }
               >
               </ha-filter-chip>`
         )}
@@ -300,36 +521,46 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
   }
 
   @eventOptions({ passive: true })
-  private _visibilityChanged(ev) {
-    if (
-      this.virtualizerElement &&
-      this.sectionTitleFunction &&
-      this.sections?.length
-    ) {
-      const firstItem = this.virtualizerElement.items[ev.first];
-      const secondItem = this.virtualizerElement.items[ev.first + 1];
-      this._sectionTitle = this.sectionTitleFunction({
-        firstIndex: ev.first,
-        lastIndex: ev.last,
-        firstItem: firstItem as PickerComboBoxItem,
-        secondItem: secondItem as PickerComboBoxItem,
-        itemsCount: this.virtualizerElement.items.length,
-      });
+  private _visibilityChanged(ev: HASSDomEvent<HaListVisibilityChangedDetail>) {
+    const scrollElement = (this._list as HaListVirtualized | undefined)
+      ?.scrollElement;
+    if (scrollElement !== this._virtualScrollElement) {
+      this._virtualScrollElement = scrollElement;
+      this.requestUpdate();
+    }
+    if (this.sections?.length) {
+      const { first } = ev.detail;
+      this._sectionTitle =
+        !this._selectedSection && first < this._sectionedItemsCount
+          ? findSectionTitle(this._items, first)
+          : undefined;
     }
   }
 
-  @eventOptions({ passive: true })
-  private _handleUnpinned() {
-    this._valuePinned = false;
-  }
+  private _getAdditionalItems = (searchString?: string) => {
+    const items = this.getAdditionalItems?.(searchString) || [];
+    items.forEach((item) => this._actionItems.add(item));
+    return items;
+  };
 
-  private _getAdditionalItems = (searchString?: string) =>
-    this.getAdditionalItems?.(searchString) || [];
+  private _getCustomValueItem(search: string): PickerComboBoxItem {
+    const item = {
+      id: search,
+      primary:
+        this.customValueLabel ??
+        this.i18n?.localize?.("ui.components.combo-box.add_custom_item") ??
+        "Add custom item",
+      secondary: `"${search}"`,
+      icon_path: mdiPlus,
+    };
+    this._actionItems.add(item);
+    return item;
+  }
 
   private _getItems = () => {
     let items = [...(this.getItems(this._search, this._selectedSection) || [])];
 
-    if (!this.sections?.length) {
+    if (!this.sections?.length && !this.noSort) {
       items = items.sort((entityA, entityB) => {
         const sortLabelA =
           typeof entityA === "string" ? entityA : entityA.sorting_label;
@@ -351,12 +582,14 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
         return caseInsensitiveStringCompare(
           sortLabelA,
           sortLabelB,
-          this.locale?.language ?? navigator.language
+          this.i18n?.locale?.language ?? navigator.language
         );
       });
     }
 
-    if (!items.length && !this.allowCustomValue) {
+    this._sectionedItemsCount = items.length;
+
+    if (!items.length && (!this.allowCustomValue || this.emptyLabel)) {
       items.push({ id: NO_ITEMS_AVAILABLE_ID, primary: "" });
     }
 
@@ -364,15 +597,7 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     items.push(...additionalItems);
 
     if (this.allowCustomValue && this._search) {
-      items.push({
-        id: this._search,
-        primary:
-          this.customValueLabel ??
-          this.localize?.("ui.components.combo-box.add_custom_item") ??
-          "Add custom item",
-        secondary: `"${this._search}"`,
-        icon_path: mdiPlus,
-      });
+      items.push(this._getCustomValueItem(this._search));
     }
 
     if (this.mode === "dialog") {
@@ -382,72 +607,117 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     return items;
   };
 
-  private _renderItem = (item: PickerComboBoxItem, index: number) => {
-    if (!item) {
-      return nothing;
+  private _isOption = (
+    item: PickerComboBoxItem | string | undefined
+  ): item is PickerComboBoxItem =>
+    !!item &&
+    typeof item !== "string" &&
+    item.id !== NO_ITEMS_AVAILABLE_ID &&
+    item.id !== PADDING_ID;
+
+  // Rows mirror the items one to one, so a list index is an item index.
+  private _getRows = memoizeOne(
+    (items: (PickerComboBoxItem | string)[]): PickerComboBoxRow[] =>
+      items.map((item) =>
+        typeof item === "string"
+          ? { id: `___title___${item}`, value: item }
+          : {
+              id: item.id,
+              interactive: this._isOption(item),
+              disabled: item.disabled,
+              value: item,
+            }
+      )
+  );
+
+  // The virtualized list only renders its rows again when the renderer
+  // changes, so it gets a new one when what the rows show changes.
+  private _getVirtualRowRenderer = memoizeOne(
+    (_rowRenderer?: RenderItemFunction<PickerComboBoxItem>, _value?: string) =>
+      (row: HaListVirtualizedItem, index: number) =>
+        this._renderRow((row as PickerComboBoxRow).value, index)
+  );
+
+  // The plain list only tracks list items, so placeholder rows are wrapped in
+  // one to keep list indexes equal to item indexes.
+  private _renderPlainRow = (item: PickerComboBoxItem, index: number) =>
+    this._isOption(item)
+      ? this._renderRow(item, index)
+      : html`<ha-list-item-base role="presentation" class="static-row">
+          <div slot="content">${this._renderRow(item, index)}</div>
+        </ha-list-item-base>`;
+
+  private _renderRow(item: PickerComboBoxItem | string, index: number) {
+    if (typeof item === "string") {
+      return html`<ha-section-title>${item}</ha-section-title>`;
     }
     if (item.id === PADDING_ID) {
-      return html`<div class="bottom-padding"></div>`;
+      return html`<div
+        style="height: max(var(--safe-area-inset-bottom, 0px), var(--ha-space-8));"
+      ></div>`;
     }
     if (item.id === NO_ITEMS_AVAILABLE_ID) {
       return html`
-        <div class="combo-box-row">
-          <ha-combo-box-item type="text" compact>
-            <ha-svg-icon
-              slot="start"
-              .path=${this._search ? mdiMagnify : mdiMinusBoxOutline}
-            ></ha-svg-icon>
-            <span slot="headline"
-              >${this._search
+        <ha-combo-box-item>
+          <ha-svg-icon
+            slot="start"
+            .path=${this._search ? mdiMagnify : mdiMinusBoxOutline}
+          ></ha-svg-icon>
+          <span slot="headline"
+            >${
+              this._search
                 ? typeof this.notFoundLabel === "function"
                   ? this.notFoundLabel(this._search)
                   : this.notFoundLabel ||
-                    this.localize?.("ui.components.combo-box.no_match") ||
+                    this.i18n?.localize?.("ui.components.combo-box.no_match") ||
                     "No matching items found"
                 : this.emptyLabel ||
-                  this.localize?.("ui.components.combo-box.no_items") ||
-                  "No items available"}</span
-            >
-          </ha-combo-box-item>
-        </div>
+                  this.i18n?.localize?.("ui.components.combo-box.no_items") ||
+                  "No items available"
+            }</span
+          >
+        </ha-combo-box-item>
       `;
-    }
-    if (typeof item === "string") {
-      return html`<div class="title">${item}</div>`;
     }
 
     const renderer = this.rowRenderer || DEFAULT_ROW_RENDERER;
-    return html`<div
-      id=${`list-item-${index}`}
-      class="combo-box-row ${this.value === item.id ? "current-value" : ""}"
+    return html`<ha-list-item-option
       .value=${item.id}
-      .index=${index}
+      .selected=${this.value === item.id}
+      .disabled=${!!item.disabled}
       @click=${this._valueSelected}
     >
-      ${renderer(item, index)}
-    </div>`;
-  };
-
-  @eventOptions({ passive: true })
-  private _onScrollList(ev) {
-    const top = ev.target.scrollTop ?? 0;
-    this._listScrolled = top > 0;
+      <div slot="content">${renderer(item, index)}</div>
+    </ha-list-item-option>`;
   }
 
-  private _valueSelected = (ev: MouseEvent) => {
+  private _valueSelected = (
+    ev: MouseEvent & HASSDomCurrentTargetEvent<HaListItemOption>
+  ) => {
     ev.stopPropagation();
-    const value = (ev.currentTarget as any).value as string;
-    const index = Number((ev.currentTarget as any).index);
-    const newValue = value?.trim();
-    const newTab = ev.ctrlKey || ev.metaKey;
-
-    this._fireSelectedEvents(newValue, index, newTab);
+    const { disabled, value } = ev.currentTarget;
+    if (disabled) {
+      return;
+    }
+    const index = this._items.findIndex(
+      (item) => this._isOption(item) && item.id === value
+    );
+    if (index === -1) {
+      return;
+    }
+    this._fireSelectedEvents(index, ev.ctrlKey || ev.metaKey);
   };
 
-  private _fireSelectedEvents(value: string, index: number, newTab = false) {
-    fireEvent(this, "value-changed", { value });
-    fireEvent(this, "index-selected", { index, newTab });
+  private _fireSelectedEvents(index: number, newTab = false) {
+    const item = this._items[index];
+    fireEvent(this, "value-changed", { value: item.id });
+    fireEvent(this, "index-selected", { index, item, newTab });
   }
+
+  // Fuse indexes every row as text when the first one is a section title
+  private _searchableItems = memoizeOne((items: PickerComboBoxItem[]) =>
+    items.filter((item) => typeof item !== "string")
+  );
 
   private _fuseIndex = memoizeOne(
     (states: PickerComboBoxItem[], searchKeys?: FuseWeightedKey[]) =>
@@ -456,7 +726,11 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
 
   private _filterChanged = (ev: InputEvent) => {
     const textfield = ev.target as HaInputSearch;
-    const searchString = (textfield.value ?? "").trim();
+    this._applySearch(textfield.value ?? "");
+  };
+
+  private _applySearch(value: string) {
+    const searchString = value.trim();
     this._search = searchString;
 
     if (this.sections?.length) {
@@ -464,15 +738,16 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     } else {
       if (!searchString) {
         this._items = this._allItems;
+        this._resetSelectedItem();
         return;
       }
 
-      const index = this._fuseIndex(this._allItems, this.searchKeys);
+      const searchableItems = this._searchableItems(this._allItems);
+      const index = this._fuseIndex(searchableItems, this.searchKeys);
 
       let filteredItems = multiTermSortedSearch<PickerComboBoxItem>(
-        this._allItems,
+        searchableItems,
         searchString,
-        this.searchKeys || DEFAULT_SEARCH_KEYS,
         (item) => item.id,
         index
       );
@@ -493,24 +768,18 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
       }
 
       if (this.allowCustomValue && searchString) {
-        filteredItems.push({
-          id: searchString,
-          primary:
-            this.customValueLabel ??
-            this.localize?.("ui.components.combo-box.add_custom_item") ??
-            "Add custom item",
-          secondary: `"${searchString}"`,
-          icon_path: mdiPlus,
-        });
+        filteredItems.push(this._getCustomValueItem(searchString));
       }
 
       this._items = filteredItems;
     }
 
-    this._selectedItemIndex = -1;
-    this._valuePinned = true;
-  };
+    this._resetSelectedItem();
+    this._resetListScroll();
+  }
 
+  // Keep focus in the search field, so a focus change doesn't scroll the
+  // list to the active row and make the click miss.
   private _preventBlur(ev: Event) {
     ev.preventDefault();
   }
@@ -532,178 +801,154 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
     this._items = this._getItems();
 
     // Reset scroll position when filter changes
-    this.virtualizerElement?.element(0)?.scrollIntoView();
+    this._resetListScroll();
   }
 
   private _registerKeyboardShortcuts() {
-    this._removeKeyboardShortcuts = tinykeys(this, {
-      ArrowUp: this._selectPreviousItem,
-      ArrowDown: this._selectNextItem,
-      Home: this._selectFirstItem,
-      End: this._selectLastItem,
-      Enter: this._pickSelectedItem,
-      "$mod+Enter": this._pickSelectedItemNewTab,
-    });
+    this._removeKeyboardShortcuts = tinykeys(
+      this,
+      {
+        ArrowUp: this._selectPreviousItem,
+        ArrowDown: this._selectNextItem,
+        Home: this._selectFirstItem,
+        End: this._selectLastItem,
+        PageUp: this._selectPreviousPage,
+        PageDown: this._selectNextPage,
+        Enter: this._pickSelectedItem,
+        "$mod+Enter": this._pickSelectedItemNewTab,
+      },
+      // Held arrow keys keep moving, like in lists.
+      { ignore: ignoreRepeatedActivation }
+    );
+  }
+
+  private _resetListScroll() {
+    if (this._plainList) {
+      this._list?.scrollTo({ top: 0 });
+      return;
+    }
+    (this._list as HaListVirtualized | undefined)?.scrollToIndex(0);
   }
 
   private _focusList() {
-    if (this._selectedItemIndex === -1) {
-      this._initializeSelectedIndex();
+    if (
+      this._list?.getActiveItemIndex() === -1 &&
+      this._initializeSelectedIndex()
+    ) {
+      this._announceActiveItem();
     }
+  }
+
+  // The native input is inside wa-input's shadow root. Virtualized options
+  // are in the list's shadow root, outside the input's ARIA reference scope.
+  // Announce the active row here for both list modes.
+  private _announceActiveItem() {
+    const status = activeOptionStatus(
+      this._items,
+      this._list?.getActiveItemIndex() ?? -1,
+      (item) => this._isOption(item) && !item.disabled,
+      this.value,
+      this.i18n?.localize,
+      this.getOptionAnnouncementDetail
+    );
+    // Keep the pending or current result count when there is no option to announce.
+    if (status === undefined) {
+      return;
+    }
+    this._updateStatus.cancel();
+    this._status = status;
   }
 
   /**
    * Initialize keyboard selection to the currently selected value,
-   * or fall back to the first item when searching (skipping section titles).
+   * or fall back to the first item when searching.
+   * Returns whether a row was made active.
    */
-  private _initializeSelectedIndex(): void {
-    if (!this.virtualizerElement?.items?.length) {
-      return;
+  private _initializeSelectedIndex(direction?: "next" | "previous"): boolean {
+    if (!this._list || !this._items.length) {
+      return false;
     }
-    const initialIndex = this._getInitialSelectedIndex();
-    // Only initialize to first item if searching, otherwise require a selected value
-    if (initialIndex === 0 && !this._search) {
-      return;
+    const index = initialOptionIndex(
+      this._items,
+      (item) => this._isOption(item) && !item.disabled,
+      !direction && this._search ? undefined : this.value,
+      direction ?? "next"
+    );
+    const item = this._items[index];
+    // Without a navigation key, only highlight a selected value or search match.
+    if (
+      index === -1 ||
+      (!direction &&
+        !this._search &&
+        (!this._isOption(item) || item.id !== this.value))
+    ) {
+      return false;
     }
-    let index = initialIndex;
-    // Skip section titles (strings)
-    if (typeof this.virtualizerElement.items[index] === "string") {
-      index += 1;
-    }
-    // Bounds check: ensure index is valid after skipping section title
-    if (index >= this.virtualizerElement.items.length) {
-      return;
-    }
-    this._selectedItemIndex = index;
-    this._scrollToSelectedItem();
+    // Scroll the selected, first or last enabled option into view.
+    this._list.setActiveItemIndex(index, true);
+    return this._list.getActiveItemIndex() !== -1;
   }
 
-  private _selectNextItem = (ev?: KeyboardEvent) => {
-    ev?.stopPropagation();
-    ev?.preventDefault();
-    if (!this.virtualizerElement) {
+  private _selectNextItem = (ev: KeyboardEvent) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    if (!this._list) {
       return;
     }
 
     this._searchFieldElement?.focus();
 
-    const items = this.virtualizerElement.items as PickerComboBoxItem[];
-
-    const maxItems = items.length - 1;
-
-    if (maxItems === -1) {
-      this._resetSelectedItem();
-      return;
-    }
-
     // If no item is selected yet, start from the currently selected value
-    if (this._selectedItemIndex === -1) {
-      this._initializeSelectedIndex();
-      if (this._selectedItemIndex !== -1) {
-        return;
-      }
-    }
-
-    const nextIndex =
-      maxItems === this._selectedItemIndex
-        ? this._selectedItemIndex
-        : this._selectedItemIndex + 1;
-
-    if (!items[nextIndex]) {
+    if (
+      this._list.getActiveItemIndex() === -1 &&
+      this._initializeSelectedIndex("next")
+    ) {
+      this._announceActiveItem();
       return;
     }
 
-    if (typeof items[nextIndex] === "string") {
-      // Skip titles, padding and empty search
-      if (nextIndex === maxItems) {
-        return;
-      }
-      this._selectedItemIndex = nextIndex + 1;
-    } else {
-      this._selectedItemIndex = nextIndex;
-    }
-
-    this._scrollToSelectedItem();
+    this._list.moveActiveItem("next");
+    this._announceActiveItem();
   };
 
   private _selectPreviousItem = (ev: KeyboardEvent) => {
     ev.stopPropagation();
     ev.preventDefault();
-    if (!this.virtualizerElement) {
+    if (
+      this._list?.getActiveItemIndex() === -1 &&
+      this._initializeSelectedIndex("previous")
+    ) {
+      this._announceActiveItem();
       return;
     }
-
-    if (this._selectedItemIndex > 0) {
-      const nextIndex = this._selectedItemIndex - 1;
-
-      const items = this.virtualizerElement.items as PickerComboBoxItem[];
-
-      if (!items[nextIndex]) {
-        return;
-      }
-
-      if (typeof items[nextIndex] === "string") {
-        // Skip titles, padding and empty search
-        if (nextIndex === 0) {
-          return;
-        }
-        this._selectedItemIndex = nextIndex - 1;
-      } else {
-        this._selectedItemIndex = nextIndex;
-      }
-
-      this._scrollToSelectedItem();
-    }
+    this._list?.moveActiveItem("previous");
+    this._announceActiveItem();
   };
 
   private _selectFirstItem = (ev: KeyboardEvent) => {
     ev.stopPropagation();
-    if (!this.virtualizerElement || !this.virtualizerElement.items.length) {
-      return;
-    }
-
-    const nextIndex = 0;
-
-    if (typeof this.virtualizerElement.items[nextIndex] === "string") {
-      this._selectedItemIndex = nextIndex + 1;
-    } else {
-      this._selectedItemIndex = nextIndex;
-    }
-
-    this._scrollToSelectedItem();
+    this._list?.moveActiveItem("first");
+    this._announceActiveItem();
   };
 
   private _selectLastItem = (ev: KeyboardEvent) => {
     ev.stopPropagation();
-    if (!this.virtualizerElement || !this.virtualizerElement.items.length) {
-      return;
-    }
-
-    const nextIndex = this.virtualizerElement.items.length - 1;
-
-    if (typeof this.virtualizerElement.items[nextIndex] === "string") {
-      this._selectedItemIndex = nextIndex - 1;
-    } else {
-      this._selectedItemIndex = nextIndex;
-    }
-
-    this._scrollToSelectedItem();
+    this._list?.moveActiveItem("last");
+    this._announceActiveItem();
   };
 
-  private _scrollToSelectedItem = () => {
-    this.virtualizerElement
-      ?.querySelector(".selected")
-      ?.classList.remove("selected");
+  private _selectNextPage = (ev: KeyboardEvent) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    this._list?.moveActiveItem("next-page");
+    this._announceActiveItem();
+  };
 
-    this.virtualizerElement
-      ?.element(this._selectedItemIndex)
-      ?.scrollIntoView({ block: "nearest" });
-
-    requestAnimationFrame(() => {
-      this.virtualizerElement
-        ?.querySelector(`#list-item-${this._selectedItemIndex}`)
-        ?.classList.add("selected");
-    });
+  private _selectPreviousPage = (ev: KeyboardEvent) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    this._list?.moveActiveItem("previous-page");
+    this._announceActiveItem();
   };
 
   private _pickSelectedItem = (ev: KeyboardEvent) => {
@@ -716,56 +961,50 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
 
   private _pickItem = (ev: KeyboardEvent, newTab: boolean) => {
     ev.stopPropagation();
-    if (
-      this.virtualizerElement?.items?.length !== undefined &&
-      this.virtualizerElement.items.length < 4 && // it still can have a section title and a padding item
-      this.virtualizerElement.items.filter((item) => typeof item !== "string")
-        .length === 1
-    ) {
-      (
-        this.virtualizerElement?.items as (PickerComboBoxItem | string)[]
-      ).forEach((item, index) => {
-        if (typeof item !== "string") {
-          this._fireSelectedEvents(item.id, index, newTab);
-        }
-      });
+    const options = this._items.filter(this._isOption);
+    if (options.length === 1) {
+      if (!options[0].disabled) {
+        this._fireSelectedEvents(this._items.indexOf(options[0]), newTab);
+      }
       return;
     }
 
-    if (this._selectedItemIndex === -1) {
-      this._initializeSelectedIndex();
-      if (this._selectedItemIndex === -1) {
-        return;
-      }
+    if (!this._list) {
+      return;
+    }
+
+    if (
+      this._list.getActiveItemIndex() === -1 &&
+      !this._initializeSelectedIndex()
+    ) {
+      return;
     }
 
     // if filter button is focused
     ev.preventDefault();
 
-    const item = this.virtualizerElement?.items[
-      this._selectedItemIndex
-    ] as PickerComboBoxItem;
-    if (item) {
-      this._fireSelectedEvents(item.id, this._selectedItemIndex, newTab);
+    const index = this._list.getActiveItemIndex();
+    const item = this._items[index];
+    if (this._isOption(item) && !item.disabled) {
+      this._fireSelectedEvents(index, newTab);
     }
   };
 
   private _resetSelectedItem() {
-    this.virtualizerElement
-      ?.querySelector(".selected")
-      ?.classList.remove("selected");
-    this._selectedItemIndex = -1;
+    this._list?.clearActiveItem();
+    // So the same row is read out again when navigation starts over.
+    this._status = undefined;
   }
 
   private _keyFunction = (item: PickerComboBoxItem | string) =>
     typeof item === "string" ? item : item?.id;
 
   private _getInitialSelectedIndex() {
-    if (!this.virtualizerElement || this._search || !this.value) {
+    if (this._search || !this.value) {
       return 0;
     }
 
-    const index = this.virtualizerElement.items.findIndex(
+    const index = this._items.findIndex(
       (item) =>
         typeof item !== "string" &&
         (item as PickerComboBoxItem).id === this.value
@@ -788,6 +1027,8 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
           flex-direction: column;
           padding-top: var(--ha-space-4);
           flex: 1;
+          min-height: 0;
+          --ha-section-title-padding: var(--ha-space-1) var(--ha-space-4);
         }
 
         :host([clearable]) {
@@ -798,92 +1039,92 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
         }
 
         ha-input-search {
-          padding: 0 var(--ha-space-3);
+          padding: 0 var(--ha-space-3) var(--ha-space-3);
         }
 
         :host([mode="dialog"]) ha-input-search {
-          padding: 0 var(--ha-space-4);
+          padding: 0 var(--ha-space-4) var(--ha-space-3);
         }
 
-        ha-combo-box-item {
-          width: 100%;
-        }
-
-        ha-combo-box-item.selected {
-          background-color: var(--ha-color-fill-neutral-quiet-hover);
-        }
-
-        @media (prefers-color-scheme: dark) {
-          ha-combo-box-item.selected {
-            background-color: var(--ha-color-fill-neutral-normal-hover);
-          }
-        }
-
-        .virtualizer-wrapper {
+        .list-wrapper {
           position: relative;
-          flex: 1;
+          flex: 0 1 auto;
           display: flex;
           flex-direction: column;
           min-height: 0;
         }
 
-        lit-virtualizer {
+        /* The virtualizer is size contained, so it fills a height rather than
+           providing one. Asking for the whole viewport leaves the popover to cap it. */
+        .list-wrapper.virtualized {
+          flex: 1 1 100vh;
+        }
+
+        /* A sheet has its own height, so the list fills it instead of sizing it. */
+        :host([mode="dialog"]) .list-wrapper {
           flex: 1;
         }
 
-        lit-virtualizer:focus-visible {
-          outline: none;
-        }
-
-        lit-virtualizer.scrolled {
-          border-top: 1px solid var(--ha-color-border-neutral-quiet);
-        }
-
-        .bottom-padding {
-          height: max(var(--safe-area-inset-bottom, 0px), var(--ha-space-8));
-          width: 100%;
-        }
-
-        .empty {
-          text-align: center;
-        }
-
-        .combo-box-row {
-          display: flex;
-          width: 100%;
-          align-items: center;
-          box-sizing: border-box;
-          min-height: 36px;
-        }
-        .combo-box-row.current-value {
-          background-color: var(--ha-color-fill-primary-quiet-resting);
-        }
-
-        .combo-box-row.selected {
-          background-color: var(--ha-color-fill-neutral-quiet-hover);
+        .list {
+          flex: 1;
+          min-height: 0;
+          --ha-row-item-padding-block: 0;
+          --ha-row-item-padding-inline: 0;
+          --ha-row-item-gap: 0;
+          --ha-row-item-min-height: 36px;
+          --ha-list-item-focus-radius: 0;
+          --ha-list-item-selected-background: var(
+            --ha-color-fill-primary-quiet-resting
+          );
+          --ha-list-item-active-background: var(
+            --ha-color-fill-neutral-quiet-hover
+          );
         }
 
         @media (prefers-color-scheme: dark) {
-          .combo-box-row.selected {
-            background-color: var(--ha-color-fill-neutral-normal-hover);
+          .list {
+            --ha-list-item-active-background: var(
+              --ha-color-fill-neutral-normal-hover
+            );
           }
+        }
+
+        .plain-list {
+          overflow: auto;
+        }
+
+        .list.with-sections {
+          --ha-list-scroll-padding-block-start: calc(var(--ha-space-8) + 1px);
+        }
+
+        .list:focus-visible {
+          outline: none;
+        }
+
+        .static-row {
+          --ha-row-item-min-height: 0;
+        }
+
+        .scrolled {
+          border-top: 1px solid var(--ha-color-border-neutral-quiet);
         }
 
         .sections {
           display: flex;
+          flex-shrink: 0;
           flex-wrap: nowrap;
           gap: var(--ha-space-2);
-          padding: var(--ha-space-3) var(--ha-space-3);
+          padding: 0 var(--ha-space-3) var(--ha-space-3);
           overflow: auto;
         }
 
         :host([mode="dialog"]) .sections {
-          padding: var(--ha-space-3) var(--ha-space-4);
+          padding: 0 var(--ha-space-4) var(--ha-space-3);
         }
 
         .sections ha-filter-chip {
           flex-shrink: 0;
-          --md-filter-chip-selected-container-color: var(
+          --ha-filter-chip-selected-container-color: var(
             --ha-color-fill-primary-normal-hover
           );
           color: var(--primary-color);
@@ -893,30 +1134,6 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
           height: var(--ha-space-8);
           width: 0;
           border: 1px solid var(--ha-color-border-neutral-quiet);
-        }
-
-        .section-title,
-        .title {
-          box-sizing: border-box;
-          background-color: var(--ha-color-fill-neutral-quiet-resting);
-          padding: var(--ha-space-1) var(--ha-space-4);
-          font-weight: var(--ha-font-weight-bold);
-          color: var(--secondary-text-color);
-          min-height: var(--ha-space-6);
-          display: flex;
-          align-items: center;
-        }
-
-        .title {
-          width: 100%;
-        }
-
-        :host([mode="dialog"]) .title {
-          padding: var(--ha-space-1) var(--ha-space-4);
-        }
-
-        :host([mode="dialog"]) ha-input-search {
-          padding: 0 var(--ha-space-4);
         }
 
         .section-title-wrapper {
@@ -942,6 +1159,17 @@ export class HaPickerComboBox extends ScrollableFadeMixin(LitElement) {
           flex-direction: column;
           align-items: center;
           padding: var(--ha-space-3);
+        }
+
+        .visually-hidden {
+          position: absolute;
+          overflow: hidden;
+          clip: rect(0 0 0 0);
+          height: 1px;
+          width: 1px;
+          margin: -1px;
+          padding: 0;
+          border: 0;
         }
       `,
     ];

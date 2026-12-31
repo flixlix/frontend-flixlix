@@ -1,6 +1,6 @@
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 import type { HomeAssistant } from "../types";
 import { UNAVAILABLE } from "./entity/entity";
@@ -15,14 +15,13 @@ export type VacuumEntityState =
   | "returning"
   | "error";
 
-export const enum VacuumEntityFeature {
+export enum VacuumEntityFeature {
   TURN_ON = 1,
   TURN_OFF = 2,
   PAUSE = 4,
   STOP = 8,
   RETURN_HOME = 16,
   FAN_SPEED = 32,
-  BATTERY = 64,
   STATUS = 128,
   SEND_COMMAND = 256,
   LOCATE = 512,
@@ -33,13 +32,13 @@ export const enum VacuumEntityFeature {
   CLEAN_AREA = 16384,
 }
 
-interface VacuumEntityAttributes extends HassEntityAttributeBase {
-  battery_level?: number;
-  fan_speed?: any;
+interface VacuumEntityAttributes extends HassEntityStateAttributeBase {
+  fan_speed?: string;
+  fan_speed_list?: string[];
   [key: string]: any;
 }
 
-export interface VacuumEntity extends HassEntityBase {
+export interface VacuumEntity extends HassEntityStateBase {
   attributes: VacuumEntityAttributes;
 }
 
@@ -68,14 +67,14 @@ export function canReturnHome(stateObj: VacuumEntity): boolean {
 export interface Segment {
   id: string;
   name: string;
-  group?: string;
+  group: string | null;
 }
 
 export const getVacuumSegments = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   entity_id: string
 ): Promise<{ segments: Segment[] }> =>
-  hass.callWS({
+  callWS({
     type: "vacuum/get_segments",
     entity_id,
   });

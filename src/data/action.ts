@@ -16,8 +16,11 @@ import {
   mdiTimerOutline,
   mdiTrafficLight,
 } from "@mdi/js";
+import { ensureArray } from "../common/array/ensure-array";
 import type { AutomationElementGroupCollection } from "./automation";
-import type { Action } from "./script";
+import { CONDITION_BUILDING_BLOCKS } from "./condition";
+import type { Action, WaitAction } from "./script";
+import { getActionType } from "./script";
 
 export const ACTION_ICONS = {
   condition: mdiAbTesting,
@@ -42,6 +45,24 @@ export const ACTION_ICONS = {
   set_conversation_response: mdiBullhorn,
 } as const;
 
+// Plain function on purpose: the trace tree calls this once per action node
+// with a distinct object each time, so a single-entry memoize-one cache
+// would never hit.
+export const getAutomationActionType = (action: Action | undefined) => {
+  if (!action) {
+    return undefined;
+  }
+  if ("action" in action) {
+    return getActionType(action);
+  }
+  if (CONDITION_BUILDING_BLOCKS.some((key) => key in action)) {
+    return "condition" as const;
+  }
+  return Object.keys(ACTION_ICONS).find(
+    (option) => option in action
+  ) as keyof typeof ACTION_ICONS;
+};
+
 export const YAML_ONLY_ACTION_TYPES = new Set<keyof typeof ACTION_ICONS>([
   "variables",
 ]);
@@ -49,23 +70,25 @@ export const YAML_ONLY_ACTION_TYPES = new Set<keyof typeof ACTION_ICONS>([
 export const ACTION_COLLECTIONS: AutomationElementGroupCollection[] = [
   {
     groups: {
-      device_id: {},
       dynamicGroups: {},
-    },
-  },
-  {
-    titleKey: "ui.panel.config.automation.editor.actions.groups.helpers.label",
-    groups: {
+      event: {},
+      service: {},
+      set_conversation_response: {},
       helpers: {},
     },
   },
   {
-    titleKey: "ui.panel.config.automation.editor.actions.groups.other.label",
+    titleKey: "ui.panel.config.automation.editor.actions.groups.generic.label",
+    generic: true,
     groups: {
-      event: {},
-      service: {},
-      set_conversation_response: {},
-      other: {},
+      device_id: {},
+    },
+  },
+  {
+    titleKey:
+      "ui.panel.config.automation.editor.actions.groups.integrations.label",
+    groups: {
+      integrationGroups: {},
     },
   },
 ] as const;
@@ -124,6 +147,8 @@ export const COLLAPSIBLE_ACTION_ELEMENTS = [
   "ha-automation-action-parallel",
   "ha-automation-action-repeat",
   "ha-automation-action-sequence",
+  "ha-automation-action-wait_template",
+  "ha-automation-action-wait_for_trigger",
 ];
 
 export const ACTION_BUILDING_BLOCKS = [
@@ -139,5 +164,19 @@ export const ACTION_BUILDING_BLOCKS = [
 export const ACTION_COMBINED_BLOCKS = [
   "repeat_count", // virtual repeat variant
   "repeat_for_each", // virtual repeat variant
+  "wait_template",
   "wait_for_trigger",
 ];
+
+/**
+ * Whether a template wait shows its action slots: once a timeout that
+ * continues lets them run, or while they hold actions. Without them it has
+ * nothing to show under its row.
+ */
+export const waitTemplateShowsSlots = (action: WaitAction): boolean =>
+  (action.timeout !== undefined &&
+    action.timeout !== null &&
+    action.timeout !== "" &&
+    action.continue_on_timeout !== false) ||
+  ensureArray(action.on_complete ?? []).length > 0 ||
+  ensureArray(action.on_timeout ?? []).length > 0;

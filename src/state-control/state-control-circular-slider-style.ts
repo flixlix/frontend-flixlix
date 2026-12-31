@@ -6,6 +6,7 @@ export const stateControlCircularSliderStyle = css`
   /* Layout elements */
   :host {
     width: 320px;
+    max-width: 100%;
   }
   .container {
     position: relative;
@@ -45,6 +46,7 @@ export const stateControlCircularSliderStyle = css`
     line-height: var(--ha-line-height-normal);
     min-height: 1.5em;
     white-space: nowrap;
+    text-overflow: ellipsis;
   }
   .label span {
     white-space: nowrap;
@@ -75,9 +77,7 @@ export const stateControlCircularSliderStyle = css`
     font-size: 36px;
   }
   .buttons ha-outlined-icon-button {
-    --md-outlined-icon-button-container-width: 48px;
-    --md-outlined-icon-button-container-height: 48px;
-    --md-outlined-icon-button-icon-size: 24px;
+    --ha-icon-button-size: 48px;
   }
   .container.md ha-big-number {
     font-size: 44px;

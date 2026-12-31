@@ -1,12 +1,12 @@
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { isComponentLoaded } from "../../../common/config/is_component_loaded";
+import { consume } from "../../../common/decorators/consume";
 import type { CloudStatus } from "../../../data/cloud";
+import { configContext } from "../../../data/context";
 import type { ExposeEntitySettings } from "../../../data/expose";
-
-import "../../../layouts/hass-loading-screen";
 import "../../../layouts/hass-tabs-subpage";
-import type { HomeAssistant, Route } from "../../../types";
+import type { HomeAssistantConfig, Route } from "../../../types";
 import "./assist-current-device-pref";
 import "./assist-pref";
 import "./cloud-alexa-pref";
@@ -16,8 +16,6 @@ import { voiceAssistantTabs } from "./ha-config-voice-assistants";
 
 @customElement("ha-config-voice-assistants-assistants")
 export class HaConfigVoiceAssistantsAssistants extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public cloudStatus?: CloudStatus;
 
   @property({ attribute: false }) public exposedEntities?: Record<
@@ -27,54 +25,51 @@ export class HaConfigVoiceAssistantsAssistants extends LitElement {
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
-  @property({ type: Boolean }) public narrow = false;
-
   @property({ attribute: false }) public route!: Route;
 
-  protected render() {
-    if (!this.hass) {
-      return html`<hass-loading-screen></hass-loading-screen>`;
-    }
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
 
+  protected render() {
     return html`
       <hass-tabs-subpage
-        .hass=${this.hass}
-        .narrow=${this.narrow}
         back-path="/config"
         .route=${this.route}
         .tabs=${voiceAssistantTabs}
       >
         <div class="content">
-          ${isComponentLoaded(this.hass, "assist_pipeline")
-            ? html`
-                <assist-pref
-                  .hass=${this.hass}
-                  .cloudStatus=${this.cloudStatus}
-                  .exposedEntities=${this.exposedEntities}
-                ></assist-pref>
-              `
-            : nothing}
-          ${this.hass.auth.external?.config.hasAssistSettings
-            ? html`
-                <assist-current-device-pref
-                  .hass=${this.hass}
-                ></assist-current-device-pref>
-              `
-            : nothing}
-          ${this.cloudStatus?.logged_in
-            ? html`
-                <cloud-alexa-pref
-                  .hass=${this.hass}
-                  .exposedEntities=${this.exposedEntities}
-                  .cloudStatus=${this.cloudStatus}
-                ></cloud-alexa-pref>
-                <cloud-google-pref
-                  .hass=${this.hass}
-                  .exposedEntities=${this.exposedEntities}
-                  .cloudStatus=${this.cloudStatus}
-                ></cloud-google-pref>
-              `
-            : html`<cloud-discover .hass=${this.hass}></cloud-discover>`}
+          ${
+            isComponentLoaded(this._hassConfig.config, "assist_pipeline")
+              ? html`
+                  <assist-pref
+                    .cloudStatus=${this.cloudStatus}
+                    .exposedEntities=${this.exposedEntities}
+                  ></assist-pref>
+                `
+              : nothing
+          }
+          ${
+            this._hassConfig.auth.external?.config.hasAssistSettings
+              ? html`
+                  <assist-current-device-pref></assist-current-device-pref>
+                `
+              : nothing
+          }
+          ${
+            this.cloudStatus?.logged_in
+              ? html`
+                  <cloud-alexa-pref
+                    .exposedEntities=${this.exposedEntities}
+                    .cloudStatus=${this.cloudStatus}
+                  ></cloud-alexa-pref>
+                  <cloud-google-pref
+                    .exposedEntities=${this.exposedEntities}
+                    .cloudStatus=${this.cloudStatus}
+                  ></cloud-google-pref>
+                `
+              : html`<cloud-discover></cloud-discover>`
+          }
         </div>
       </hass-tabs-subpage>
     `;
@@ -82,14 +77,12 @@ export class HaConfigVoiceAssistantsAssistants extends LitElement {
 
   static styles = css`
     .content {
-      padding: 28px 20px 0;
-      max-width: 1040px;
+      padding: 28px var(--ha-content-gutter) 0;
+      max-width: var(--ha-content-width-narrow);
       margin: 0 auto;
     }
     .content > * {
       display: block;
-      margin: auto;
-      max-width: 800px;
       margin-bottom: 24px;
     }
     a {

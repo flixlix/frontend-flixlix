@@ -1,51 +1,130 @@
 import { ContextProvider } from "@lit/context";
+import type { Connection } from "home-assistant-js-websocket";
+import {
+  entityStatesColl,
+  getEntityStatesStore,
+} from "home-assistant-js-websocket";
+import type { ConditionDescriptions } from "../data/condition";
+import { subscribeConditions } from "../data/condition";
 import {
   ConfigEntryStream,
   type ConfigEntryUpdate,
 } from "../data/config_entries";
 import {
+  apiContext,
   areasContext,
   authContext,
+  brandsAccessTokenContext,
+  conditionDescriptionsContext,
   configContext,
   configEntriesContext,
+  configSingleContext,
   connectionContext,
+  connectionSingleContext,
   devicesContext,
   entitiesContext,
+  entityStatesHubContext,
   floorsContext,
+  formattersContext,
   fullEntitiesContext,
+  internationalizationContext,
   labelsContext,
   localeContext,
   localizeContext,
+  manifestsContext,
+  mapEntitiesContext,
   panelsContext,
+  reducedMotionContext,
+  registriesContext,
   selectedThemeContext,
+  servicesContext,
   statesContext,
   themesContext,
+  triggerDescriptionsContext,
+  uiContext,
   userContext,
   userDataContext,
 } from "../data/context";
-import { subscribeEntityRegistry } from "../data/entity/entity_registry";
+import { listenMediaQuery } from "../common/dom/media_query";
+import { updateHassGroups } from "../data/context/updateContext";
+import {
+  subscribeEntityRegistry,
+  subscribeMapEntityRegistry,
+} from "../data/entity/entity_registry";
+import { fetchIntegrationManifestsCollection } from "../data/integration";
 import { subscribeLabelRegistry } from "../data/label/label_registry";
-import type { Constructor, HomeAssistant } from "../types";
+import type { TriggerDescriptions } from "../data/trigger";
+import { subscribeTriggers } from "../data/trigger";
+import type {
+  Constructor,
+  HomeAssistant,
+  HomeAssistantInternationalization,
+} from "../types";
+import { subscribeBrandsAccessToken } from "../util/brands-url";
 import type { HassBaseEl } from "./hass-base-mixin";
+import { EntityStatesHub } from "./entity-states-hub";
 import { LazyContextProvider } from "./lazy-context-provider";
+import { RelatedContextProvider } from "./related-context-provider";
 
 export const contextMixin = <T extends Constructor<HassBaseEl>>(
   superClass: T
 ) =>
   class extends superClass {
+    private __hassContextProviderGroups: Record<string, ContextProvider<any>> =
+      {
+        registries: new ContextProvider(this, {
+          context: registriesContext,
+          initialValue: updateHassGroups.registries(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        internationalization: new ContextProvider(this, {
+          context: internationalizationContext,
+          initialValue: updateHassGroups.internationalization(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        api: new ContextProvider(this, {
+          context: apiContext,
+          initialValue: updateHassGroups.api(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        connection: new ContextProvider(this, {
+          context: connectionContext,
+          initialValue: updateHassGroups.connection(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        ui: new ContextProvider(this, {
+          context: uiContext,
+          initialValue: updateHassGroups.ui(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        config: new ContextProvider(this, {
+          context: configContext,
+          initialValue: updateHassGroups.config(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+        formatters: new ContextProvider(this, {
+          context: formattersContext,
+          initialValue: updateHassGroups.formatters(
+            this.hass || (this._pendingHass as HomeAssistant)
+          ),
+        }),
+      };
+
     private __contextProviders: Record<
       string,
       ContextProvider<any> | undefined
     > = {
-      connection: new ContextProvider(this, {
-        context: connectionContext,
+      services: new ContextProvider(this, {
+        context: servicesContext,
         initialValue: this.hass
-          ? this.hass.connection
-          : this._pendingHass.connection,
-      }),
-      states: new ContextProvider(this, {
-        context: statesContext,
-        initialValue: this.hass ? this.hass.states : this._pendingHass.states,
+          ? this.hass.services
+          : this._pendingHass.services,
       }),
       entities: new ContextProvider(this, {
         context: entitiesContext,
@@ -61,6 +140,16 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
         context: areasContext,
         initialValue: this.hass ? this.hass.areas : this._pendingHass.areas,
       }),
+      floors: new ContextProvider(this, {
+        context: floorsContext,
+        initialValue: this.hass ? this.hass.floors : this._pendingHass.floors,
+      }),
+      connection: new ContextProvider(this, {
+        context: connectionSingleContext,
+        initialValue: this.hass
+          ? this.hass.connection
+          : this._pendingHass.connection,
+      }),
       localize: new ContextProvider(this, {
         context: localizeContext,
         initialValue: this.hass
@@ -72,7 +161,7 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
         initialValue: this.hass ? this.hass.locale : this._pendingHass.locale,
       }),
       config: new ContextProvider(this, {
-        context: configContext,
+        context: configSingleContext,
         initialValue: this.hass ? this.hass.config : this._pendingHass.config,
       }),
       themes: new ContextProvider(this, {
@@ -99,10 +188,6 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
         context: panelsContext,
         initialValue: this.hass ? this.hass.panels : this._pendingHass.panels,
       }),
-      floors: new ContextProvider(this, {
-        context: floorsContext,
-        initialValue: this.hass ? this.hass.floors : this._pendingHass.floors,
-      }),
       auth: new ContextProvider(this, {
         context: authContext,
         initialValue: this.hass?.auth,
@@ -110,6 +195,17 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
     };
 
     private __lazyContextProviders = {
+      states: new LazyContextProvider(this, {
+        context: statesContext,
+        subscribeFn: (connection, setValue) => {
+          const coll = entityStatesColl(connection, { batchUpdates: true });
+          // Hand over the loaded states right away, so consumers don't render without them.
+          if (coll.state) {
+            setValue(coll.state);
+          }
+          return coll.subscribe(setValue);
+        },
+      }),
       labels: new LazyContextProvider(this, {
         context: labelsContext,
         subscribeFn: (connection, setValue) =>
@@ -119,6 +215,10 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
         context: fullEntitiesContext,
         subscribeFn: (connection, setValue) =>
           subscribeEntityRegistry(connection, setValue),
+      }),
+      mapEntities: new LazyContextProvider(this, {
+        context: mapEntitiesContext,
+        subscribeFn: subscribeMapEntityRegistry,
       }),
       configEntries: new LazyContextProvider(this, {
         context: configEntriesContext,
@@ -132,18 +232,84 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
           );
         },
       }),
+      manifests: new LazyContextProvider(this, {
+        context: manifestsContext,
+        subscribeFn: fetchIntegrationManifestsCollection,
+      }),
+      triggerDescriptions: new LazyContextProvider(this, {
+        context: triggerDescriptionsContext,
+        subscribeFn: (connection, setValue) => {
+          // The backend streams trigger platforms in batches, so accumulate
+          // them into a single descriptions map.
+          let descriptions: TriggerDescriptions = {};
+          return subscribeTriggers(connection, (update) => {
+            descriptions = { ...descriptions, ...update };
+            setValue(descriptions);
+          });
+        },
+      }),
+      conditionDescriptions: new LazyContextProvider(this, {
+        context: conditionDescriptionsContext,
+        subscribeFn: (connection, setValue) => {
+          // The backend streams condition platforms in batches, so accumulate
+          // them into a single descriptions map.
+          let descriptions: ConditionDescriptions = {};
+          return subscribeConditions(connection, (update) => {
+            descriptions = { ...descriptions, ...update };
+            setValue(descriptions);
+          });
+        },
+      }),
     };
+
+    private __relatedContextProvider = new RelatedContextProvider(this);
+
+    private __entityStatesHubProvider = new ContextProvider(this, {
+      context: entityStatesHubContext,
+    });
+
+    private __reducedMotionProvider = new ContextProvider(this, {
+      context: reducedMotionContext,
+      initialValue: false,
+    });
+
+    private __unsubReducedMotion?: () => void;
+
+    private __brandsAccessTokenProvider = new ContextProvider(this, {
+      context: brandsAccessTokenContext,
+    });
+
+    private __unsubBrandsAccessToken?: () => void;
+
+    public connectedCallback() {
+      super.connectedCallback();
+      this.__unsubReducedMotion = listenMediaQuery(
+        "(prefers-reduced-motion: reduce)",
+        (matches) => this.__reducedMotionProvider.setValue(matches)
+      );
+      this.__unsubBrandsAccessToken = subscribeBrandsAccessToken((token) =>
+        this.__brandsAccessTokenProvider.setValue(token)
+      );
+    }
 
     protected hassConnected() {
       super.hassConnected();
-      for (const [key, value] of Object.entries(this.hass!)) {
-        if (key in this.__contextProviders) {
-          this.__contextProviders[key]!.setValue(value);
+      for (const [key, provider] of Object.entries(this.__contextProviders)) {
+        if (key in this.hass!) {
+          provider!.setValue(this.hass![key]);
         }
       }
 
-      // Provide connection to lazy providers so they can subscribe on demand
-      const connection = this.hass!.connection!;
+      this._connectContextProviders(this.hass!.connection!);
+      this.__relatedContextProvider.connect();
+    }
+
+    protected _connectContextProviders(connection: Connection) {
+      this.__entityStatesHubProvider.setValue(
+        new EntityStatesHub(
+          getEntityStatesStore(connection, { batchUpdates: true })
+        )
+      );
       for (const provider of Object.values(this.__lazyContextProviders)) {
         provider.setConnection(connection);
       }
@@ -151,6 +317,20 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
 
     protected _updateHass(obj: Partial<HomeAssistant>) {
       super._updateHass(obj);
+
+      for (const groupProvider of Object.keys(
+        this.__hassContextProviderGroups
+      )) {
+        if (groupProvider in updateHassGroups) {
+          this.__hassContextProviderGroups[groupProvider]!.setValue(
+            updateHassGroups[groupProvider]!(
+              this.hass!,
+              this.__hassContextProviderGroups[groupProvider]!.value
+            )
+          );
+        }
+      }
+
       for (const [key, value] of Object.entries(obj)) {
         if (key in this.__contextProviders) {
           this.__contextProviders[key]!.setValue(value);
@@ -158,10 +338,25 @@ export const contextMixin = <T extends Constructor<HassBaseEl>>(
       }
     }
 
+    // Publishes i18n contexts from a "lite" localize source before a full `hass` exists
+    // Once `hass` connects it overwrites these values.
+    protected _provideLiteInternationalization(
+      value: HomeAssistantInternationalization
+    ) {
+      this.__hassContextProviderGroups.internationalization!.setValue(value);
+      this.__contextProviders.localize?.setValue(value.localize);
+      this.__contextProviders.locale?.setValue(value.locale);
+    }
+
     public disconnectedCallback() {
       super.disconnectedCallback();
+      this.__unsubReducedMotion?.();
+      this.__unsubReducedMotion = undefined;
+      this.__unsubBrandsAccessToken?.();
+      this.__unsubBrandsAccessToken = undefined;
       for (const provider of Object.values(this.__lazyContextProviders)) {
         provider.unsubscribe();
       }
+      this.__relatedContextProvider.disconnect();
     }
   };

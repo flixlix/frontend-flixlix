@@ -1,12 +1,13 @@
-import { consume, type ContextType } from "@lit/context";
+import type { ContextType } from "@lit/context";
 import { css, html, LitElement } from "lit";
 import { customElement, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import { ctrlOrCmdLabel } from "../../common/keyboard/ctrl-or-cmd";
 import type { LocalizeKeys } from "../../common/translations/localize";
 import "../../components/ha-alert";
 import "../../components/ha-dialog";
 import "../../components/ha-svg-icon";
-import { localizeContext } from "../../data/context";
-import { isMac } from "../../util/is_mac";
+import { internationalizationContext } from "../../data/context";
 import { DialogMixin } from "../dialog-mixin";
 
 interface Text {
@@ -124,10 +125,19 @@ const _SHORTCUTS: Section[] = [
     items: [
       {
         shortcut: [
-          CTRL_CMD,
           { shortcutTranslationKey: "ui.dialogs.shortcuts.shortcuts.drag" },
         ],
         descriptionTranslationKey: "ui.dialogs.shortcuts.charts.drag_to_zoom",
+      },
+      {
+        shortcut: [
+          "Shift",
+          {
+            shortcutTranslationKey:
+              "ui.dialogs.shortcuts.shortcuts.scroll_wheel",
+          },
+        ],
+        descriptionTranslationKey: "ui.dialogs.shortcuts.charts.scroll_to_pan",
       },
       {
         shortcut: [
@@ -148,6 +158,16 @@ const _SHORTCUTS: Section[] = [
         ],
         descriptionTranslationKey: "ui.dialogs.shortcuts.charts.double_click",
       },
+      {
+        shortcut: [
+          CTRL_CMD,
+          {
+            shortcutTranslationKey: "ui.dialogs.shortcuts.shortcuts.click",
+          },
+        ],
+        descriptionTranslationKey:
+          "ui.dialogs.shortcuts.charts.click_legend_solo",
+      },
     ],
   },
   {
@@ -161,6 +181,10 @@ const _SHORTCUTS: Section[] = [
         shortcut: ["Shift", "/"],
         descriptionTranslationKey: "ui.dialogs.shortcuts.other.show_shortcuts",
       },
+      {
+        shortcut: [CTRL_CMD, "Shift", "Y"],
+        descriptionTranslationKey: "ui.dialogs.shortcuts.other.toggle_yaml",
+      },
     ],
   },
 ];
@@ -168,8 +192,8 @@ const _SHORTCUTS: Section[] = [
 @customElement("dialog-shortcuts")
 class DialogShortcuts extends DialogMixin(LitElement) {
   @state()
-  @consume({ context: localizeContext, subscribe: true })
-  private localize!: ContextType<typeof localizeContext>;
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   private _renderShortcut(
     shortcutKeys: ShortcutString[],
@@ -180,16 +204,16 @@ class DialogShortcuts extends DialogMixin(LitElement) {
         ${shortcutKeys.map(
           (shortcutKey) =>
             html`<span
-              >${shortcutKey === CTRL_CMD
-                ? isMac
-                  ? "⌘"
-                  : this.localize("ui.dialogs.shortcuts.keys.ctrl")
-                : typeof shortcutKey === "string"
-                  ? shortcutKey
-                  : this.localize(shortcutKey.shortcutTranslationKey)}</span
+              >${
+                shortcutKey === CTRL_CMD
+                  ? ctrlOrCmdLabel(this._i18n.localize)
+                  : typeof shortcutKey === "string"
+                    ? shortcutKey
+                    : this._i18n.localize(shortcutKey.shortcutTranslationKey)
+              }</span
             >`
         )}
-        ${this.localize(descriptionKey)}
+        ${this._i18n.localize(descriptionKey)}
       </div>
     `;
   }
@@ -198,12 +222,12 @@ class DialogShortcuts extends DialogMixin(LitElement) {
     return html`
       <ha-dialog
         open
-        .headerTitle=${this.localize("ui.dialogs.shortcuts.title")}
+        .headerTitle=${this._i18n.localize("ui.dialogs.shortcuts.title")}
       >
         <div class="content">
           ${_SHORTCUTS.map(
             (section) => html`
-              <h3>${this.localize(section.titleTranslationKey)}</h3>
+              <h3>${this._i18n.localize(section.titleTranslationKey)}</h3>
               <div class="items">
                 ${section.items.map((item) => {
                   if ("shortcut" in item) {
@@ -213,7 +237,7 @@ class DialogShortcuts extends DialogMixin(LitElement) {
                     );
                   }
                   return html`<p>
-                    ${this.localize((item as Text).textTranslationKey)}
+                    ${this._i18n.localize((item as Text).textTranslationKey)}
                   </p>`;
                 })}
               </div>
@@ -222,9 +246,9 @@ class DialogShortcuts extends DialogMixin(LitElement) {
         </div>
 
         <ha-alert slot="footer">
-          ${this.localize("ui.dialogs.shortcuts.enable_shortcuts_hint", {
-            user_profile: html`<a href="/profile/general#shortcuts"
-              >${this.localize(
+          ${this._i18n.localize("ui.dialogs.shortcuts.enable_shortcuts_hint", {
+            user_profile: html`<a href="/profile/browser#shortcuts"
+              >${this._i18n.localize(
                 "ui.dialogs.shortcuts.enable_shortcuts_hint_user_profile"
               )}</a
             >`,
@@ -237,6 +261,7 @@ class DialogShortcuts extends DialogMixin(LitElement) {
   static styles = [
     css`
       .shortcut {
+        direction: ltr;
         display: flex;
         flex-direction: row;
         align-items: center;

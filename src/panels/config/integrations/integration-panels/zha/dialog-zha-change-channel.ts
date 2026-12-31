@@ -1,7 +1,11 @@
+import type { ContextType } from "@lit/context";
 import type { TemplateResult } from "lit";
 import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/buttons/ha-progress-button";
 import "../../../../../components/ha-alert";
 import "../../../../../components/ha-button";
@@ -9,10 +13,11 @@ import "../../../../../components/ha-dialog-footer";
 import "../../../../../components/ha-dialog";
 import "../../../../../components/ha-select";
 import type { HaSelectSelectEvent } from "../../../../../components/ha-select";
+import { apiContext } from "../../../../../data/context";
 import { changeZHANetworkChannel } from "../../../../../data/zha";
 import type { HassDialog } from "../../../../../dialogs/make-dialog-manager";
 import { showAlertDialog } from "../../../../../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../../../../../types";
+import { DirtyStateProviderMixin } from "../../../../../mixins/dirty-state-provider-mixin";
 import type { ZHAChangeChannelDialogParams } from "./show-dialog-zha-change-channel";
 
 const VALID_CHANNELS = [
@@ -35,12 +40,19 @@ const VALID_CHANNELS = [
   26,
 ];
 
+interface ChangeChannelFormState {
+  newChannel: "auto" | number;
+}
+
 @customElement("dialog-zha-change-channel")
 class DialogZHAChangeChannel
-  extends LitElement
+  extends DirtyStateProviderMixin<ChangeChannelFormState>()(LitElement)
   implements HassDialog<ZHAChangeChannelDialogParams>
 {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _migrationInProgress = false;
 
@@ -54,6 +66,7 @@ class DialogZHAChangeChannel
     this._params = params;
     this._newChannel = "auto";
     this._open = true;
+    this._initDirtyTracking({ type: "shallow" }, { newChannel: "auto" });
   }
 
   public closeDialog(): boolean {
@@ -78,39 +91,38 @@ class DialogZHAChangeChannel
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           "ui.panel.config.zha.change_channel_dialog.title"
         )}
-        prevent-scrim-close
+        ?prevent-scrim-close=${this.isDirtyState || this._migrationInProgress}
         @closed=${this._dialogClosed}
       >
         <ha-alert
           alert-type="warning"
-          .title=${this.hass.localize(
+          .title=${this._localize(
             "ui.panel.config.zha.change_channel_dialog.migration_warning_title"
           )}
         >
-          ${this.hass.localize(
+          ${this._localize(
             "ui.panel.config.zha.change_channel_dialog.migration_warning"
           )}
         </ha-alert>
 
         <p>
-          ${this.hass.localize(
+          ${this._localize(
             "ui.panel.config.zha.change_channel_dialog.description"
           )}
         </p>
 
         <p>
-          ${this.hass.localize(
+          ${this._localize(
             "ui.panel.config.zha.change_channel_dialog.smart_explanation"
           )}
         </p>
 
         <ha-select
-          .label=${this.hass.localize(
+          .label=${this._localize(
             "ui.panel.config.zha.change_channel_dialog.new_channel"
           )}
           autofocus
@@ -120,7 +132,7 @@ class DialogZHAChangeChannel
             value: String(channel),
             label:
               channel === "auto"
-                ? this.hass.localize(
+                ? this._localize(
                     "ui.panel.config.zha.change_channel_dialog.channel_auto"
                   )
                 : String(channel),
@@ -135,7 +147,7 @@ class DialogZHAChangeChannel
             @click=${this.closeDialog}
             .disabled=${this._migrationInProgress}
           >
-            ${this.hass.localize("ui.common.cancel")}
+            ${this._localize("ui.common.cancel")}
           </ha-button>
           <ha-progress-button
             slot="primaryAction"
@@ -143,7 +155,7 @@ class DialogZHAChangeChannel
             .disabled=${this._migrationInProgress}
             @click=${this._changeNetworkChannel}
           >
-            ${this.hass.localize(
+            ${this._localize(
               "ui.panel.config.zha.change_channel_dialog.change_channel"
             )}
           </ha-progress-button>
@@ -155,25 +167,27 @@ class DialogZHAChangeChannel
   private _newChannelChosen(ev: HaSelectSelectEvent): void {
     const value = ev.detail.value;
     this._newChannel = value === "auto" ? "auto" : parseInt(value, 10);
+    this._updateDirtyState({ newChannel: this._newChannel });
   }
 
   private async _changeNetworkChannel(): Promise<void> {
     try {
       this._migrationInProgress = true;
-      await changeZHANetworkChannel(this.hass, this._newChannel!);
+      await changeZHANetworkChannel(this._api.callWS, this._newChannel!);
     } finally {
       this._migrationInProgress = false;
     }
 
     await showAlertDialog(this, {
-      title: this.hass.localize(
+      title: this._localize(
         "ui.panel.config.zha.change_channel_dialog.channel_has_been_changed"
       ),
-      text: this.hass.localize(
+      text: this._localize(
         "ui.panel.config.zha.change_channel_dialog.devices_will_rejoin"
       ),
     });
 
+    this._markDirtyStateClean();
     this.closeDialog();
   }
 }

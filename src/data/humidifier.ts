@@ -1,14 +1,14 @@
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 
 export type HumidifierState = "off" | "on";
 
 export type HumidifierAction = "off" | "idle" | "humidifying" | "drying";
 
-export type HumidifierEntity = HassEntityBase & {
-  attributes: HassEntityAttributeBase & {
+export type HumidifierEntity = HassEntityStateBase & {
+  attributes: HassEntityStateAttributeBase & {
     humidity?: number;
     current_humidity?: number;
     min_humidity?: number;
@@ -20,7 +20,7 @@ export type HumidifierEntity = HassEntityBase & {
   };
 };
 
-export const enum HumidifierEntityFeature {
+export enum HumidifierEntityFeature {
   MODES = 1,
 }
 

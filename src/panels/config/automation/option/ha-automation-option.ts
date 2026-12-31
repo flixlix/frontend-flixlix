@@ -1,23 +1,34 @@
+import type { ContextType } from "@lit/context";
 import { mdiDragHorizontalVariant, mdiPlus } from "@mdi/js";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, queryAll } from "lit/decorators";
+import { customElement, property, queryAll, state } from "lit/decorators";
 import { repeat } from "lit/directives/repeat";
+import { ifDefined } from "lit/directives/if-defined";
+import { internationalizationContext } from "../../../../data/context";
+import { consume } from "../../../../common/decorators/consume";
+import { renderMoveShortcutHint } from "../../../../common/keyboard/render-move-shortcut-hint";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { stopPropagation } from "../../../../common/dom/stop_propagation";
 import "../../../../components/ha-button";
 import "../../../../components/ha-sortable";
 import "../../../../components/ha-svg-icon";
+import "../../../../components/ha-tooltip";
 import type { Option } from "../../../../data/script";
 import { AutomationSortableListMixin } from "../ha-automation-sortable-list-mixin";
 import { automationRowsStyles } from "../styles";
 import "./ha-automation-option-row";
 import type HaAutomationOptionRow from "./ha-automation-option-row";
+import { scrollRowIntoView } from "../scroll-row-into-view";
 
 @customElement("ha-automation-option")
 export default class HaAutomationOption extends AutomationSortableListMixin<Option>(
   LitElement
 ) {
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
   @property({ attribute: false }) public options!: Option[];
 
   @property({ type: Boolean, attribute: "show-default" })
@@ -63,64 +74,83 @@ export default class HaAutomationOption extends AutomationSortableListMixin<Opti
                 @move-down=${this.moveDown}
                 @move-up=${this.moveUp}
                 @value-changed=${this.itemChanged}
-                .hass=${this.hass}
                 .optionsInSidebar=${this.optionsInSidebar}
                 .sortSelected=${this.rowSortSelected === idx}
                 @stop-sort-selection=${this.stopSortSelection}
               >
-                ${!this.disabled
-                  ? html`
-                      <div
-                        tabindex="0"
-                        class="handle ${this.rowSortSelected === idx
-                          ? "active"
-                          : ""}"
-                        slot="icons"
-                        @keydown=${this.handleDragKeydown}
-                        @click=${stopPropagation}
-                        .index=${idx}
-                      >
-                        <ha-svg-icon
-                          .path=${mdiDragHorizontalVariant}
-                        ></ha-svg-icon>
-                      </div>
-                    `
-                  : nothing}
+                ${
+                  !this.disabled
+                    ? html`
+                        <div
+                          tabindex="0"
+                          id="move-row-${idx}"
+                          aria-keyshortcuts=${ifDefined(this.optionsInSidebar ? "Alt+ArrowUp Alt+ArrowDown" : undefined)}
+                          class="handle ${
+                            this.rowSortSelected === idx ? "active" : ""
+                          }"
+                          slot="icons"
+                          @keydown=${this.handleDragKeydown}
+                          @click=${stopPropagation}
+                          .index=${idx}
+                        >
+                          <ha-svg-icon
+                            .path=${mdiDragHorizontalVariant}
+                          ></ha-svg-icon>
+                          ${
+                            this.optionsInSidebar
+                              ? html`<ha-tooltip
+                                  trigger="focus"
+                                  association="description"
+                                  for="move-row-${idx}"
+                                >
+                                  ${renderMoveShortcutHint(
+                                    this._i18n.localize("ui.common.move_up"),
+                                    this._i18n.localize("ui.common.move_down")
+                                  )}
+                                </ha-tooltip>`
+                              : nothing
+                          }
+                        </div>
+                      `
+                    : nothing
+                }
               </ha-automation-option-row>
             `
           )}
           <div class="buttons">
             <ha-button
               appearance="filled"
-              size="small"
+              size="s"
               .disabled=${this.disabled}
               @click=${this._addOption}
             >
               <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
-              ${this.hass.localize(
+              ${this._i18n.localize(
                 "ui.panel.config.automation.editor.actions.type.choose.add_option"
               )}
             </ha-button>
-            ${!this.showDefaultActions
-              ? html`<ha-button
-                  appearance="plain"
-                  size="small"
-                  .disabled=${this.disabled}
-                  @click=${this._showDefaultActions}
-                >
-                  <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
-                  ${this.hass.localize(
-                    "ui.panel.config.automation.editor.actions.type.choose.add_default"
-                  )}
-                </ha-button>`
-              : nothing}
+            ${
+              !this.showDefaultActions
+                ? html`<ha-button
+                    appearance="plain"
+                    size="s"
+                    .disabled=${this.disabled}
+                    @click=${this._showDefaultActions}
+                  >
+                    <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
+                    ${this._i18n.localize(
+                      "ui.panel.config.automation.editor.actions.type.choose.add_default"
+                    )}
+                  </ha-button>`
+                : nothing
+            }
           </div>
         </div>
       </ha-sortable>
     `;
   }
 
-  protected updated(changedProps: PropertyValues) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
 
     if (
@@ -137,13 +167,6 @@ export default class HaAutomationOption extends AutomationSortableListMixin<Opti
       this.focusItemIndexOnChange = undefined;
 
       row.updateComplete.then(() => {
-        if (this.narrow) {
-          row.scrollIntoView({
-            block: "start",
-            behavior: "smooth",
-          });
-        }
-
         if (mode === "new") {
           row.expand();
         }
@@ -151,6 +174,9 @@ export default class HaAutomationOption extends AutomationSortableListMixin<Opti
         if (this.optionsInSidebar) {
           row.openSidebar();
         } else {
+          if (this.narrow) {
+            scrollRowIntoView(row);
+          }
           row.focus();
         }
       });

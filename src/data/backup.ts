@@ -1,4 +1,3 @@
-import { memoize } from "@fullcalendar/core/internal";
 import { setHours, setMinutes } from "date-fns";
 import type { HassConfig } from "home-assistant-js-websocket";
 import memoizeOne from "memoize-one";
@@ -10,7 +9,7 @@ import {
 import { formatTime } from "../common/datetime/format_time";
 import type { LocalizeFunc } from "../common/translations/localize";
 import type { HomeAssistant } from "../types";
-import { documentationUrl } from "../util/documentation-url";
+import { documentationUrlForVersion } from "../util/documentation-url";
 import { fileDownload } from "../util/file_download";
 import { handleFetchPromise } from "../util/hass-call-api";
 import type { BackupManagerState, ManagerStateEvent } from "./backup_manager";
@@ -48,7 +47,7 @@ export interface BackupConfig {
   last_attempted_automatic_backup: string | null;
   last_completed_automatic_backup: string | null;
   next_automatic_backup: string | null;
-  next_automatic_backup_additional?: boolean;
+  next_automatic_backup_additional: boolean;
   create_backup: {
     agent_ids: string[];
     include_addons: string[] | null;
@@ -61,7 +60,7 @@ export interface BackupConfig {
   retention: Retention;
   schedule: {
     recurrence: BackupScheduleRecurrence;
-    time?: string | null;
+    time: string | null;
     days: BackupDay[];
   };
   agents: BackupAgentsConfig;
@@ -80,9 +79,9 @@ export interface BackupMutableConfig {
   };
   retention?: Retention;
   schedule?: {
-    recurrence: BackupScheduleRecurrence;
+    recurrence?: BackupScheduleRecurrence;
     time?: string | null;
-    days?: BackupDay[] | null;
+    days?: BackupDay[];
   };
   agents?: BackupAgentsConfig;
 }
@@ -115,21 +114,22 @@ export interface BackupContent {
   date: string;
   name: string;
   agents: Record<string, BackupContentAgent>;
-  failed_agent_ids?: string[];
-  failed_addons?: AddonInfo[];
-  failed_folders?: string[];
-  extra_metadata?: {
+  failed_agent_ids: string[];
+  failed_addons: AddonInfo[];
+  failed_folders: string[];
+  extra_metadata: {
     "supervisor.addon_update"?: string;
     "supervisor.app_update"?: string;
+    [key: string]: string | boolean | undefined;
   };
-  with_automatic_settings: boolean;
+  with_automatic_settings: boolean | null;
 }
 
 export interface BackupData {
   addons: BackupAddon[];
   database_included: boolean;
   folders: string[];
-  homeassistant_version: string;
+  homeassistant_version: string | null;
   homeassistant_included: boolean;
 }
 
@@ -141,9 +141,20 @@ export interface BackupAddon {
 
 export interface BackupContentExtended extends BackupContent, BackupData {}
 
-export interface BackupInfo {
-  backups: BackupContent[];
+export interface BackupAgentErrorTranslation {
+  translation_domain: string;
+  translation_key: string;
+  translation_placeholders: Record<string, string> | null;
+}
+
+export interface BackupAgentErrors {
   agent_errors: Record<string, string>;
+  // Only contains the agents whose error has a translation
+  agent_error_translations: Record<string, BackupAgentErrorTranslation>;
+}
+
+export interface BackupInfo extends BackupAgentErrors {
+  backups: BackupContentExtended[];
   last_attempted_automatic_backup: string | null;
   last_completed_automatic_backup: string | null;
   last_action_event: ManagerStateEvent | null;
@@ -152,7 +163,7 @@ export interface BackupInfo {
   state: BackupManagerState;
 }
 
-export interface BackupDetails {
+export interface BackupDetails extends BackupAgentErrors {
   backup: BackupContentExtended;
 }
 
@@ -181,13 +192,48 @@ export interface RestoreBackupParams {
   restore_homeassistant?: boolean;
 }
 
-export const fetchBackupConfig = (hass: HomeAssistant) =>
-  hass.callWS<{ config: BackupConfig }>({ type: "backup/config/info" });
+export const localizeBackupAgentError = (
+  localize: LocalizeFunc,
+  errors: BackupAgentErrors,
+  agentId: string
+): string => {
+  const translation = errors.agent_error_translations[agentId];
+  return (
+    (translation &&
+      localize(
+        `component.${translation.translation_domain}.exceptions.${translation.translation_key}.message`,
+        translation.translation_placeholders ?? undefined
+      )) ||
+    errors.agent_errors[agentId]
+  );
+};
+
+export type CloudBackupHealth = "success" | "failed" | "old" | "none";
+
+export const fetchBackupConfig = (callWS: HomeAssistant["callWS"]) =>
+  callWS<{ config: BackupConfig }>({ type: "backup/config/info" });
 
 export const updateBackupConfig = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   config: BackupMutableConfig
-) => hass.callWS({ type: "backup/config/update", ...config });
+) => callWS({ type: "backup/config/update", ...config });
+
+export const saveBackupConfig = (
+  callWS: HomeAssistant["callWS"],
+  config: BackupConfig
+) =>
+  updateBackupConfig(callWS, {
+    create_backup: {
+      agent_ids: config.create_backup.agent_ids,
+      include_folders: config.create_backup.include_folders ?? [],
+      include_database: config.create_backup.include_database,
+      include_addons: config.create_backup.include_addons ?? [],
+      include_all_addons: config.create_backup.include_all_addons,
+      password: config.create_backup.password,
+    },
+    retention: config.retention,
+    schedule: config.schedule,
+  });
 
 export const getBackupDownloadUrl = (
   id: string,
@@ -196,60 +242,65 @@ export const getBackupDownloadUrl = (
 ) =>
   `/api/backup/download/${id}?agent_id=${agentId}${password ? `&password=${password}` : ""}`;
 
-export const fetchBackupInfo = (hass: HomeAssistant): Promise<BackupInfo> =>
-  hass.callWS({
+export const fetchBackupInfo = (
+  callWS: HomeAssistant["callWS"]
+): Promise<BackupInfo> =>
+  callWS({
     type: "backup/info",
   });
 
 export const fetchBackupDetails = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   id: string
 ): Promise<BackupDetails> =>
-  hass.callWS({
+  callWS({
     type: "backup/details",
     backup_id: id,
   });
 
 export const fetchBackupAgentsInfo = (
-  hass: HomeAssistant
+  callWS: HomeAssistant["callWS"]
 ): Promise<BackupAgentsInfo> =>
-  hass.callWS({
+  callWS({
     type: "backup/agents/info",
   });
 
-export const deleteBackup = (hass: HomeAssistant, id: string): Promise<void> =>
-  hass.callWS({
+export const deleteBackup = (
+  callWS: HomeAssistant["callWS"],
+  id: string
+): Promise<BackupAgentErrors> =>
+  callWS({
     type: "backup/delete",
     backup_id: id,
   });
 
 export const generateBackup = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   params: GenerateBackupParams
-): Promise<{ backup_id: string }> =>
-  hass.callWS({
+): Promise<{ backup_job_id: string }> =>
+  callWS({
     type: "backup/generate",
     ...params,
   });
 
 export const generateBackupWithAutomaticSettings = (
-  hass: HomeAssistant
-): Promise<void> =>
-  hass.callWS({
+  callWS: HomeAssistant["callWS"]
+): Promise<{ backup_job_id: string }> =>
+  callWS({
     type: "backup/generate_with_automatic_settings",
   });
 
 export const restoreBackup = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   params: RestoreBackupParams
-): Promise<{ backup_id: string }> =>
-  hass.callWS({
+): Promise<void> =>
+  callWS({
     type: "backup/restore",
     ...params,
   });
 
 export const uploadBackup = async (
-  hass: HomeAssistant,
+  fetchWithAuth: HomeAssistant["fetchWithAuth"],
   file: File,
   agentIds: string[]
 ): Promise<{ backup_id: string }> => {
@@ -263,7 +314,7 @@ export const uploadBackup = async (
   });
 
   return handleFetchPromise(
-    hass.fetchWithAuth(`/api/backup/upload?${params.toString()}`, {
+    fetchWithAuth(`/api/backup/upload?${params.toString()}`, {
       method: "POST",
       body: fd,
     })
@@ -284,12 +335,12 @@ export const getPreferredAgentForDownload = (agents: string[]) => {
 };
 
 export const canDecryptBackupOnDownload = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   backup_id: string,
   agent_id: string,
   password: string
 ) =>
-  hass.callWS({
+  callWS({
     type: "backup/can_decrypt_on_download",
     backup_id,
     agent_id,
@@ -300,8 +351,60 @@ export const CORE_LOCAL_AGENT = "backup.local";
 export const HASSIO_LOCAL_AGENT = "hassio.local";
 export const CLOUD_AGENT = "cloud.cloud";
 
+// How many hours a scheduled automatic backup may be behind before it reads as
+// overdue, so a few hours of scheduler lag (or a daylight saving shift) doesn't
+// show a warning.
+export const BACKUP_OVERDUE_MARGIN_HOURS = 3;
+
 export const isLocalAgent = (agentId: string) =>
   [CORE_LOCAL_AGENT, HASSIO_LOCAL_AGENT].includes(agentId);
+
+export const getLastCloudBackup = (
+  backups?: BackupContent[]
+): BackupContent | undefined =>
+  backups
+    ?.filter((backup) => CLOUD_AGENT in backup.agents)
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0];
+
+export const cloudBackupEnabled = (backupConfig?: BackupConfig): boolean =>
+  !!backupConfig?.automatic_backups_configured &&
+  backupConfig.create_backup.agent_ids.includes(CLOUD_AGENT);
+
+const BACKUP_OVERDUE_MARGIN_MS = BACKUP_OVERDUE_MARGIN_HOURS * 60 * 60 * 1000;
+
+export const cloudBackupHealth = (
+  backupConfig?: BackupConfig
+): CloudBackupHealth => {
+  if (!cloudBackupEnabled(backupConfig)) {
+    return "none";
+  }
+
+  const completed = backupConfig?.last_completed_automatic_backup
+    ? new Date(backupConfig.last_completed_automatic_backup).getTime()
+    : 0;
+
+  const attempted = backupConfig?.last_attempted_automatic_backup
+    ? new Date(backupConfig.last_attempted_automatic_backup).getTime()
+    : 0;
+
+  if (!completed && !attempted) {
+    return "none";
+  }
+
+  if (attempted > completed) {
+    return "failed";
+  }
+
+  const next =
+    backupConfig?.next_automatic_backup &&
+    new Date(backupConfig.next_automatic_backup).getTime();
+
+  if (next && next < Date.now() - BACKUP_OVERDUE_MARGIN_MS) {
+    return "old";
+  }
+
+  return "success";
+};
 
 export const isNetworkMountAgent = (agentId: string) => {
   const [domain, name] = agentId.split(".");
@@ -343,7 +446,7 @@ export type BackupType = "automatic" | "manual" | "app_update";
 
 const BACKUP_TYPE_ORDER: BackupType[] = ["automatic", "app_update", "manual"];
 
-export const getBackupTypes = memoize((isHassio: boolean) =>
+export const getBackupTypes = memoizeOne((isHassio: boolean) =>
   isHassio
     ? BACKUP_TYPE_ORDER
     : BACKUP_TYPE_ORDER.filter((type) => type !== "app_update")
@@ -401,41 +504,48 @@ export const generateEncryptionKey = () => {
 };
 
 export const generateEmergencyKit = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  locale: FrontendLocaleData,
+  config: HassConfig,
+  hassUrl: string,
   encryptionKey: string
 ) =>
   "data:text/plain;charset=utf-8," +
-  encodeURIComponent(`${hass.localize("ui.panel.config.backup.emergency_kit_file.title")}
+  encodeURIComponent(`${localize("ui.panel.config.backup.emergency_kit_file.title")}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.description")}
+${localize("ui.panel.config.backup.emergency_kit_file.description")}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.date")} ${formatDateTime(new Date(), hass.locale, hass.config)}
+${localize("ui.panel.config.backup.emergency_kit_file.date")} ${formatDateTime(new Date(), locale, config)}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.instance")}
-${hass.config.location_name}
+${localize("ui.panel.config.backup.emergency_kit_file.instance")}
+${config.location_name}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.url")}
-${hass.auth.data.hassUrl}
+${localize("ui.panel.config.backup.emergency_kit_file.url")}
+${hassUrl}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.encryption_key")}
+${localize("ui.panel.config.backup.emergency_kit_file.encryption_key")}
 ${encryptionKey}
 
-${hass.localize("ui.panel.config.backup.emergency_kit_file.more_info", { link: documentationUrl(hass, "/more-info/backup-emergency-kit") })}`);
+${localize("ui.panel.config.backup.emergency_kit_file.more_info", { link: documentationUrlForVersion(config.version, "/more-info/backup-emergency-kit") })}`);
 
 export const geneateEmergencyKitFileName = (
-  hass: HomeAssistant,
+  locale: FrontendLocaleData,
+  config: HassConfig,
   append?: string
 ) =>
-  `home_assistant_backup_emergency_kit_${append ? `${append}_` : ""}${formatDateTimeNumeric(new Date(), hass.locale, hass.config).replace(",", "").replace(" ", "_")}.txt`;
+  `home_assistant_backup_emergency_kit_${append ? `${append}_` : ""}${formatDateTimeNumeric(new Date(), locale, config).replace(",", "").replace(" ", "_")}.txt`;
 
 export const downloadEmergencyKit = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  locale: FrontendLocaleData,
+  config: HassConfig,
+  hassUrl: string,
   key: string,
   appendFileName?: string
 ) =>
   fileDownload(
-    generateEmergencyKit(hass, key),
-    geneateEmergencyKitFileName(hass, appendFileName)
+    generateEmergencyKit(localize, locale, config, hassUrl, key),
+    geneateEmergencyKitFileName(locale, config, appendFileName)
   );
 
 export const DEFAULT_OPTIMIZED_BACKUP_START_TIME = setMinutes(
@@ -471,6 +581,12 @@ export const getFormattedBackupTime = memoizeOne(
 );
 
 export const SUPPORTED_UPLOAD_FORMAT = "application/x-tar";
+
+// Browsers report the MIME type of a .tar inconsistently (Firefox on Windows
+// gives an empty or different type), so accept it by extension as well.
+export const isSupportedBackupFile = (file: File): boolean =>
+  file.type === SUPPORTED_UPLOAD_FORMAT ||
+  file.name.toLowerCase().endsWith(".tar");
 
 export interface BackupUploadFileFormData {
   file?: File;

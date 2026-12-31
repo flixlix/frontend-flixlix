@@ -2,6 +2,7 @@ import type { PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, query } from "lit/decorators";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { HASSDomTargetEvent } from "../../common/dom/fire_event";
 import type { LocalizeFunc } from "../../common/translations/localize";
 import "../ha-checkbox";
 import type { HaCheckbox } from "../ha-checkbox";
@@ -14,6 +15,30 @@ import type {
   HaFormIntegerData,
   HaFormIntegerSchema,
 } from "./types";
+
+/**
+ * The value the slider shows: the data, or for a required field without data
+ * its suggested value, default or minimum.
+ */
+export const computeIntegerSliderValue = (
+  schema: HaFormIntegerSchema,
+  data?: HaFormIntegerData
+): number => {
+  if (data !== undefined) {
+    return data;
+  }
+
+  if (!schema.required) {
+    return schema.valueMin || 0;
+  }
+
+  return (
+    (schema.description?.suggested_value as HaFormIntegerData | undefined) ??
+    schema.default ??
+    schema.valueMin ??
+    0
+  );
+};
 
 @customElement("ha-form-integer")
 export class HaFormInteger extends LitElement implements HaFormElement {
@@ -30,8 +55,7 @@ export class HaFormInteger extends LitElement implements HaFormElement {
   @property({ type: Boolean }) public disabled = false;
 
   @query("ha-input, ha-slider", true) private _input?:
-    | HaInput
-    | HTMLInputElement;
+    HaInput | HTMLInputElement;
 
   private _lastValue?: HaFormIntegerData;
 
@@ -66,30 +90,37 @@ export class HaFormInteger extends LitElement implements HaFormElement {
         <div>
           ${this.label}
           <div class="flex">
-            ${!this.schema.required
-              ? html`
-                  <ha-checkbox
-                    @change=${this._handleCheckboxChange}
-                    .checked=${this.data !== undefined}
-                    .disabled=${this.disabled}
-                  ></ha-checkbox>
-                `
-              : ""}
+            ${
+              !this.schema.required
+                ? html`
+                    <ha-checkbox
+                      .accessibleLabel=${this.label ?? ""}
+                      @change=${this._handleCheckboxChange}
+                      .checked=${this.data !== undefined}
+                      .disabled=${this.disabled}
+                    ></ha-checkbox>
+                  `
+                : ""
+            }
             <ha-slider
               labeled
-              .value=${this._value}
+              .value=${computeIntegerSliderValue(this.schema, this.data)}
               .min=${this.schema.valueMin}
               .max=${this.schema.valueMax}
-              .disabled=${this.disabled ||
-              (this.data === undefined && !this.schema.required)}
+              .disabled=${
+                this.disabled ||
+                (this.data === undefined && !this.schema.required)
+              }
               @change=${this._valueChanged}
             ></ha-slider>
           </div>
-          ${this.helper
-            ? html`<ha-input-helper-text .disabled=${this.disabled}
-                >${this.helper}</ha-input-helper-text
-              >`
-            : nothing}
+          ${
+            this.helper
+              ? html`<ha-input-helper-text
+                  >${this.helper}</ha-input-helper-text
+                >`
+              : nothing
+          }
         </div>
       `;
     }
@@ -100,23 +131,27 @@ export class HaFormInteger extends LitElement implements HaFormElement {
         inputMode="numeric"
         .label=${this.label}
         .hint=${this.helper}
-        .value=${this.data !== undefined ? this.data.toString() : ""}
+        .value=${this.data?.toString() ?? ""}
         .disabled=${this.disabled}
         .required=${this.schema.required}
         .autoValidate=${this.schema.required}
-        .validationMessage=${this.schema.required
-          ? this.localize?.("ui.common.error_required")
-          : undefined}
+        .validationMessage=${
+          this.schema.required
+            ? this.localize?.("ui.common.error_required")
+            : undefined
+        }
         @input=${this._valueChanged}
       >
-        ${this.schema.description?.suffix
-          ? html`<span slot="end">${this.schema.description.suffix}</span>`
-          : nothing}
+        ${
+          this.schema.description?.suffix
+            ? html`<span slot="end">${this.schema.description.suffix}</span>`
+            : nothing
+        }
       </ha-input>
     `;
   }
 
-  protected updated(changedProps: PropertyValues): void {
+  protected updated(changedProps: PropertyValues<this>): void {
     if (changedProps.has("schema")) {
       this.toggleAttribute(
         "own-margin",
@@ -126,25 +161,7 @@ export class HaFormInteger extends LitElement implements HaFormElement {
     }
   }
 
-  private get _value() {
-    if (this.data !== undefined) {
-      return this.data;
-    }
-
-    if (!this.schema.required) {
-      return this.schema.valueMin || 0;
-    }
-
-    return (
-      (this.schema.description?.suggested_value !== undefined &&
-        this.schema.description?.suggested_value !== null) ||
-      this.schema.default ||
-      this.schema.valueMin ||
-      0
-    );
-  }
-
-  private _handleCheckboxChange(ev: Event) {
+  private _handleCheckboxChange(ev: HASSDomTargetEvent<HaCheckbox>) {
     const checked = (ev.target as HaCheckbox).checked;
     let value: HaFormIntegerData | undefined;
     if (checked) {
@@ -169,7 +186,9 @@ export class HaFormInteger extends LitElement implements HaFormElement {
     });
   }
 
-  private _valueChanged(ev: InputEvent) {
+  private _valueChanged(
+    ev: InputEvent & HASSDomTargetEvent<HaInput | HTMLInputElement>
+  ) {
     const source = ev.target as HaInput | HTMLInputElement;
     const rawValue = source.value;
 
@@ -199,9 +218,14 @@ export class HaFormInteger extends LitElement implements HaFormElement {
     }
     .flex {
       display: flex;
+      align-items: center;
+      gap: var(--ha-space-3);
     }
     ha-slider {
       flex: 1;
+    }
+    ha-input-helper-text {
+      margin-top: var(--ha-space-1);
     }
   `;
 }

@@ -1,11 +1,15 @@
 import { customElement, property } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { isComponentLoaded } from "../../../common/config/is_component_loaded";
 import type { RouterOptions } from "../../../layouts/hass-router-page";
 import { HassRouterPage } from "../../../layouts/hass-router-page";
-import type { HomeAssistant, Route } from "../../../types";
+import { configContext } from "../../../data/context";
+import type { HomeAssistantConfig, Route } from "../../../types";
 
 @customElement("ha-config-apps")
 class HaConfigApps extends HassRouterPage {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
 
   @property({ type: Boolean }) public narrow = false;
 
@@ -15,6 +19,12 @@ class HaConfigApps extends HassRouterPage {
 
   protected routerOptions: RouterOptions = {
     defaultPage: "installed",
+    beforeRender: () => {
+      if (!isComponentLoaded(this._hassConfig.config, "hassio")) {
+        return "info";
+      }
+      return undefined;
+    },
     routes: {
       installed: {
         tag: "ha-config-apps-installed",
@@ -32,11 +42,14 @@ class HaConfigApps extends HassRouterPage {
         tag: "ha-config-apps-registries",
         load: () => import("./ha-config-apps-registries"),
       },
+      info: {
+        tag: "ha-config-apps-info",
+        load: () => import("./ha-config-apps-info"),
+      },
     },
   };
 
   protected updatePageEl(pageEl) {
-    pageEl.hass = this.hass;
     pageEl.narrow = this.narrow;
     pageEl.isWide = this.isWide;
     pageEl.route = this.routeTail;

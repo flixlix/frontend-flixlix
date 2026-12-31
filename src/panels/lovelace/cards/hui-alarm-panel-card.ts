@@ -1,10 +1,15 @@
 import { mdiClose } from "@mdi/js";
-import type { HassEntity, UnsubscribeFunc } from "home-assistant-js-websocket";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { stateColorCss } from "../../../common/entity/state_color";
@@ -13,22 +18,31 @@ import "../../../components/chips/ha-assist-chip";
 import "../../../components/ha-button";
 import "../../../components/ha-card";
 import "../../../components/ha-state-icon";
-import "../../../components/ha-textfield";
-import type { HaTextField } from "../../../components/ha-textfield";
+import "../../../components/input/ha-input";
+import type { HaInput } from "../../../components/input/ha-input";
 import type { AlarmMode } from "../../../data/alarm_control_panel";
 import {
   ALARM_MODES,
   FORMAT_NUMBER,
   callAlarmAction,
 } from "../../../data/alarm_control_panel";
+import { ConnectionSubscriptionController } from "../../../data/connection-subscription-controller";
+import {
+  apiContext,
+  configContext,
+  formattersContext,
+  uiContext,
+} from "../../../data/context";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import type { ExtEntityRegistryEntry } from "../../../data/entity/entity_registry";
-import {
-  getExtendedEntityRegistryEntry,
-  subscribeEntityRegistry,
-} from "../../../data/entity/entity_registry";
-import type { HomeAssistant } from "../../../types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
+import { subscribeEntityRegistryEntries } from "../../../data/entity/entity_registry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import type { Themes } from "../../../data/ws-themes";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantFormatters,
+} from "../../../types";
 import { findEntities } from "../common/find-entities";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import type { LovelaceCard } from "../types";
@@ -53,7 +67,7 @@ export const ALARM_MODE_STATE_MAP: Record<
 };
 
 export const filterSupportedAlarmStates = (
-  stateObj: HassEntity | undefined,
+  stateObj: HassEntityState | undefined,
   states: AlarmPanelCardConfigState[]
 ): AlarmPanelCardConfigState[] =>
   states.filter(
@@ -97,32 +111,70 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: AlarmPanelCardConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes!: Themes;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _entry?: ExtEntityRegistryEntry | null;
 
   @state() private _value?: string;
 
-  private _unsubEntityRegistry?: UnsubscribeFunc;
-
-  public connectedCallback() {
-    super.connectedCallback();
-    this._subscribeEntityEntry();
-  }
-
-  public disconnectedCallback() {
-    super.disconnectedCallback();
-    this._unsubscribeEntityRegistry();
+  constructor() {
+    super();
+    new ConnectionSubscriptionController(this, {
+      enabled: () => Boolean(this._config?.entity),
+      key: () => this._config?.entity,
+      subscribe: (connection) => {
+        const entityId = this._config!.entity;
+        return subscribeEntityRegistryEntries(
+          connection,
+          { entity_ids: [entityId] },
+          (entries) => {
+            this._entry = entries[entityId];
+          }
+        );
+      },
+    });
   }
 
   public async getCardSize(): Promise<number> {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return 10;
     }
 
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj;
+
+    // Sized before the first update, so the state is not known yet.
+    if (!stateObj && !this.hasUpdated) {
+      return 10;
+    }
 
     return !stateObj || stateObj.attributes.code_format !== FORMAT_NUMBER
       ? 4
@@ -139,92 +191,43 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
     }
 
     this._config = { ...config };
-    this._subscribeEntityEntry();
   }
 
   protected updated(changedProps: PropertyValues): void {
     super.updated(changedProps);
-    if (!this._config || !this.hass) {
+    if (!this._config || !this._themes) {
       return;
     }
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
+    if (!changedProps.has("_themes") && !changedProps.has("_config")) {
+      return;
+    }
+    const oldThemes = changedProps.get("_themes") as Themes | undefined;
     const oldConfig = changedProps.get("_config") as
-      | AlarmPanelCardConfig
-      | undefined;
+      AlarmPanelCardConfig | undefined;
 
     if (
-      !oldHass ||
+      !oldThemes ||
       !oldConfig ||
-      oldHass.themes !== this.hass.themes ||
+      oldThemes !== this._themes ||
       oldConfig.theme !== this._config.theme
     ) {
-      applyThemesOnElement(this, this.hass.themes, this._config.theme);
-    }
-  }
-
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    if (changedProps.has("_config")) {
-      return true;
-    }
-
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-
-    if (
-      !oldHass ||
-      oldHass.themes !== this.hass!.themes ||
-      oldHass.locale !== this.hass!.locale
-    ) {
-      return true;
-    }
-    return (
-      oldHass.states[this._config!.entity] !==
-      this.hass!.states[this._config!.entity]
-    );
-  }
-
-  private async _unsubscribeEntityRegistry() {
-    if (this._unsubEntityRegistry) {
-      this._unsubEntityRegistry();
-      this._unsubEntityRegistry = undefined;
-    }
-  }
-
-  private async _subscribeEntityEntry() {
-    if (!this._config?.entity) {
-      return;
-    }
-    try {
-      this._unsubEntityRegistry = subscribeEntityRegistry(
-        this.hass!.connection,
-        async (entries) => {
-          if (
-            entries.some((entry) => entry.entity_id === this._config!.entity)
-          ) {
-            this._entry = await getExtendedEntityRegistryEntry(
-              this.hass!,
-              this._config!.entity
-            );
-          }
-        }
-      );
-    } catch (_e) {
-      this._entry = null;
+      applyThemesOnElement(this, this._themes, this._config.theme);
     }
   }
 
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
-    const stateObj = this.hass.states[this._config.entity];
+    const stateObj = this._stateObj ?? undefined;
     const states =
       this._config.states ||
       filterSupportedAlarmStates(stateObj, DEFAULT_STATES);
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
@@ -233,11 +236,7 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
 
     const defaultCode = this._entry?.options?.alarm_control_panel?.default_code;
 
-    const name = computeLovelaceEntityName(
-      this.hass,
-      stateObj,
-      this._config.name
-    );
+    const name = this._formatters.formatEntityName(stateObj, this._config.name);
 
     return html`
       <ha-card>
@@ -252,11 +251,7 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
             @click=${this._handleMoreInfo}
             .label=${stateLabel}
           >
-            <ha-state-icon
-              slot="icon"
-              .hass=${this.hass}
-              .stateObj=${stateObj}
-            ></ha-state-icon>
+            <ha-state-icon slot="icon" .stateObj=${stateObj}></ha-state-icon>
           </ha-assist-chip>
         </h1>
         <div id="armActions" class="actions">
@@ -269,7 +264,7 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
                 .action=${stateAction}
                 @click=${this._handleActionClick}
                 appearance="filled"
-                size="small"
+                size="s"
                 variant=${stateAction === "disarm" ? "danger" : "brand"}
               >
                 ${this._actionDisplay(stateAction)}
@@ -277,50 +272,57 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
             `
           )}
         </div>
-        ${!stateObj.attributes.code_format || defaultCode
-          ? nothing
-          : html`
-              <ha-textfield
-                .value=${this._value || ""}
-                @input=${this._handleInput}
-                .label=${this.hass.localize("ui.card.alarm_control_panel.code")}
-                type="password"
-                .inputMode=${stateObj.attributes.code_format === FORMAT_NUMBER
-                  ? "numeric"
-                  : "text"}
-              ></ha-textfield>
-            `}
-        ${stateObj.attributes.code_format !== FORMAT_NUMBER || defaultCode
-          ? nothing
-          : html`
-              <div class="keypad">
-                ${BUTTONS.map((value) =>
-                  value === ""
-                    ? html`<span></span>`
-                    : value === "clear"
-                      ? html`
-                          <ha-control-button
-                            @click=${this._handlePadClick}
-                            class="clear"
-                            .value=${value}
-                            .disabled=${!this._value}
-                            .label=${this.hass!.localize("ui.common.clear")}
-                          >
-                            <ha-svg-icon path=${mdiClose}></ha-svg-icon>
-                          </ha-control-button>
-                        `
-                      : html`
-                          <ha-control-button
-                            .value=${value}
-                            @click=${this._handlePadClick}
-                            .label=${value}
-                          >
-                            ${value}
-                          </ha-control-button>
-                        `
-                )}
-              </div>
-            `}
+        ${
+          !stateObj.attributes.code_format || defaultCode
+            ? nothing
+            : html`
+                <ha-input
+                  .value=${this._value || ""}
+                  @input=${this._handleInput}
+                  .label=${this._localize("ui.card.alarm_control_panel.code")}
+                  type="password"
+                  autocomplete="one-time-code"
+                  .inputmode=${
+                    stateObj.attributes.code_format === FORMAT_NUMBER
+                      ? "numeric"
+                      : "text"
+                  }
+                ></ha-input>
+              `
+        }
+        ${
+          stateObj.attributes.code_format !== FORMAT_NUMBER || defaultCode
+            ? nothing
+            : html`
+                <div class="keypad">
+                  ${BUTTONS.map((value) =>
+                    value === ""
+                      ? html`<span></span>`
+                      : value === "clear"
+                        ? html`
+                            <ha-control-button
+                              @click=${this._handlePadClick}
+                              class="clear"
+                              .value=${value}
+                              .disabled=${!this._value}
+                              .label=${this._localize("ui.common.clear")}
+                            >
+                              <ha-svg-icon path=${mdiClose}></ha-svg-icon>
+                            </ha-control-button>
+                          `
+                        : html`
+                            <ha-control-button
+                              .value=${value}
+                              @click=${this._handlePadClick}
+                              .label=${value}
+                            >
+                              ${value}
+                            </ha-control-button>
+                          `
+                  )}
+                </div>
+              `
+        }
       </ha-card>
     `;
   }
@@ -328,19 +330,19 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
   private _actionDisplay(
     entityState: NonNullable<AlarmPanelCardConfig["states"]>[number]
   ): string {
-    return this.hass!.localize(`ui.card.alarm_control_panel.${entityState}`);
+    return this._localize(`ui.card.alarm_control_panel.${entityState}`);
   }
 
   private _stateDisplay(entityState: string): string {
     return entityState === UNAVAILABLE
-      ? this.hass!.localize("state.default.unavailable")
-      : this.hass!.localize(
+      ? this._localize("state.default.unavailable")
+      : this._localize(
           `component.alarm_control_panel.entity_component._.state.${entityState}`
         ) || entityState;
   }
 
   private _handleInput(e: Event): void {
-    this._value = (e.currentTarget as HaTextField).value;
+    this._value = (e.currentTarget as HaInput).value;
   }
 
   private _handlePadClick(e: MouseEvent): void {
@@ -350,7 +352,7 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
 
   private _handleActionClick(e: MouseEvent): void {
     callAlarmAction(
-      this.hass!,
+      this._api,
       this._config!.entity,
       (e.currentTarget! as any).action,
       this._value || undefined
@@ -395,6 +397,14 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
       animation: pulse 1s infinite;
     }
 
+    @media (prefers-reduced-motion: reduce) {
+      .triggered,
+      .arming,
+      .pending {
+        animation: none;
+      }
+    }
+
     @keyframes pulse {
       0% {
         opacity: 1;
@@ -407,26 +417,26 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
       }
     }
 
-    ha-textfield {
-      display: block;
-      margin: 8px;
+    ha-input {
+      margin: var(--ha-space-2);
       max-width: 150px;
       text-align: center;
+      --ha-input-padding-bottom: 0;
     }
 
     .state {
-      margin-left: 16px;
-      margin-inline-start: 16px;
+      margin-left: var(--ha-space-4);
+      margin-inline-start: var(--ha-space-4);
       margin-inline-end: initial;
       position: relative;
-      bottom: 16px;
+      bottom: var(--ha-space-4);
       color: var(--alarm-state-color);
       animation: none;
     }
 
     .keypad {
       --keypad-columns: 3;
-      padding: 12px;
+      padding: var(--ha-space-3);
       display: grid;
       grid-template-columns: repeat(var(--keypad-columns), auto);
       grid-auto-rows: auto;
@@ -453,10 +463,11 @@ class HuiAlarmPanelCard extends LitElement implements LovelaceCard {
       display: flex;
       flex-wrap: wrap;
       justify-content: center;
+      align-items: center;
     }
 
     .actions ha-button {
-      margin: 0 4px 4px;
+      margin: var(--ha-space-1);
     }
   `;
 }

@@ -9,8 +9,8 @@ import {
   mdiWaterPercent,
 } from "@mdi/js";
 import type {
-  HassEntityAttributeBase,
-  HassEntityBase,
+  HassEntityStateAttributeBase,
+  HassEntityStateBase,
 } from "home-assistant-js-websocket";
 
 export const HVAC_MODES = [
@@ -37,15 +37,14 @@ export type HvacAction =
   | "off"
   | "preheating";
 
-export type ClimateEntity = HassEntityBase & {
-  attributes: HassEntityAttributeBase & {
-    hvac_mode: HvacMode;
+export type ClimateEntity = HassEntityStateBase & {
+  attributes: HassEntityStateAttributeBase & {
     hvac_modes: HvacMode[];
     hvac_action?: HvacAction;
-    current_temperature: number;
+    current_temperature?: number;
     min_temp: number;
     max_temp: number;
-    temperature: number;
+    temperature?: number;
     target_temp_step?: number;
     target_temp_high?: number;
     target_temp_low?: number;
@@ -68,18 +67,7 @@ export type ClimateEntity = HassEntityBase & {
   };
 };
 
-export const enum ClimateEntityFeature {
-  TARGET_TEMPERATURE = 1,
-  TARGET_TEMPERATURE_RANGE = 2,
-  TARGET_HUMIDITY = 4,
-  FAN_MODE = 8,
-  PRESET_MODE = 16,
-  SWING_MODE = 32,
-  AUX_HEAT = 64,
-  TURN_OFF = 128,
-  TURN_ON = 256,
-  SWING_HORIZONTAL_MODE = 512,
-}
+export { ClimateEntityFeature } from "./feature/climate_entity_feature";
 
 const hvacModeOrdering = HVAC_MODES.reduce(
   (order, mode, index) => {
@@ -115,3 +103,23 @@ export const CLIMATE_HVAC_MODE_ICONS: Record<HvacMode, string> = {
 
 export const climateHvacModeIcon = (mode: string) =>
   CLIMATE_HVAC_MODE_ICONS[mode] || mdiThermostat;
+
+export type ClimateTarget = "value" | "low" | "high";
+
+/**
+ * The targets to change when one target is set. A low or high target that
+ * passes the other one pushes it along, so the range never ends up inverted.
+ */
+export const pushTargetTemperature = (
+  current: Partial<Record<ClimateTarget, number>>,
+  target: ClimateTarget,
+  value: number
+): Partial<Record<ClimateTarget, number>> => {
+  if (target === "low" && current.high != null && value > current.high) {
+    return { low: value, high: value };
+  }
+  if (target === "high" && current.low != null && value < current.low) {
+    return { low: value, high: value };
+  }
+  return { [target]: value };
+};

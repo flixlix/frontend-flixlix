@@ -4,14 +4,15 @@ import { ifDefined } from "lit/directives/if-defined";
 import memoizeOne from "memoize-one";
 import { fireEvent } from "../common/dom/fire_event";
 import "./ha-dropdown";
+import type { HaDropdownSelectEvent } from "./ha-dropdown";
 import "./ha-dropdown-item";
 import "./ha-input-helper-text";
 import "./ha-picker-field";
-import type { HaPickerField } from "./ha-picker-field";
+import type { HaPickerField, PickerValueRenderer } from "./ha-picker-field";
 import "./ha-svg-icon";
 
 export interface HaSelectOption {
-  value: string;
+  value: string | number;
   label?: string;
   secondary?: string;
   iconPath?: string;
@@ -34,13 +35,14 @@ export type HaSelectSelectEvent<
 export class HaSelect extends LitElement {
   @property({ type: Boolean }) public clearable = false;
 
-  @property({ attribute: false }) public options?: HaSelectOption[] | string[];
+  @property({ attribute: false }) public options?:
+    HaSelectOption[] | string[] | number[];
 
   @property() public label?: string;
 
   @property() public helper?: string;
 
-  @property() public value?: string;
+  @property() public value?: string | number;
 
   @property({ type: Boolean }) public required = false;
 
@@ -52,26 +54,63 @@ export class HaSelect extends LitElement {
 
   private _getValueLabel = memoizeOne(
     (
-      options: HaSelectOption[] | string[] | undefined,
-      value: string | undefined
+      options: HaSelectOption[] | string[] | number[] | undefined,
+      value: string | number | undefined
     ) => {
-      if (!options || !value) {
-        return value;
+      // just in case value is a number, convert it to string to avoid falsy value
+      const valueStr = value !== undefined ? String(value) : undefined;
+      if (!options || !valueStr) {
+        return valueStr;
       }
 
       for (const option of options) {
+        const simpleOption = ["string", "number"].includes(typeof option);
         if (
-          (typeof option === "string" && option === value) ||
-          (typeof option !== "string" && option.value === value)
+          (simpleOption && option === valueStr) ||
+          (!simpleOption &&
+            String((option as HaSelectOption).value) === valueStr)
         ) {
-          return typeof option === "string"
+          return simpleOption
             ? option
-            : option.label || option.value;
+            : (option as HaSelectOption).label ||
+                (option as HaSelectOption).value;
         }
       }
 
-      return value;
+      return valueStr;
     }
+  );
+
+  private _getValueIconPath = memoizeOne(
+    (
+      options: HaSelectOption[] | string[] | number[] | undefined,
+      value: string | number | undefined
+    ) => {
+      const valueStr = value !== undefined ? String(value) : undefined;
+      if (!options || !valueStr) {
+        return undefined;
+      }
+
+      for (const option of options) {
+        if (typeof option === "object" && String(option.value) === valueStr) {
+          return option.iconPath;
+        }
+      }
+
+      return undefined;
+    }
+  );
+
+  // Rendered in the shadow root of ha-picker-field, which styles .value-with-icon
+  private _getValueRenderer = memoizeOne(
+    (iconPath: string | undefined): PickerValueRenderer | undefined =>
+      iconPath
+        ? (value) =>
+            html`<span slot="headline" class="value-with-icon"
+              ><ha-svg-icon .path=${iconPath}></ha-svg-icon
+              ><span>${value}</span></span
+            >`
+        : undefined
   );
 
   protected override render() {
@@ -87,35 +126,43 @@ export class HaSelect extends LitElement {
         @wa-hide=${this._handleHide}
       >
         ${this._renderField()}
-        ${this.options
-          ? this.options.map(
-              (option) => html`
-                <ha-dropdown-item
-                  .value=${typeof option === "string" ? option : option.value}
-                  .disabled=${typeof option === "string"
-                    ? false
-                    : (option.disabled ?? false)}
-                  .selected=${this.value ===
-                  (typeof option === "string" ? option : option.value)}
-                >
-                  ${option.iconPath
-                    ? html`<ha-svg-icon
-                        slot="icon"
-                        .path=${option.iconPath}
-                      ></ha-svg-icon>`
-                    : nothing}
-                  <div class="content">
-                    ${typeof option === "string"
-                      ? option
-                      : option.label || option.value}
-                    ${option.secondary
-                      ? html`<div class="secondary">${option.secondary}</div>`
-                      : nothing}
-                  </div>
-                </ha-dropdown-item>
-              `
-            )
-          : html`<slot></slot>`}
+        ${
+          this.options
+            ? this.options.map((option) => {
+                const simpleOption = ["string", "number"].includes(
+                  typeof option
+                );
+                return html`
+                  <ha-dropdown-item
+                    .value=${simpleOption ? option : option.value}
+                    .disabled=${simpleOption ? false : (option.disabled ?? false)}
+                    .selected=${
+                      this.value === (simpleOption ? option : option.value)
+                    }
+                  >
+                    ${
+                      option.iconPath
+                        ? html`<ha-svg-icon
+                            slot="icon"
+                            .path=${option.iconPath}
+                          ></ha-svg-icon>`
+                        : nothing
+                    }
+                    <div class="content">
+                      ${simpleOption ? option : option.label || option.value}
+                      ${
+                        option.secondary
+                          ? html`<div class="secondary">
+                              ${option.secondary}
+                            </div>`
+                          : nothing
+                      }
+                    </div>
+                  </ha-dropdown-item>
+                `;
+              })
+            : html`<slot></slot>`
+        }
       </ha-dropdown>
       ${this._renderHelper()}
     `;
@@ -123,6 +170,7 @@ export class HaSelect extends LitElement {
 
   private _renderField() {
     const valueLabel = this._getValueLabel(this.options, this.value);
+    const valueIconPath = this._getValueIconPath(this.options, this.value);
 
     return html`
       <ha-picker-field
@@ -130,16 +178,19 @@ export class HaSelect extends LitElement {
         type="button"
         class=${this._opened ? "opened" : ""}
         compact
-        aria-label=${ifDefined(this.label)}
+        aria-label=${ifDefined(this.ariaLabel || this.label)}
         @clear=${this._clearValue}
         .label=${this.label}
         .value=${valueLabel}
+        .valueRenderer=${this._getValueRenderer(valueIconPath)}
         .required=${this.required}
         .disabled=${this.disabled}
-        .hideClearIcon=${!this.clearable ||
-        this.required ||
-        this.disabled ||
-        !this.value}
+        .hideClearIcon=${
+          !this.clearable ||
+          this.required ||
+          this.disabled ||
+          !String(this.value)
+        }
       >
       </ha-picker-field>
     `;
@@ -147,13 +198,11 @@ export class HaSelect extends LitElement {
 
   private _renderHelper() {
     return this.helper
-      ? html`<ha-input-helper-text .disabled=${this.disabled}
-          >${this.helper}</ha-input-helper-text
-        >`
+      ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
       : nothing;
   }
 
-  private _handleSelect(ev: CustomEvent<{ item: { value: string } }>) {
+  private _handleSelect(ev: HaDropdownSelectEvent<string | number>) {
     ev.stopPropagation();
     const value = ev.detail.item.value;
     if (value === this.value) {
@@ -186,9 +235,6 @@ export class HaSelect extends LitElement {
     :host {
       position: relative;
     }
-    ha-picker-field.opened {
-      --mdc-text-field-idle-line-color: var(--primary-color);
-    }
     ha-dropdown-item .content {
       display: flex;
       gap: var(--ha-space-1);
@@ -216,6 +262,6 @@ declare global {
   }
 
   interface HASSDomEvents {
-    selected: { value: string | undefined };
+    selected: { value: string | number | undefined };
   }
 }

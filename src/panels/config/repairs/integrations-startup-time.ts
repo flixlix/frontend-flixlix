@@ -1,10 +1,19 @@
+import type { ContextType } from "@lit/context";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-card";
-import "../../../components/ha-list";
-import "../../../components/ha-md-list";
-import "../../../components/ha-md-list-item";
+import "../../../components/item/ha-list-item-button";
+import "../../../components/list/ha-list-base";
+import {
+  apiContext,
+  brandsAccessTokenContext,
+  configContext,
+  uiContext,
+} from "../../../data/context";
 import type {
   IntegrationManifest,
   IntegrationSetup,
@@ -14,21 +23,41 @@ import {
   fetchIntegrationManifests,
   fetchIntegrationSetups,
 } from "../../../data/integration";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantConfig } from "../../../types";
 import { brandsUrl } from "../../../util/brands-url";
-import { documentationUrl } from "../../../util/documentation-url";
+import { documentationUrlForVersion } from "../../../util/documentation-url";
 
 @customElement("integrations-startup-time")
 class IntegrationsStartupTime extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: HomeAssistantConfig;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() private _manifests?: Record<string, IntegrationManifest>;
 
   @state() private _setups?: IntegrationSetup[];
 
-  protected firstUpdated(changedProps: PropertyValues) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     this._fetchManifests();
     this._fetchSetups();
@@ -40,18 +69,22 @@ class IntegrationsStartupTime extends LitElement {
     }
 
     return html`
-      <ha-md-list>
+      <ha-list-base>
         ${this._setups?.map((setup) => {
           const manifest = this._manifests && this._manifests[setup.domain];
-          const docLink = manifest
-            ? manifest.is_built_in
-              ? documentationUrl(this.hass, `/integrations/${manifest.domain}`)
-              : manifest.documentation
-            : "";
+          const docLink =
+            (manifest
+              ? manifest.is_built_in
+                ? documentationUrlForVersion(
+                    this._config.config.version,
+                    `/integrations/${manifest.domain}`
+                  )
+                : manifest.documentation
+              : "") || "";
 
           const setupSeconds = setup.seconds?.toFixed(2);
           return html`
-            <ha-md-list-item .href=${docLink} type="link" target="_blank">
+            <ha-list-item-button .href=${docLink} target="_blank">
               <img
                 alt=""
                 loading="lazy"
@@ -59,38 +92,38 @@ class IntegrationsStartupTime extends LitElement {
                   {
                     domain: setup.domain,
                     type: "icon",
-                    darkOptimized: this.hass.themes?.darkMode,
+                    darkOptimized: this._darkMode,
                   },
-                  this.hass.auth.data.hassUrl
+                  this._config.auth?.data.hassUrl
                 )}
                 crossorigin="anonymous"
                 referrerpolicy="no-referrer"
                 slot="start"
               />
-              <span>
-                ${domainToName(this.hass.localize, setup.domain, manifest)}
+              <span slot="headline">
+                ${domainToName(this._localize, setup.domain, manifest)}
               </span>
               <span slot="supporting-text">${setup.domain}</span>
-              <div slot="end">
+              <span slot="end">
                 ${setupSeconds ? html`${setupSeconds} s` : ""}
-              </div>
-            </ha-md-list-item>
+              </span>
+            </ha-list-item-button>
           `;
         })}
-      </ha-md-list>
+      </ha-list-base>
     `;
   }
 
   private async _fetchManifests() {
     const manifests = {};
-    for (const manifest of await fetchIntegrationManifests(this.hass)) {
+    for (const manifest of await fetchIntegrationManifests(this._api.callWS)) {
       manifests[manifest.domain] = manifest;
     }
     this._manifests = manifests;
   }
 
   private async _fetchSetups() {
-    const setups = await fetchIntegrationSetups(this.hass);
+    const setups = await fetchIntegrationSetups(this._api.callWS);
     this._setups = setups.sort((a, b) => {
       if (a.seconds === b.seconds) {
         return 0;
@@ -112,7 +145,7 @@ class IntegrationsStartupTime extends LitElement {
       max-width: 40px;
       border-radius: var(--ha-border-radius-square);
     }
-    div[slot="end"] {
+    span[slot="end"] {
       font-size: var(--ha-font-size-s);
     }
   `;

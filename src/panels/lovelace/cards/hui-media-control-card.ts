@@ -1,27 +1,41 @@
-import "@material/mwc-linear-progress/mwc-linear-progress";
-import type { LinearProgress } from "@material/mwc-linear-progress/mwc-linear-progress";
+import { ResizeController } from "@lit-labs/observers/resize-controller";
 import {
   mdiDotsVertical,
   mdiPlayBoxMultiple,
   mdiSpeakerMultiple,
 } from "@mdi/js";
+import type { HassConfig } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, query, state } from "lit/decorators";
+import { customElement, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import { applyThemesOnElement } from "../../../common/dom/apply_themes_on_element";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { stateActive } from "../../../common/entity/state_active";
 import { supportsFeature } from "../../../common/entity/supports-feature";
 import { extractColors } from "../../../common/image/extract_color";
-import { debounce } from "../../../common/util/debounce";
+import { MediaProgressController } from "../../../common/controllers/media-progress-controller";
 import "../../../components/ha-card";
 import "../../../components/ha-icon-button";
+import "../../../components/ha-slider";
+import type { HaSlider } from "../../../components/ha-slider";
 import "../../../components/ha-state-icon";
 import { showJoinMediaPlayersDialog } from "../../../components/media-player/show-join-media-players-dialog";
 import { showMediaBrowserDialog } from "../../../components/media-player/show-media-browser-dialog";
-import { isUnavailableState } from "../../../data/entity/entity";
+import {
+  apiContext,
+  configContext,
+  connectionContext,
+  formattersContext,
+  uiContext,
+} from "../../../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../../../data/entity/entity";
 import type {
   MediaPickedEvent,
   MediaPlayerEntity,
@@ -30,15 +44,20 @@ import {
   cleanupMediaTitle,
   computeMediaControls,
   computeMediaDescription,
-  getCurrentProgress,
   handleMediaControlClick,
   MediaPlayerEntityFeature,
   mediaPlayerPlayMedia,
+  removeSecondaryStopControl,
 } from "../../../data/media-player";
-import type { HomeAssistant } from "../../../types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import type { Themes } from "../../../data/ws-themes";
+import type {
+  HomeAssistant,
+  HomeAssistantApi,
+  HomeAssistantConnection,
+  HomeAssistantFormatters,
+} from "../../../types";
 import { findEntities } from "../common/find-entities";
-import { hasConfigOrEntityChanged } from "../common/has-changed";
 import "../components/hui-marquee";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import type { LovelaceCard, LovelaceCardEditor } from "../types";
@@ -69,9 +88,44 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     return { type: "media-control", entity: foundEntities[0] || "" };
   }
 
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @state() private _config?: MediaControlCardConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: MediaPlayerEntity | null;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ hassUrl }) => hassUrl,
+  })
+  private _hassUrl!: HomeAssistantConnection["hassUrl"];
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes,
+  })
+  private _themes!: Themes;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _foregroundColor?: string;
 
@@ -83,13 +137,23 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
 
   @state() private _cardHeight = 0;
 
-  @query("mwc-linear-progress") private _progressBar?: LinearProgress;
+  @query("ha-slider") private _progressBar?: HaSlider;
+
+  @query("ha-card") private _card?: HTMLElement;
 
   @state() private _marqueeActive = false;
 
-  private _progressInterval?: number;
+  private _progressController = new MediaProgressController(this, {
+    getStateObj: () => this._stateObj ?? undefined,
+    getSlider: () => this._progressBar,
+  });
 
-  private _resizeObserver?: ResizeObserver;
+  // Observe ha-card itself: it isn't rendered while the entity is missing, so
+  // it can appear after the first render.
+  private _resizeController = new ResizeController(this, {
+    target: null,
+    callback: () => this._measureCard(),
+  });
 
   public getCardSize(): number {
     return 3;
@@ -101,64 +165,25 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     }
 
     this._config = config;
-
-    this.updateComplete.then(() => this._measureCard());
-  }
-
-  public connectedCallback(): void {
-    super.connectedCallback();
-    this.updateComplete.then(() => this._attachObserver());
-
-    if (!this.hass || !this._config) {
-      return;
-    }
-
-    const stateObj = this._stateObj;
-
-    if (!stateObj) {
-      return;
-    }
-
-    if (
-      !this._progressInterval &&
-      this._showProgressBar &&
-      stateObj.state === "playing"
-    ) {
-      this._progressInterval = window.setInterval(
-        () => this._updateProgressBar(),
-        1000
-      );
-    }
-  }
-
-  public disconnectedCallback(): void {
-    super.disconnectedCallback();
-    if (this._progressInterval) {
-      clearInterval(this._progressInterval);
-      this._progressInterval = undefined;
-    }
-    if (this._resizeObserver) {
-      this._resizeObserver.disconnect();
-    }
   }
 
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config) {
       return nothing;
     }
     const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
     const imageStyle = {
       "background-image": this._image
-        ? `url(${this.hass.hassUrl(this._image)})`
+        ? `url(${this._hassUrl(this._image)})`
         : "none",
       width: `${this._cardHeight}px`,
       "background-color": this._backgroundColor || "",
@@ -174,14 +199,20 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     const entityState = stateObj.state;
 
     const isOffState =
-      !stateActive(stateObj) && !isUnavailableState(entityState);
+      !stateActive(stateObj) &&
+      entityState !== UNAVAILABLE &&
+      entityState !== UNKNOWN;
     const isUnavailable =
-      isUnavailableState(entityState) ||
+      entityState === UNAVAILABLE ||
       (isOffState &&
         !supportsFeature(stateObj, MediaPlayerEntityFeature.TURN_ON));
     const hasNoImage = !this._image;
-    const controls = computeMediaControls(stateObj, false);
+    const controls = removeSecondaryStopControl(
+      stateObj,
+      computeMediaControls(stateObj, false)
+    );
     const showControls =
+      !isUnavailable &&
       controls &&
       (!this._veryNarrow ||
         isOffState ||
@@ -194,7 +225,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     const groupMembers = stateObj.attributes.group_members?.length;
 
     return html`
-      <ha-card>
+      <ha-card ${this._resizeController.target()}>
         <div
           class="background ${classMap({
             "no-image": hasNoImage,
@@ -215,14 +246,16 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
             })}
           ></div>
           <div class="image" style=${styleMap(imageStyle)}></div>
-          ${hasNoImage
-            ? ""
-            : html`
-                <div
-                  class="color-gradient"
-                  style=${styleMap(gradientStyle)}
-                ></div>
-              `}
+          ${
+            hasNoImage
+              ? ""
+              : html`
+                  <div
+                    class="color-gradient"
+                    style=${styleMap(gradientStyle)}
+                  ></div>
+                `
+          }
         </div>
         <div
           class="player ${classMap({
@@ -236,23 +269,15 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
         >
           <div class="top-info">
             <div class="icon-name">
-              <ha-state-icon
-                class="icon"
-                .stateObj=${stateObj}
-                .hass=${this.hass}
-              ></ha-state-icon>
+              <ha-state-icon class="icon" .stateObj=${stateObj}></ha-state-icon>
               <div>
-                ${computeLovelaceEntityName(
-                  this.hass,
-                  this.hass!.states[this._config!.entity],
-                  this._config.name
-                )}
+                ${this._formatters.formatEntityName(stateObj, this._config.name)}
               </div>
             </div>
             <div>
               <ha-icon-button
                 .path=${mdiDotsVertical}
-                .label=${this.hass.localize(
+                .label=${this._localize(
                   "ui.panel.lovelace.cards.show_more_info"
                 )}
                 class="more-info"
@@ -260,155 +285,160 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
               ></ha-icon-button>
             </div>
           </div>
-          ${!isUnavailable &&
-          (mediaDescription || mediaTitleClean || showControls)
-            ? html`
-                <div>
-                  <div class="title-controls">
-                    ${!mediaDescription && !mediaTitleClean
-                      ? ""
-                      : html`
-                          <div class="media-info">
-                            <hui-marquee
-                              .text=${mediaTitleClean || mediaDescription}
-                              .active=${this._marqueeActive}
-                              @mouseover=${this._marqueeMouseOver}
-                              @mouseleave=${this._marqueeMouseLeave}
-                            ></hui-marquee>
-                            ${!mediaTitleClean ? "" : mediaDescription}
-                          </div>
-                        `}
-                    ${!showControls
-                      ? ""
-                      : html`
-                          <div class="controls">
-                            <div class="start">
-                              ${controls!.map(
-                                (control) => html`
-                                  <ha-icon-button
-                                    .label=${this.hass.localize(
-                                      `ui.card.media_player.${control.action}`
-                                    )}
-                                    .path=${control.icon}
-                                    action=${control.action}
-                                    @click=${this._handleClick}
-                                  >
-                                  </ha-icon-button>
-                                `
-                              )}
-                            </div>
-                            <div class="end">
-                              ${supportsFeature(
-                                stateObj,
-                                MediaPlayerEntityFeature.BROWSE_MEDIA
-                              )
-                                ? html`
-                                    <ha-icon-button
-                                      class="browse-media"
-                                      .label=${this.hass.localize(
-                                        "ui.card.media_player.browse_media"
-                                      )}
-                                      .path=${mdiPlayBoxMultiple}
-                                      @click=${this._handleBrowseMedia}
-                                    ></ha-icon-button>
-                                  `
-                                : ""}
-                              ${supportsFeature(
-                                stateObj,
-                                MediaPlayerEntityFeature.GROUPING
-                              )
-                                ? html`
-                                    <ha-icon-button
-                                      class="join-media"
-                                      .label=${this.hass.localize(
-                                        "ui.card.media_player.join"
-                                      )}
-                                      @click=${this._handleJoinMediaPlayers}
-                                    >
-                                      <ha-svg-icon
-                                        .path=${mdiSpeakerMultiple}
-                                      ></ha-svg-icon>
-                                      ${groupMembers && groupMembers > 1
-                                        ? html`<span class="badge">
-                                            ${stateObj.attributes.group_members
-                                              ?.length}
-                                          </span>`
-                                        : nothing}
-                                    </ha-icon-button>
-                                  `
-                                : ""}
-                            </div>
-                          </div>
-                        `}
+          ${
+            !isUnavailable &&
+            (mediaDescription || mediaTitleClean || showControls)
+              ? html`
+                  <div>
+                    <div class="title-controls">
+                      ${
+                        !mediaDescription && !mediaTitleClean
+                          ? ""
+                          : html`
+                              <div class="media-info">
+                                <hui-marquee
+                                  .text=${mediaTitleClean || mediaDescription}
+                                  .active=${this._marqueeActive}
+                                  @mouseover=${this._marqueeMouseOver}
+                                  @mouseleave=${this._marqueeMouseLeave}
+                                ></hui-marquee>
+                                ${!mediaTitleClean ? "" : mediaDescription}
+                              </div>
+                            `
+                      }
+                      ${
+                        !showControls
+                          ? ""
+                          : html`
+                              <div class="controls">
+                                <div class="start">
+                                  ${controls!.map(
+                                    (control) => html`
+                                      <ha-icon-button
+                                        .label=${this._localize(
+                                          `ui.card.media_player.${control.action}`
+                                        )}
+                                        .path=${control.icon}
+                                        action=${control.action}
+                                        @click=${this._handleClick}
+                                      >
+                                      </ha-icon-button>
+                                    `
+                                  )}
+                                </div>
+                                <div class="end">
+                                  ${
+                                    supportsFeature(
+                                      stateObj,
+                                      MediaPlayerEntityFeature.BROWSE_MEDIA
+                                    )
+                                      ? html`
+                                          <ha-icon-button
+                                            class="browse-media"
+                                            .label=${this._localize(
+                                              "ui.card.media_player.browse_media"
+                                            )}
+                                            .path=${mdiPlayBoxMultiple}
+                                            @click=${this._handleBrowseMedia}
+                                          ></ha-icon-button>
+                                        `
+                                      : ""
+                                  }
+                                  ${
+                                    supportsFeature(
+                                      stateObj,
+                                      MediaPlayerEntityFeature.GROUPING
+                                    )
+                                      ? html`
+                                          <ha-icon-button
+                                            class="join-media"
+                                            .label=${this._localize(
+                                              "ui.card.media_player.join"
+                                            )}
+                                            @click=${this._handleJoinMediaPlayers}
+                                          >
+                                            <ha-svg-icon
+                                              .path=${mdiSpeakerMultiple}
+                                            ></ha-svg-icon>
+                                            ${
+                                              groupMembers && groupMembers > 1
+                                                ? html`<span class="badge">
+                                                    ${
+                                                      stateObj.attributes
+                                                        .group_members?.length
+                                                    }
+                                                  </span>`
+                                                : nothing
+                                            }
+                                          </ha-icon-button>
+                                        `
+                                      : ""
+                                  }
+                                </div>
+                              </div>
+                            `
+                      }
+                    </div>
+                    ${
+                      !this._showProgressBar
+                        ? ""
+                        : html`
+                            <ha-slider
+                              min="0"
+                              max=${stateObj.attributes.media_duration || 0}
+                              step="1"
+                              style=${styleMap({
+                                "--ha-slider-indicator-color":
+                                  this._foregroundColor ||
+                                  "var(--accent-color)",
+                                cursor: supportsFeature(
+                                  stateObj,
+                                  MediaPlayerEntityFeature.SEEK
+                                )
+                                  ? "pointer"
+                                  : "initial",
+                              })}
+                              @change=${this._handleSeek}
+                            >
+                            </ha-slider>
+                          `
+                    }
                   </div>
-                  ${!this._showProgressBar
-                    ? ""
-                    : html`
-                        <mwc-linear-progress
-                          determinate
-                          style=${styleMap({
-                            "--mdc-theme-primary":
-                              this._foregroundColor || "var(--accent-color)",
-                            cursor: supportsFeature(
-                              stateObj,
-                              MediaPlayerEntityFeature.SEEK
-                            )
-                              ? "pointer"
-                              : "initial",
-                          })}
-                          @click=${this._handleSeek}
-                        >
-                        </mwc-linear-progress>
-                      `}
-                </div>
-              `
-            : ""}
+                `
+              : ""
+          }
         </div>
       </ha-card>
     `;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return (
-      hasConfigOrEntityChanged(this, changedProps) ||
-      changedProps.size > 1 ||
-      !changedProps.has("hass")
-    );
-  }
-
-  protected firstUpdated(): void {
-    this._attachObserver();
-    this._measureCard();
-  }
-
-  public willUpdate(changedProps: PropertyValues): void {
-    super.willUpdate(changedProps);
-
+  // Runs after the consume transform has refreshed _stateObj for a new config, which
+  // happens after willUpdate.
+  protected update(changedProps: PropertyValues): void {
     if (
-      !this._config ||
-      !this.hass ||
-      (!changedProps.has("_config") && !changedProps.has("hass"))
+      this._config &&
+      (changedProps.has("_config") || changedProps.has("_stateObj"))
     ) {
-      return;
+      this._updateColors(changedProps);
     }
+    super.update(changedProps);
+  }
 
+  private _updateColors(changedProps: PropertyValues): void {
     const stateObj = this._stateObj;
 
     if (!stateObj) {
-      if (this._progressInterval) {
-        clearInterval(this._progressInterval);
-        this._progressInterval = undefined;
-      }
       this._foregroundColor = undefined;
       this._backgroundColor = undefined;
       return;
     }
 
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
+    const oldStateObj = changedProps.get("_stateObj") as
+      MediaPlayerEntity | null | undefined;
 
     const oldImage =
-      oldHass?.states[this._config.entity]?.attributes.entity_picture_local ||
-      oldHass?.states[this._config.entity]?.attributes.entity_picture;
+      oldStateObj?.attributes.entity_picture_local ||
+      oldStateObj?.attributes.entity_picture;
 
     if (!this._image) {
       this._foregroundColor = undefined;
@@ -424,54 +454,27 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
   protected updated(changedProps: PropertyValues) {
     if (
       !this._config ||
-      !this.hass ||
-      !this._stateObj ||
-      (!changedProps.has("_config") && !changedProps.has("hass"))
+      !this._themes ||
+      (!changedProps.has("_config") && !changedProps.has("_themes"))
     ) {
       return;
     }
 
-    const stateObj = this._stateObj;
-
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
+    const oldThemes = changedProps.get("_themes") as Themes | undefined;
     const oldConfig = changedProps.get("_config") as
-      | MediaControlCardConfig
-      | undefined;
+      MediaControlCardConfig | undefined;
 
     if (
-      !oldHass ||
+      !oldThemes ||
       !oldConfig ||
-      oldHass.themes !== this.hass.themes ||
+      oldThemes !== this._themes ||
       oldConfig.theme !== this._config.theme
     ) {
-      applyThemesOnElement(this, this.hass.themes, this._config.theme);
-    }
-
-    this._updateProgressBar();
-
-    if (
-      !this._progressInterval &&
-      this._showProgressBar &&
-      stateObj.state === "playing"
-    ) {
-      this._progressInterval = window.setInterval(
-        () => this._updateProgressBar(),
-        1000
-      );
-    } else if (
-      this._progressInterval &&
-      (!this._showProgressBar || stateObj.state !== "playing")
-    ) {
-      clearInterval(this._progressInterval);
-      this._progressInterval = undefined;
+      applyThemesOnElement(this, this._themes, this._config.theme);
     }
   }
 
   private get _image() {
-    if (!this.hass || !this._config) {
-      return undefined;
-    }
-
     const stateObj = this._stateObj;
 
     if (!stateObj) {
@@ -485,7 +488,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
   }
 
   private get _showProgressBar() {
-    if (!this.hass || !this._config || this._narrow) {
+    if (this._narrow) {
       return false;
     }
 
@@ -503,7 +506,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
   }
 
   private _measureCard() {
-    const card = this.shadowRoot!.querySelector("ha-card");
+    const card = this._card;
 
     if (!card) {
       return;
@@ -511,20 +514,6 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     this._narrow = card.offsetWidth < 350;
     this._veryNarrow = card.offsetWidth < 300;
     this._cardHeight = card.offsetHeight;
-  }
-
-  private async _attachObserver(): Promise<void> {
-    if (!this._resizeObserver) {
-      this._resizeObserver = new ResizeObserver(
-        debounce(() => this._measureCard(), 250, false)
-      );
-    }
-    const card = this.shadowRoot!.querySelector("ha-card");
-    // If we show an error or warning there is no ha-card
-    if (!card) {
-      return;
-    }
-    this._resizeObserver.observe(card);
   }
 
   private _handleMoreInfo(): void {
@@ -539,7 +528,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
       entityId: this._config!.entity,
       mediaPickedCallback: (pickedMedia: MediaPickedEvent) =>
         mediaPlayerPlayMedia(
-          this.hass,
+          this._api.callService,
           this._config!.entity,
           pickedMedia.item.media_content_id,
           pickedMedia.item.media_content_type
@@ -555,37 +544,23 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
 
   private _handleClick(e: MouseEvent): void {
     handleMediaControlClick(
-      this.hass!,
+      this._api.callService,
       this._stateObj!,
       (e.currentTarget as HTMLElement).getAttribute("action")!
     );
   }
 
-  private _updateProgressBar(): void {
-    if (this._progressBar && this._stateObj?.attributes.media_duration) {
-      this._progressBar.progress =
-        getCurrentProgress(this._stateObj) /
-        this._stateObj!.attributes.media_duration;
-    }
-  }
-
-  private get _stateObj(): MediaPlayerEntity | undefined {
-    return this.hass!.states[this._config!.entity] as MediaPlayerEntity;
-  }
-
-  private _handleSeek(e: MouseEvent): void {
+  private _handleSeek(): void {
     const stateObj = this._stateObj!;
 
     if (!supportsFeature(stateObj, MediaPlayerEntityFeature.SEEK)) {
       return;
     }
 
-    const progressWidth = (this._progressBar as HTMLElement).offsetWidth;
+    const position = this._progressBar?.value ?? 0;
+    this._progressController.seek(position);
 
-    const percent = e.offsetX / progressWidth;
-    const position = this._stateObj!.attributes.media_duration! * percent;
-
-    this.hass!.callService("media_player", "media_seek", {
+    this._api.callService("media_player", "media_seek", {
       entity_id: this._config!.entity,
       seek_position: position,
     });
@@ -598,7 +573,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
 
     try {
       const { foreground, background } = await extractColors(
-        this.hass.hassUrl(this._image)
+        this._hassUrl(this._image)
       );
       this._backgroundColor = background.hex;
       this._foregroundColor = foreground.hex;
@@ -756,9 +731,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     ha-icon-button[action="media_play"],
     ha-icon-button[action="media_play_pause"],
     ha-icon-button[action="media_pause"],
-    ha-icon-button[action="media_stop"],
-    ha-icon-button[action="turn_on"],
-    ha-icon-button[action="turn_off"] {
+    ha-icon-button[action="media_stop"] {
       --ha-icon-button-size: 56px;
       --mdc-icon-size: 40px;
     }
@@ -817,10 +790,14 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
       padding-top: 16px;
     }
 
-    mwc-linear-progress {
+    ha-slider {
+      --track-size: 8px;
       width: 100%;
-      margin-top: 4px;
-      --mdc-linear-progress-buffer-color: rgba(200, 200, 200, 0.5);
+      --ha-slider-track-color: rgba(200, 200, 200, 0.5);
+    }
+
+    ha-slider::part(thumb) {
+      display: none;
     }
 
     .no-image .controls {
@@ -844,7 +821,7 @@ export class HuiMediaControlCard extends LitElement implements LovelaceCard {
     .narrow ha-icon-button[action="media_play"],
     .narrow ha-icon-button[action="media_play_pause"],
     .narrow ha-icon-button[action="media_pause"],
-    .narrow ha-icon-button[action="turn_on"] {
+    .narrow ha-icon-button[action="media_stop"] {
       --ha-icon-button-size: 50px;
       --mdc-icon-size: 36px;
     }

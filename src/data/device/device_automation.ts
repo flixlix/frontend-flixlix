@@ -1,17 +1,19 @@
-import { computeStateName } from "../../common/entity/compute_state_name";
+import type { HassEntityStates } from "home-assistant-js-websocket";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import type { HaFormSchema } from "../../components/ha-form/types";
-import type { HomeAssistant } from "../../types";
+import type { CallWS, HomeAssistant } from "../../types";
 import type { BaseTrigger } from "../automation";
 import { migrateAutomationTrigger } from "../automation";
+import type { DeviceCompositeSplits } from "./device_registry";
 import type { EntityRegistryEntry } from "../entity/entity_registry";
 import {
-  computeEntityRegistryName,
   entityRegistryByEntityId,
   entityRegistryById,
 } from "../entity/entity_registry";
 
 export interface DeviceAutomation {
   alias?: string;
+  note?: string;
   device_id: string;
   domain: string;
   entity_id?: string;
@@ -19,12 +21,10 @@ export interface DeviceAutomation {
   subtype?: string;
   event?: string;
   enabled?: boolean;
-  metadata?: { secondary: boolean };
+  metadata?: { secondary?: boolean };
 }
 
-export interface DeviceAction extends DeviceAutomation {
-  entity_id: string;
-}
+export type DeviceAction = DeviceAutomation;
 
 export interface DeviceCondition extends DeviceAutomation {
   condition: "device";
@@ -36,52 +36,50 @@ export type DeviceTrigger = DeviceAutomation &
   };
 
 export interface DeviceCapabilities {
-  extra_fields: HaFormSchema[];
+  extra_fields?: HaFormSchema[];
 }
 
-export const fetchDeviceActions = (hass: HomeAssistant, deviceId: string) =>
-  hass.callWS<DeviceAction[]>({
+export const fetchDeviceActions = (callWS: CallWS, deviceId: string) =>
+  callWS<DeviceAction[]>({
     type: "device_automation/action/list",
     device_id: deviceId,
   });
 
-export const fetchDeviceConditions = (hass: HomeAssistant, deviceId: string) =>
-  hass.callWS<DeviceCondition[]>({
+export const fetchDeviceConditions = (callWS: CallWS, deviceId: string) =>
+  callWS<DeviceCondition[]>({
     type: "device_automation/condition/list",
     device_id: deviceId,
   });
 
-export const fetchDeviceTriggers = (hass: HomeAssistant, deviceId: string) =>
-  hass
-    .callWS<DeviceTrigger[]>({
-      type: "device_automation/trigger/list",
-      device_id: deviceId,
-    })
-    .then((triggers) => migrateAutomationTrigger(triggers) as DeviceTrigger[]);
+export const fetchDeviceTriggers = (callWS: CallWS, deviceId: string) =>
+  callWS<DeviceTrigger[]>({
+    type: "device_automation/trigger/list",
+    device_id: deviceId,
+  }).then((triggers) => migrateAutomationTrigger(triggers) as DeviceTrigger[]);
 
 export const fetchDeviceActionCapabilities = (
-  hass: HomeAssistant,
+  callWS: CallWS,
   action: DeviceAction
 ) =>
-  hass.callWS<DeviceCapabilities>({
+  callWS<DeviceCapabilities>({
     type: "device_automation/action/capabilities",
     action,
   });
 
 export const fetchDeviceConditionCapabilities = (
-  hass: HomeAssistant,
+  callWS: CallWS,
   condition: DeviceCondition
 ) =>
-  hass.callWS<DeviceCapabilities>({
+  callWS<DeviceCapabilities>({
     type: "device_automation/condition/capabilities",
     condition,
   });
 
 export const fetchDeviceTriggerCapabilities = (
-  hass: HomeAssistant,
+  callWS: CallWS,
   trigger: DeviceTrigger
 ) =>
-  hass.callWS<DeviceCapabilities>({
+  callWS<DeviceCapabilities>({
     type: "device_automation/trigger/capabilities",
     trigger,
   });
@@ -158,6 +156,95 @@ export const deviceAutomationsEqual = (
   return true;
 };
 
+// Decides how a device automation editor should handle its referenced device.
+// A missing device that was replaced by a split device stays editable so the
+// device picker can offer to fix the reference; a genuinely unknown device
+// cannot be edited visually. Returns "loading" while the split map is unknown.
+export const deviceAutomationEditorMode = (
+  devices: HomeAssistant["devices"],
+  deviceId: string | undefined,
+  compositeSplits: DeviceCompositeSplits | undefined
+): "editable" | "loading" | "unknown-device" => {
+  if (!deviceId || deviceId in devices) {
+    return "editable";
+  }
+  if (compositeSplits === undefined) {
+    return "loading";
+  }
+  // Only editable if at least one of the split (replacement) devices still
+  // exists; otherwise the reference is stale and cannot be fixed here.
+  const split = compositeSplits[deviceId];
+  return split?.split_ids.some((id) => id in devices)
+    ? "editable"
+    : "unknown-device";
+};
+
+const deviceAutomationsSameType = (a: DeviceAutomation, b: DeviceAutomation) =>
+  deviceAutomationIdentifiers
+    .filter((property) => property !== "device_id" && property !== "entity_id")
+    .every((property) => Object.is(a[property], b[property]));
+
+// An entity can be referenced by its registry id or by its entity id, and the
+// two sides do not have to agree.
+const deviceAutomationsSameEntity = (
+  entityRegistry: EntityRegistryEntry[],
+  a: DeviceAutomation,
+  b: DeviceAutomation
+) => {
+  if (!a.entity_id && !b.entity_id) {
+    return true;
+  }
+  if (!a.entity_id || !b.entity_id) {
+    return false;
+  }
+  return (
+    a.entity_id === b.entity_id ||
+    compareEntityIdWithEntityRegId(entityRegistry, a.entity_id, b.entity_id)
+  );
+};
+
+// A device exposes the same automation type once per entity, so the same type
+// on another entity is a different automation, not an equivalent one.
+export const findEquivalentDeviceAutomation = <T extends DeviceAutomation>(
+  entityRegistry: EntityRegistryEntry[],
+  automations: T[],
+  automation: DeviceAutomation
+): T | undefined =>
+  automations.find(
+    (candidate) =>
+      deviceAutomationsSameType(candidate, automation) &&
+      deviceAutomationsSameEntity(entityRegistry, candidate, automation)
+  );
+
+// Among the split devices that replaced a removed device, the ones that offer
+// the given automation. Nothing in the registry says which of them took it over,
+// so each candidate has to be asked.
+export const fetchReplacementDevices = async <T extends DeviceAutomation>(
+  devices: HomeAssistant["devices"],
+  callWS: CallWS,
+  entityRegistry: EntityRegistryEntry[],
+  automation: DeviceAutomation,
+  compositeSplits: DeviceCompositeSplits,
+  fetchDeviceAutomations: (callWS: CallWS, deviceId: string) => Promise<T[]>
+): Promise<string[]> => {
+  const candidates =
+    compositeSplits[automation.device_id]?.split_ids.filter(
+      (id) => id in devices
+    ) ?? [];
+  const automationsPerCandidate = await Promise.all(
+    candidates.map((id) =>
+      fetchDeviceAutomations(callWS, id).catch(() => [] as T[])
+    )
+  );
+  return candidates.filter((_id, index) =>
+    findEquivalentDeviceAutomation(
+      entityRegistry,
+      automationsPerCandidate[index],
+      automation
+    )
+  );
+};
+
 const compareEntityIdWithEntityRegId = (
   entityRegistry: EntityRegistryEntry[],
   entityIdA?: string,
@@ -184,46 +271,52 @@ const compareEntityIdWithEntityRegId = (
 };
 
 const getEntityName = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistant["formatEntityName"],
   entityRegistry: EntityRegistryEntry[],
   entityId: string | undefined
 ): string => {
   if (!entityId) {
-    return (
-      "<" +
-      hass.localize("ui.panel.config.automation.editor.unknown_entity") +
-      ">"
-    );
+    return `<${localize("ui.panel.config.automation.editor.unknown_entity")}>`;
   }
   if (entityId.includes(".")) {
-    const state = hass.states[entityId];
+    const state = states[entityId];
     if (state) {
-      return computeStateName(state);
+      return formatEntityName(state);
     }
     return entityId;
   }
   const entityReg = entityRegistryById(entityRegistry)[entityId];
   if (entityReg) {
-    return computeEntityRegistryName(hass, entityReg) || entityId;
+    const state = states[entityReg.entity_id];
+    if (state) {
+      return formatEntityName(state);
+    }
+    return entityReg.name || entityReg.original_name || entityId;
   }
-  return (
-    "<" +
-    hass.localize("ui.panel.config.automation.editor.unknown_entity") +
-    ">"
-  );
+  return `<${localize("ui.panel.config.automation.editor.unknown_entity")}>`;
 };
 
 export const localizeDeviceAutomationAction = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistant["formatEntityName"],
   entityRegistry: EntityRegistryEntry[],
   action: DeviceAction
 ): string =>
-  hass.localize(
+  localize(
     `component.${action.domain}.device_automation.action_type.${action.type}`,
     {
-      entity_name: getEntityName(hass, entityRegistry, action.entity_id),
+      entity_name: getEntityName(
+        localize,
+        states,
+        formatEntityName,
+        entityRegistry,
+        action.entity_id
+      ),
       subtype: action.subtype
-        ? hass.localize(
+        ? localize(
             `component.${action.domain}.device_automation.action_subtype.${action.subtype}`
           ) || action.subtype
         : "",
@@ -231,16 +324,24 @@ export const localizeDeviceAutomationAction = (
   ) || (action.subtype ? `"${action.subtype}" ${action.type}` : action.type!);
 
 export const localizeDeviceAutomationCondition = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistant["formatEntityName"],
   entityRegistry: EntityRegistryEntry[],
   condition: DeviceCondition
 ): string =>
-  hass.localize(
+  localize(
     `component.${condition.domain}.device_automation.condition_type.${condition.type}`,
     {
-      entity_name: getEntityName(hass, entityRegistry, condition.entity_id),
+      entity_name: getEntityName(
+        localize,
+        states,
+        formatEntityName,
+        entityRegistry,
+        condition.entity_id
+      ),
       subtype: condition.subtype
-        ? hass.localize(
+        ? localize(
             `component.${condition.domain}.device_automation.condition_subtype.${condition.subtype}`
           ) || condition.subtype
         : "",
@@ -251,16 +352,24 @@ export const localizeDeviceAutomationCondition = (
     : condition.type!);
 
 export const localizeDeviceAutomationTrigger = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
+  states: HassEntityStates,
+  formatEntityName: HomeAssistant["formatEntityName"],
   entityRegistry: EntityRegistryEntry[],
   trigger: DeviceTrigger
 ): string =>
-  hass.localize(
+  localize(
     `component.${trigger.domain}.device_automation.trigger_type.${trigger.type}`,
     {
-      entity_name: getEntityName(hass, entityRegistry, trigger.entity_id),
+      entity_name: getEntityName(
+        localize,
+        states,
+        formatEntityName,
+        entityRegistry,
+        trigger.entity_id
+      ),
       subtype: trigger.subtype
-        ? hass.localize(
+        ? localize(
             `component.${trigger.domain}.device_automation.trigger_subtype.${trigger.subtype}`
           ) || trigger.subtype
         : "",
@@ -269,18 +378,18 @@ export const localizeDeviceAutomationTrigger = (
   (trigger.subtype ? `"${trigger.subtype}" ${trigger.type}` : trigger.type!);
 
 export const localizeExtraFieldsComputeLabelCallback =
-  (hass: HomeAssistant, deviceAutomation: DeviceAutomation) =>
+  (localize: LocalizeFunc, deviceAutomation: DeviceAutomation) =>
   // Returns a callback for ha-form to calculate labels per schema object
   (schema): string =>
-    hass.localize(
+    localize(
       `component.${deviceAutomation.domain}.device_automation.extra_fields.${schema.name}`
     ) || schema.name;
 
 export const localizeExtraFieldsComputeHelperCallback =
-  (hass: HomeAssistant, deviceAutomation: DeviceAutomation) =>
+  (localize: LocalizeFunc, deviceAutomation: DeviceAutomation) =>
   // Returns a callback for ha-form to calculate helper texts per schema object
   (schema): string | undefined =>
-    hass.localize(
+    localize(
       `component.${deviceAutomation.domain}.device_automation.extra_fields_descriptions.${schema.name}`
     );
 

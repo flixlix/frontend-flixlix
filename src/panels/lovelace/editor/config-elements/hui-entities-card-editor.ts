@@ -1,6 +1,7 @@
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
 import {
   any,
   array,
@@ -17,23 +18,28 @@ import {
   type,
   union,
 } from "superstruct";
-import memoizeOne from "memoize-one";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import type { HASSDomEvent } from "../../../../common/dom/fire_event";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { customType } from "../../../../common/structs/is-custom-type";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-card";
-import "../../../../components/ha-formfield";
+import "../../../../components/ha-form/ha-form";
+import type { HaFormSchema } from "../../../../components/ha-form/types";
 import "../../../../components/ha-icon";
-import "../../../../components/ha-switch";
-import "../../../../components/ha-textfield";
-import "../../../../components/ha-theme-picker";
 import { isCustomType } from "../../../../data/lovelace_custom_cards";
 import type { HomeAssistant } from "../../../../types";
+import {
+  computeShowHeaderToggle,
+  migrateEntitiesCardConfig,
+} from "../../cards/hui-entities-card";
 import type { EntitiesCardConfig } from "../../cards/types";
-import { TIMESTAMP_RENDERING_FORMATS } from "../../components/types";
+import { processConfigEntities } from "../../common/process-config-entities";
+import { timeFormatConfigStruct } from "../../components/types";
 import type { LovelaceRowConfig } from "../../entity-rows/types";
 import { headerFooterConfigStructs } from "../../header-footer/structs";
 import type { LovelaceCardEditor } from "../../types";
+import { editorTranslations } from "../editor-translations";
 import "../header-footer-editor/hui-header-footer-editor";
 import "../hui-entities-card-row-editor";
 import "../hui-sub-element-editor";
@@ -43,13 +49,11 @@ import { baseLovelaceCardConfig } from "../structs/base-card-struct";
 import { buttonEntityConfigStruct } from "../structs/button-entity-struct";
 import { entitiesConfigStruct } from "../structs/entities-struct";
 import type {
-  EditorTarget,
   EditDetailElementEvent,
+  EditorTarget,
   SubElementEditorConfig,
 } from "../types";
 import { configElementStyle } from "./config-elements-style";
-import { computeShowHeaderToggle } from "../../cards/hui-entities-card";
-import { processConfigEntities } from "../../common/process-config-entities";
 
 const buttonEntitiesRowConfigStruct = object({
   type: literal("button"),
@@ -87,6 +91,7 @@ const conditionalEntitiesRowConfigStruct = object({
   type: literal("conditional"),
   row: any(),
   conditions: array(any()),
+  color: optional(string()),
 });
 
 const dividerEntitiesRowConfigStruct = object({
@@ -119,7 +124,7 @@ const attributeEntitiesRowConfigStruct = object({
   suffix: optional(string()),
   name: optional(string()),
   icon: optional(string()),
-  format: optional(enums(TIMESTAMP_RENDERING_FORMATS)),
+  time_format: optional(timeFormatConfigStruct),
 });
 
 const textEntitiesRowConfigStruct = object({
@@ -178,6 +183,22 @@ const entitiesRowConfigStruct = dynamic<any>((value) => {
   return entitiesConfigStruct;
 });
 
+const SCHEMA = [
+  { name: "title", selector: { text: {} } },
+  { name: "theme", selector: { theme: {} } },
+  {
+    name: "color",
+    selector: {
+      ui_color: {
+        default_color: "state",
+        include_state: true,
+        include_none: true,
+      },
+    },
+  },
+  { name: "show_header_toggle", selector: { boolean: {} } },
+] as const satisfies readonly HaFormSchema[];
+
 const cardConfigStruct = assign(
   baseLovelaceCardConfig,
   object({
@@ -186,7 +207,7 @@ const cardConfigStruct = assign(
     theme: optional(string()),
     icon: optional(string()),
     show_header_toggle: optional(boolean()),
-    state_color: optional(boolean()),
+    color: optional(string()),
     entities: array(entitiesRowConfigStruct),
     header: optional(headerFooterConfigStructs),
     footer: optional(headerFooterConfigStructs),
@@ -206,11 +227,18 @@ export class HuiEntitiesCardEditor
 
   @state() private _subElementEditorConfig?: SubElementEditorConfig;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
   public setConfig(config: EntitiesCardConfig): void {
-    assert(config, cardConfigStruct);
-    this._config = config;
-    this._configEntities = processEditorEntities(config.entities);
+    const migratedConfig = migrateEntitiesCardConfig(config);
+    assert(migratedConfig, cardConfigStruct);
+    this._config = migratedConfig;
+    this._configEntities = processEditorEntities(migratedConfig.entities);
   }
+
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(localize, "ui.panel.lovelace.editor.card.entities")
+  );
 
   private _showHeaderToggle = memoizeOne((config: EntitiesCardConfig) => {
     if (config.show_header_toggle !== undefined) {
@@ -221,14 +249,6 @@ export class HuiEntitiesCardEditor
       processConfigEntities(config.entities)
     );
   });
-
-  get _title(): string {
-    return this._config!.title || "";
-  }
-
-  get _theme(): string {
-    return this._config!.theme || "";
-  }
 
   protected render() {
     if (!this.hass || !this._config) {
@@ -247,62 +267,30 @@ export class HuiEntitiesCardEditor
       `;
     }
 
+    const data = {
+      ...this._config,
+      show_header_toggle: this._showHeaderToggle(this._config),
+    };
+
+    const translations = this._translations(this._localize);
+
     return html`
       <div class="card-config">
-        <ha-textfield
-          .label="${this.hass.localize(
-            "ui.panel.lovelace.editor.card.generic.title"
-          )} (${this.hass.localize(
-            "ui.panel.lovelace.editor.card.config.optional"
-          )})"
-          .value=${this._title}
-          .configValue=${"title"}
-          @input=${this._valueChanged}
-        ></ha-textfield>
-        <ha-theme-picker
-          .hass=${this.hass}
-          .value=${this._theme}
-          .label=${`${this.hass!.localize(
-            "ui.panel.lovelace.editor.card.generic.theme"
-          )} (${this.hass!.localize(
-            "ui.panel.lovelace.editor.card.config.optional"
-          )})`}
-          .configValue=${"theme"}
-          @value-changed=${this._valueChanged}
-        ></ha-theme-picker>
-        <div class="side-by-side">
-          <ha-formfield
-            .label=${this.hass.localize(
-              "ui.panel.lovelace.editor.card.entities.show_header_toggle"
-            )}
-          >
-            <ha-switch
-              .checked=${this._showHeaderToggle(this._config)}
-              .configValue=${"show_header_toggle"}
-              @change=${this._valueChanged}
-            ></ha-switch>
-          </ha-formfield>
-          <ha-formfield
-            .label=${this.hass.localize(
-              "ui.panel.lovelace.editor.card.generic.state_color"
-            )}
-          >
-            <ha-switch
-              .checked=${this._config!.state_color}
-              .configValue=${"state_color"}
-              @change=${this._valueChanged}
-            ></ha-switch>
-          </ha-formfield>
-        </div>
+        <ha-form
+          .data=${data}
+          .schema=${SCHEMA}
+          .computeLabel=${translations.computeLabel}
+          .computeHelper=${translations.computeHelper}
+          .localizeValue=${translations.localizeValue}
+          @value-changed=${this._formChanged}
+        ></ha-form>
         <hui-header-footer-editor
-          .hass=${this.hass}
           .configValue=${"header"}
           .config=${this._config.header}
           @value-changed=${this._valueChanged}
           @edit-detail-element=${this._editDetailElement}
         ></hui-header-footer-editor>
         <hui-header-footer-editor
-          .hass=${this.hass}
           .configValue=${"footer"}
           .config=${this._config.footer}
           @value-changed=${this._valueChanged}
@@ -310,7 +298,6 @@ export class HuiEntitiesCardEditor
         ></hui-header-footer-editor>
       </div>
       <hui-entities-card-row-editor
-        .hass=${this.hass}
         .entities=${this._configEntities}
         @entities-changed=${this._valueChanged}
         @edit-detail-element=${this._editDetailElement}
@@ -318,26 +305,33 @@ export class HuiEntitiesCardEditor
     `;
   }
 
+  private _formChanged(ev: CustomEvent): void {
+    ev.stopPropagation();
+    if (!this._config) {
+      return;
+    }
+
+    const config = { ...ev.detail.value } as EntitiesCardConfig;
+    if (
+      this._config.show_header_toggle === undefined &&
+      config.show_header_toggle === this._showHeaderToggle(this._config)
+    ) {
+      delete config.show_header_toggle;
+    }
+
+    fireEvent(this, "config-changed", { config });
+  }
+
   private _valueChanged(ev: CustomEvent): void {
     ev.stopPropagation();
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return;
     }
 
     const target = ev.target! as EditorTarget;
     const configValue =
       target.configValue || this._subElementEditorConfig?.type;
-    const value =
-      target.checked !== undefined
-        ? target.checked
-        : target.value || ev.detail.config || ev.detail.value;
-
-    if (
-      (configValue === "title" && target.value === this._title) ||
-      (configValue === "theme" && target.value === this._theme)
-    ) {
-      return;
-    }
+    const value = ev.detail.config ?? ev.detail.value;
 
     if (configValue === "row" || (ev.detail && ev.detail.entities)) {
       const newConfigEntities =
@@ -356,7 +350,7 @@ export class HuiEntitiesCardEditor
       this._config = { ...this._config!, entities: newConfigEntities };
       this._configEntities = processEditorEntities(this._config!.entities);
     } else if (configValue) {
-      if (value === "") {
+      if (value === "" || value === undefined) {
         this._config = { ...this._config };
         delete this._config[configValue!];
       } else {
@@ -372,7 +366,7 @@ export class HuiEntitiesCardEditor
 
   private _handleSubElementChanged(ev: CustomEvent): void {
     ev.stopPropagation();
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return;
     }
 
@@ -430,12 +424,7 @@ export class HuiEntitiesCardEditor
         }
 
         hui-header-footer-editor {
-          padding-top: 4px;
-        }
-
-        ha-textfield {
-          display: block;
-          margin-bottom: 16px;
+          padding-top: var(--ha-space-1);
         }
       `,
     ];

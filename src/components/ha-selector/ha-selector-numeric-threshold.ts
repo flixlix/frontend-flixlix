@@ -1,13 +1,15 @@
-import memoizeOne from "memoize-one";
+import { mdiChartBellCurveCumulative } from "@mdi/js";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
+import { consumeLocalize } from "../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../common/translations/localize";
 import type {
   NumericThresholdSelector,
   ThresholdMode,
 } from "../../data/selector";
-import type { HomeAssistant } from "../../types";
 import "../ha-button-toggle-group";
 import "../ha-input-helper-text";
 import "../ha-select";
@@ -27,14 +29,14 @@ const iconThresholdOutside =
 
 type ThresholdType = "above" | "below" | "between" | "outside" | "any";
 
-interface ThresholdValueEntry {
+export interface ThresholdValueEntry {
   active_choice?: string;
   number?: number;
   entity?: string;
   unit_of_measurement?: string;
 }
 
-interface NumericThresholdValue {
+export interface NumericThresholdValue {
   type: ThresholdType;
   value?: ThresholdValueEntry;
   value_min?: ThresholdValueEntry;
@@ -49,8 +51,6 @@ const DEFAULT_TYPE: Record<ThresholdMode, ThresholdType> = {
 
 @customElement("ha-selector-numeric_threshold")
 export class HaNumericThresholdSelector extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public selector!: NumericThresholdSelector;
 
   @property({ attribute: false }) public value?: NumericThresholdValue;
@@ -63,16 +63,32 @@ export class HaNumericThresholdSelector extends LitElement {
 
   @property({ type: Boolean }) public required = true;
 
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
   @state() private _type?: ThresholdType;
 
   private _getMode(): ThresholdMode {
     return this.selector.numeric_threshold?.mode ?? "crossed";
   }
 
-  protected willUpdate(changedProperties: PropertyValues): void {
+  protected willUpdate(changedProperties: PropertyValues<this>): void {
     if (changedProperties.has("value") || changedProperties.has("selector")) {
       const mode = this._getMode();
       this._type = this.value?.type || DEFAULT_TYPE[mode];
+    }
+  }
+
+  protected updated(changedProperties: PropertyValues<this>): void {
+    super.updated(changedProperties);
+    if (
+      (changedProperties.has("value") || changedProperties.has("selector")) &&
+      !this.value
+    ) {
+      const mode = this._getMode();
+      const type = DEFAULT_TYPE[mode];
+      fireEvent(this, "value-changed", { value: { type } });
     }
   }
 
@@ -110,17 +126,17 @@ export class HaNumericThresholdSelector extends LitElement {
     const showRangeValues = type === "between" || type === "outside";
     const unitOptions = this._getUnitOptions();
 
-    const typeOptions = this._buildTypeOptions(this.hass.localize, mode);
+    const typeOptions = this._buildTypeOptions(this._localize, mode);
 
     const choiceToggleButtons = [
       {
-        label: this.hass.localize(
+        label: this._localize(
           "ui.components.selectors.numeric_threshold.number"
         ),
         value: "number",
       },
       {
-        label: this.hass.localize(
+        label: this._localize(
           "ui.components.selectors.numeric_threshold.entity"
         ),
         value: "entity",
@@ -128,20 +144,22 @@ export class HaNumericThresholdSelector extends LitElement {
     ];
 
     // Value-row label for single-value types (above/below).
-    const singleValueLabel = this.hass.localize(
+    const singleValueLabel = this._localize(
       `ui.components.selectors.numeric_threshold.${mode}.${type as "above" | "below"}`
     );
 
     // Determine which type-select label to use per mode
-    const typeSelectLabel = this.hass.localize(
+    const typeSelectLabel = this._localize(
       `ui.components.selectors.numeric_threshold.${mode}.type`
     );
 
     return html`
       <div class="container">
-        ${this.label
-          ? html`<label>${this.label}${this.required ? "*" : ""}</label>`
-          : nothing}
+        ${
+          this.label
+            ? html`<label>${this.label}${this.required ? "*" : ""}</label>`
+            : nothing
+        }
         <div class="inputs">
           <ha-select
             .label=${typeSelectLabel}
@@ -151,53 +169,59 @@ export class HaNumericThresholdSelector extends LitElement {
             @selected=${this._typeChanged}
           ></ha-select>
 
-          ${showSingleValue
-            ? this._renderValueRow(
-                singleValueLabel,
-                this.value?.value,
-                this._valueChanged,
-                this._valueChoiceChanged,
-                this._unitChanged,
-                unitOptions,
-                choiceToggleButtons
-              )
-            : nothing}
-          ${showRangeValues
-            ? html`
-                ${this._renderValueRow(
-                  this.hass.localize(
-                    "ui.components.selectors.numeric_threshold.from"
-                  ),
-                  this.value?.value_min,
-                  this._valueMinChanged,
-                  this._valueMinChoiceChanged,
-                  this._unitMinChanged,
+          ${
+            showSingleValue
+              ? this._renderValueRow(
+                  singleValueLabel,
+                  this.value?.value,
+                  this._valueChanged,
+                  this._valueChoiceChanged,
+                  this._unitChanged,
                   unitOptions,
                   choiceToggleButtons
-                )}
-                ${this._renderValueRow(
-                  this.hass.localize(
-                    "ui.components.selectors.numeric_threshold.to"
-                  ),
-                  this.value?.value_max,
-                  this._valueMaxChanged,
-                  this._valueMaxChoiceChanged,
-                  this._unitMaxChanged,
-                  unitOptions,
-                  choiceToggleButtons
-                )}
-              `
-            : nothing}
+                )
+              : nothing
+          }
+          ${
+            showRangeValues
+              ? html`
+                  ${this._renderValueRow(
+                    this._localize(
+                      "ui.components.selectors.numeric_threshold.from"
+                    ),
+                    this.value?.value_min,
+                    this._valueMinChanged,
+                    this._valueMinChoiceChanged,
+                    this._unitMinChanged,
+                    unitOptions,
+                    choiceToggleButtons
+                  )}
+                  ${this._renderValueRow(
+                    this._localize(
+                      "ui.components.selectors.numeric_threshold.to"
+                    ),
+                    this.value?.value_max,
+                    this._valueMaxChanged,
+                    this._valueMaxChoiceChanged,
+                    this._unitMaxChanged,
+                    unitOptions,
+                    choiceToggleButtons
+                  )}
+                `
+              : nothing
+          }
         </div>
-        ${this.helper
-          ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
-          : nothing}
+        ${
+          this.helper
+            ? html`<ha-input-helper-text>${this.helper}</ha-input-helper-text>`
+            : nothing
+        }
       </div>
     `;
   }
 
   private _buildTypeOptions = memoizeOne(
-    (localize: HomeAssistant["localize"], mode: ThresholdMode) => {
+    (localize: LocalizeFunc, mode: ThresholdMode) => {
       const baseOptions = (
         [
           { value: "above", iconPath: iconThresholdAbove },
@@ -220,6 +244,7 @@ export class HaNumericThresholdSelector extends LitElement {
       return [
         {
           value: "any",
+          iconPath: mdiChartBellCurveCumulative,
           label: localize(
             "ui.components.selectors.numeric_threshold.changed.any"
           ),
@@ -241,7 +266,7 @@ export class HaNumericThresholdSelector extends LitElement {
       value: unit,
       label: unit,
     }));
-    const unitLabel = this.hass.localize(
+    const unitLabel = this._localize(
       "ui.components.selectors.numeric_threshold.unit"
     );
     return html`
@@ -256,6 +281,13 @@ export class HaNumericThresholdSelector extends LitElement {
     `;
   }
 
+  private _getActiveChoice(entry: ThresholdValueEntry | undefined) {
+    return (
+      entry?.active_choice ??
+      (entry?.entity !== undefined ? "entity" : "number")
+    );
+  }
+
   private _renderValueRow(
     rowLabel: string,
     entry: ThresholdValueEntry | undefined,
@@ -265,7 +297,7 @@ export class HaNumericThresholdSelector extends LitElement {
     unitOptions: readonly string[] | undefined,
     choiceToggleButtons: { label: string; value: string }[]
   ) {
-    const activeChoice = entry?.active_choice ?? "number";
+    const activeChoice = this._getActiveChoice(entry);
     const isEntity = activeChoice === "entity";
     const showUnit = !isEntity && !!unitOptions && unitOptions.length > 1;
     const innerValue = isEntity ? entry?.entity : entry?.number;
@@ -273,7 +305,9 @@ export class HaNumericThresholdSelector extends LitElement {
     const numberSelector = {
       number: {
         ...this.selector.numeric_threshold?.number,
-        ...(effectiveUnit ? { unit_of_measurement: effectiveUnit } : {}),
+        ...(!showUnit && effectiveUnit
+          ? { unit_of_measurement: effectiveUnit }
+          : {}),
       },
     };
     const entitySelector = {
@@ -285,13 +319,15 @@ export class HaNumericThresholdSelector extends LitElement {
     return html`
       <div class="value-row">
         <div class="value-header">
-          ${rowLabel
-            ? html`<span class="value-label"
-                >${rowLabel}${this.required ? "*" : ""}</span
-              >`
-            : nothing}
+          ${
+            rowLabel
+              ? html`<span class="value-label"
+                  >${rowLabel}${this.required ? "*" : ""}</span
+                >`
+              : nothing
+          }
           <ha-button-toggle-group
-            size="small"
+            size="s"
             .buttons=${choiceToggleButtons}
             .active=${activeChoice}
             .disabled=${this.disabled}
@@ -301,16 +337,17 @@ export class HaNumericThresholdSelector extends LitElement {
         <div class="value-inputs">
           <ha-selector
             class="value-selector"
-            .hass=${this.hass}
             .selector=${innerSelector}
             .value=${innerValue}
             .disabled=${this.disabled}
             .required=${this.required}
             @value-changed=${onValueChanged}
           ></ha-selector>
-          ${showUnit
-            ? this._renderUnitSelect(entry, onUnitChanged, unitOptions!)
-            : nothing}
+          ${
+            showUnit
+              ? this._renderUnitSelect(entry, onUnitChanged, unitOptions!)
+              : nothing
+          }
         </div>
       </div>
     `;
@@ -381,7 +418,7 @@ export class HaNumericThresholdSelector extends LitElement {
     ev: CustomEvent
   ) {
     ev.stopPropagation();
-    const activeChoice = this.value?.[field]?.active_choice ?? "number";
+    const activeChoice = this._getActiveChoice(this.value?.[field]);
     const defaultUnit = this._getUnitOptions()?.[0];
     const entry: ThresholdValueEntry = {
       ...this.value?.[field],
@@ -422,7 +459,7 @@ export class HaNumericThresholdSelector extends LitElement {
   ) {
     const unit = ev.detail?.value;
     if (unit === this.value?.[field]?.unit_of_measurement) return;
-    const activeChoice = this.value?.[field]?.active_choice ?? "number";
+    const activeChoice = this._getActiveChoice(this.value?.[field]);
     const defaultType = field === "value" ? "above" : "between";
     fireEvent(this, "value-changed", {
       value: {
@@ -481,7 +518,7 @@ export class HaNumericThresholdSelector extends LitElement {
     .value-inputs {
       display: flex;
       gap: var(--ha-space-2);
-      align-items: flex-end;
+      align-items: flex-start;
     }
 
     .value-selector {

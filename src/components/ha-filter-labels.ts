@@ -1,202 +1,162 @@
-import { consume } from "@lit/context";
-import type { SelectedDetail } from "@material/mwc-list";
+import type { ContextType } from "@lit/context";
 import { mdiCog, mdiFilterVariantRemove } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import { repeat } from "lit/directives/repeat";
+import { createRef, ref } from "lit/directives/ref";
 import memoizeOne from "memoize-one";
-import { computeCssColor } from "../common/color/compute-color";
+import { consume } from "../common/decorators/consume";
+import {
+  FilterPanelController,
+  filterPanelStyles,
+} from "../common/controllers/filter-panel-controller";
+import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
 import { navigate } from "../common/navigate";
 import { stringCompare } from "../common/string/compare";
-import { labelsContext } from "../data/context";
+import { internationalizationContext, labelsContext } from "../data/context";
+import type { ListFilterValue } from "../data/data_table_filters";
+import {
+  listFilterCount,
+  listFilterEventValue,
+  listFilterValue,
+} from "../data/data_table_filters";
 import type { LabelRegistryEntry } from "../data/label/label_registry";
-import { haStyleScrollbar } from "../resources/styles";
-import type { HomeAssistant } from "../types";
-import "./ha-check-list-item";
 import "./ha-expansion-panel";
+import "./ha-filter-list";
+import type { FilterListItem } from "./ha-filter-list";
 import "./ha-icon";
 import "./ha-icon-button";
 import "./ha-label";
-import "./ha-list";
-import "./ha-list-item";
-import "./input/ha-input-search";
-import type { HaInputSearch } from "./input/ha-input-search";
+import "./item/ha-list-item-button";
+import "./list/ha-list-base";
 
 @customElement("ha-filter-labels")
 export class HaFilterLabels extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @property({ attribute: false }) public value?: string[];
+  // A plain list of label ids is still accepted from stored filters
+  @property({ attribute: false }) public value?: ListFilterValue | string[];
 
   @property({ type: Boolean }) public narrow = false;
 
   @property({ type: Boolean, reflect: true }) public expanded = false;
 
+  /** Lets free text be picked too */
+  @property({ type: Boolean, attribute: "allow-patterns" })
+  public allowPatterns = false;
+
+  @consume({ context: internationalizationContext, subscribe: true })
+  @state()
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
   @consume({ context: labelsContext, subscribe: true })
   @state()
   private _labels?: LabelRegistryEntry[];
 
-  @state() private _shouldRender = false;
+  @state() private _search = "";
 
-  @state() private _filter?: string;
+  private _content = createRef<HTMLElement>();
 
-  private _filteredLabels = memoizeOne(
-    // `_value` used to recalculate the memoization when the selection changes
-    (labels: LabelRegistryEntry[], filter: string | undefined, _value) =>
-      labels
-        .filter(
-          (label) =>
-            !filter ||
-            label.name.toLowerCase().includes(filter) ||
-            label.label_id.toLowerCase().includes(filter)
-        )
+  private _panel = new FilterPanelController(this, this._content);
+
+  private _items = memoizeOne(
+    (labels: LabelRegistryEntry[], language: string | undefined) =>
+      [...labels]
         .sort((a, b) =>
-          stringCompare(
-            a.name || a.label_id,
-            b.name || b.label_id,
-            this.hass.locale.language
-          )
+          stringCompare(a.name || a.label_id, b.name || b.label_id, language)
         )
+        .map((label): FilterListItem => ({
+          value: label.label_id,
+          label: label.name,
+          keywords: [label.label_id],
+          headline: html`<ha-label
+            slot="headline"
+            .color=${label.color}
+            .description=${label.description}
+          >
+            ${
+              label.icon
+                ? html`<ha-icon slot="icon" .icon=${label.icon}></ha-icon>`
+                : nothing
+            }
+            ${label.name}
+          </ha-label>`,
+        }))
   );
 
   protected render() {
+    const value = listFilterValue(this.value);
+    const count = listFilterCount(value);
     return html`
       <ha-expansion-panel
         left-chevron
         .expanded=${this.expanded}
-        @expanded-will-change=${this._expandedWillChange}
         @expanded-changed=${this._expandedChanged}
       >
         <div slot="header" class="header">
-          ${this.hass.localize("ui.panel.config.labels.caption")}
-          ${this.value?.length
-            ? html`<div class="badge">${this.value?.length}</div>
-                <ha-icon-button
-                  .path=${mdiFilterVariantRemove}
-                  @click=${this._clearFilter}
-                ></ha-icon-button>`
-            : nothing}
+          ${this._i18n.localize("ui.panel.config.labels.caption")}
+          ${
+            count
+              ? html`<div class="badge">${count}</div>
+                  <ha-icon-button
+                    .path=${mdiFilterVariantRemove}
+                    .label=${this._i18n.localize(
+                      "ui.components.subpage-data-table.clear_filter"
+                    )}
+                    @click=${this._clearFilter}
+                  ></ha-icon-button>`
+              : nothing
+          }
         </div>
-        ${this._shouldRender
-          ? html`<ha-input-search
-                appearance="outlined"
-                .value=${this._filter}
-                @input=${this._handleSearchChange}
-              >
-              </ha-input-search>
-              <ha-list
-                @selected=${this._labelSelected}
-                class="ha-scrollbar"
-                multi
-              >
-                ${repeat(
-                  this._filteredLabels(
-                    this._labels || [],
-                    this._filter,
-                    this.value
-                  ),
-                  (label) => label.label_id,
-                  (label) => {
-                    const color = label.color
-                      ? computeCssColor(label.color)
-                      : undefined;
-                    return html`<ha-check-list-item
-                      .value=${label.label_id}
-                      .selected=${(this.value || []).includes(label.label_id)}
-                      hasMeta
-                    >
-                      <ha-label
-                        style=${color ? `--color: ${color}` : ""}
-                        .description=${label.description}
-                      >
-                        ${label.icon
-                          ? html`<ha-icon
-                              slot="icon"
-                              .icon=${label.icon}
-                            ></ha-icon>`
-                          : nothing}
-                        ${label.name}
-                      </ha-label>
-                    </ha-check-list-item>`;
-                  }
-                )}
-              </ha-list> `
-          : nothing}
       </ha-expansion-panel>
-      ${this.expanded
-        ? html`<ha-list-item
-            graphic="icon"
-            @click=${this._manageLabels}
-            class="add"
-          >
-            <ha-svg-icon slot="graphic" .path=${mdiCog}></ha-svg-icon>
-            ${this.hass.localize("ui.panel.config.labels.manage_labels")}
-          </ha-list-item>`
-        : nothing}
+      ${
+        this._panel.showContent
+          ? html`<div class="content" ${ref(this._content)}>
+              <ha-filter-list
+                .items=${this._items(this._labels || [], this._i18n.locale.language)}
+                .value=${value}
+                .noneLabel=${this._i18n.localize(
+                  "ui.components.subpage-data-table.no_label"
+                )}
+                .label=${this._i18n.localize("ui.panel.config.labels.caption")}
+                .search=${this._search}
+                .allowPatterns=${this.allowPatterns}
+                @filter-list-search-changed=${this._searchChanged}
+                @filter-list-value-changed=${this._valueChanged}
+              ></ha-filter-list>
+              <ha-list-base>
+                <ha-list-item-button @click=${this._manageLabels}>
+                  <ha-svg-icon slot="start" .path=${mdiCog}></ha-svg-icon>
+                  <span slot="headline"
+                    >${this._i18n.localize("ui.panel.config.labels.manage_labels")}</span
+                  >
+                </ha-list-item-button>
+              </ha-list-base>
+            </div>`
+          : nothing
+      }
     `;
-  }
-
-  protected updated(changed) {
-    if (changed.has("expanded") && this.expanded) {
-      setTimeout(() => {
-        if (!this.expanded) return;
-        this.renderRoot.querySelector("ha-list")!.style.height =
-          `${this.clientHeight - (49 + 48 + 32 + 4)}px`;
-        // 49px - height of a header + 1px
-        // 4px - padding-top of the search-input
-        // 32px - height of the search input
-        // 48px - height of ha-list-item
-      }, 300);
-    }
   }
 
   private _manageLabels() {
     navigate("/config/labels");
   }
 
-  private _expandedWillChange(ev) {
-    this._shouldRender = ev.detail.expanded;
-  }
-
   private _expandedChanged(ev) {
     this.expanded = ev.detail.expanded;
   }
 
-  private _handleSearchChange(ev: InputEvent) {
-    const value = (ev.target as HaInputSearch).value ?? "";
-    this._filter = value.toLowerCase();
+  private _searchChanged(ev: HASSDomEvent<{ search: string }>) {
+    this._search = ev.detail.search;
   }
 
-  private async _labelSelected(ev: CustomEvent<SelectedDetail<Set<number>>>) {
-    const filteredLabels = this._filteredLabels(
-      this._labels || [],
-      this._filter,
-      this.value
-    );
+  private _valueChanged(ev: HASSDomEvent<{ value: ListFilterValue }>) {
+    this._setValue(ev.detail.value);
+  }
 
-    const filteredLabelIds = new Set(filteredLabels.map((l) => l.label_id));
-
-    // Keep previously selected labels that are not in the current filtered view
-    const preservedLabels = (this.value || []).filter(
-      (id) => !filteredLabelIds.has(id)
-    );
-
-    // Build the new selection from the filtered labels based on selected indices
-    const newlySelectedLabels: string[] = [];
-    for (const index of ev.detail.index) {
-      const labelId = filteredLabels[index]?.label_id;
-      if (labelId) {
-        newlySelectedLabels.push(labelId);
-      }
-    }
-
-    const value = [...preservedLabels, ...newlySelectedLabels];
-    this.value = value.length ? value : [];
-
+  private _setValue(value: ListFilterValue) {
+    this.value = value;
     fireEvent(this, "data-table-filter-changed", {
-      value: value.length ? value : undefined,
+      value: listFilterEventValue(value),
       items: undefined,
     });
   }
@@ -212,20 +172,8 @@ export class HaFilterLabels extends LitElement {
 
   static get styles(): CSSResultGroup {
     return [
-      haStyleScrollbar,
+      filterPanelStyles,
       css`
-        :host {
-          position: relative;
-          border-bottom: 1px solid var(--divider-color);
-        }
-        :host([expanded]) {
-          flex: 1;
-          height: 0;
-        }
-        ha-expansion-panel {
-          --ha-card-border-radius: var(--ha-border-radius-square);
-          --expansion-panel-content-padding: 0;
-        }
         .header {
           display: flex;
           align-items: center;
@@ -252,20 +200,6 @@ export class HaFilterLabels extends LitElement {
         }
         .warning {
           color: var(--error-color);
-        }
-        ha-label {
-          --ha-label-background-color: var(--color, var(--grey-color));
-          --ha-label-background-opacity: 0.5;
-        }
-        .add {
-          position: absolute;
-          bottom: 0;
-          right: 0;
-          left: 0;
-        }
-        ha-input-search {
-          display: block;
-          padding: var(--ha-space-1) var(--ha-space-2) 0;
         }
       `,
     ];

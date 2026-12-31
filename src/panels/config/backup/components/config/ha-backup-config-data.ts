@@ -10,23 +10,37 @@ import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import type { HASSDomCurrentTargetEvent } from "../../../../../common/dom/fire_event";
 import { isComponentLoaded } from "../../../../../common/config/is_component_loaded";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-alert";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-expansion-panel";
-import "../../../../../components/ha-md-list";
-import "../../../../../components/ha-md-list-item";
 import "../../../../../components/ha-select";
 import "../../../../../components/ha-spinner";
-import "../../../../../components/ha-switch";
-import type { HaSwitch } from "../../../../../components/ha-switch";
 import "../../../../../components/ha-tooltip";
+import "../../../../../components/item/ha-list-item-base";
+import "../../../../../components/item/ha-list-item-switch";
+import type { HaListItemSwitch } from "../../../../../components/item/ha-list-item-switch";
+import "../../../../../components/list/ha-list-base";
+import {
+  apiContext,
+  configContext,
+  connectionContext,
+} from "../../../../../data/context";
 import { fetchHassioAddonsInfo } from "../../../../../data/hassio/addon";
 import type { HostDisksUsage } from "../../../../../data/hassio/host";
 import { fetchHostDisksUsage } from "../../../../../data/hassio/host";
 import { getRecorderInfo } from "../../../../../data/recorder";
-import type { HomeAssistant, ValueChangedEvent } from "../../../../../types";
+import type {
+  HomeAssistantApi,
+  HomeAssistantConfig,
+  HomeAssistantConnection,
+  ValueChangedEvent,
+} from "../../../../../types";
 import { bytesToString } from "../../../../../util/bytes-to-string";
 import "../ha-backup-addons-picker";
 import type { BackupAddonItem } from "../ha-backup-addons-picker";
@@ -67,7 +81,21 @@ declare global {
 
 @customElement("ha-backup-config-data")
 class HaBackupConfigData extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HomeAssistantConfig["config"];
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: HomeAssistantConnection;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @property({ type: Boolean, attribute: "force-home-assistant" })
   public forceHomeAssistant = false;
@@ -85,10 +113,10 @@ class HaBackupConfigData extends LitElement {
 
   @state() private _storageInfo?: HostDisksUsage | null;
 
-  protected firstUpdated(changedProperties: PropertyValues): void {
+  protected firstUpdated(changedProperties: PropertyValues<this>): void {
     super.firstUpdated(changedProperties);
     this._checkDbOption();
-    if (isComponentLoaded(this.hass, "hassio")) {
+    if (isComponentLoaded(this._hassConfig, "hassio")) {
       this._fetchAddons();
       this._fetchStorageInfo();
     }
@@ -96,7 +124,7 @@ class HaBackupConfigData extends LitElement {
 
   protected updated(changedProperties: PropertyValues): void {
     if (changedProperties.has("value")) {
-      if (isComponentLoaded(this.hass, "hassio")) {
+      if (isComponentLoaded(this._hassConfig, "hassio")) {
         if (this.value?.include_addons?.length) {
           this._showAddons = true;
         }
@@ -105,14 +133,14 @@ class HaBackupConfigData extends LitElement {
   }
 
   private async _fetchAddons() {
-    const { addons } = await fetchHassioAddonsInfo(this.hass);
+    const { addons } = await fetchHassioAddonsInfo(this._api.callWS);
     this._addons = addons;
     fireEvent(this, "backup-addons-fetched");
   }
 
   private async _checkDbOption() {
-    if (isComponentLoaded(this.hass, "recorder")) {
-      const info = await getRecorderInfo(this.hass.connection);
+    if (isComponentLoaded(this._hassConfig, "recorder")) {
+      const info = await getRecorderInfo(this._connection.connection);
       this._showDbOption = info.db_in_default_location;
       if (!this._showDbOption && this.value?.include_database) {
         this.value.include_database = false;
@@ -124,14 +152,18 @@ class HaBackupConfigData extends LitElement {
 
   private async _fetchStorageInfo() {
     try {
-      this._storageInfo = await fetchHostDisksUsage(this.hass);
+      this._storageInfo = await fetchHostDisksUsage(
+        this._api.callWS,
+        "default",
+        3
+      );
     } catch (_err: any) {
       this._storageInfo = null;
     }
   }
 
   private _hasLocalAddons(addons: BackupAddonItem[]): boolean {
-    return addons.some((addon) => addon.slug === "local");
+    return addons.some((addon) => addon.slug.startsWith("local_"));
   }
 
   private _estimateBackupSize = memoizeOne(
@@ -234,192 +266,203 @@ class HaBackupConfigData extends LitElement {
   protected render() {
     const data = this._getData(this.value, this._showAddons);
 
-    const isHassio = isComponentLoaded(this.hass, "hassio");
+    const isHassio = isComponentLoaded(this._hassConfig, "hassio");
 
     return html`
       ${this._renderSizeEstimate()}
-      <ha-md-list>
-        <ha-md-list-item>
+      <ha-list-base>
+        <ha-list-item-switch
+          wrap-headline
+          wrap-supporting-text
+          id="homeassistant"
+          @change=${this._switchChanged}
+          .checked=${data.homeassistant}
+          .disabled=${this.forceHomeAssistant || data.database}
+        >
           <ha-svg-icon slot="start" .path=${mdiCog}></ha-svg-icon>
           <span slot="headline">
-            ${this.hass.localize("ui.panel.config.backup.data.ha_settings")}
+            ${this._localize("ui.panel.config.backup.data.ha_settings")}
           </span>
           <span slot="supporting-text">
-            ${this.forceHomeAssistant
-              ? this.hass.localize(
-                  "ui.panel.config.backup.data.ha_settings_included_description"
-                )
-              : this.hass.localize(
-                  "ui.panel.config.backup.data.ha_settings_description"
-                )}
+            ${
+              this.forceHomeAssistant
+                ? this._localize(
+                    "ui.panel.config.backup.data.ha_settings_included_description"
+                  )
+                : this._localize(
+                    "ui.panel.config.backup.data.ha_settings_description"
+                  )
+            }
           </span>
-          <ha-switch
-            id="homeassistant"
-            slot="end"
-            @change=${this._switchChanged}
-            .checked=${data.homeassistant}
-            .disabled=${this.forceHomeAssistant || data.database}
-          ></ha-switch>
-        </ha-md-list-item>
+        </ha-list-item-switch>
 
-        ${this._showDbOption
-          ? html`<ha-md-list-item>
-              <ha-svg-icon slot="start" .path=${mdiChartBox}></ha-svg-icon>
-              <span slot="headline">
-                ${this.hass.localize("ui.panel.config.backup.data.history")}
-              </span>
-              <span slot="supporting-text">
-                ${this.hass.localize(
-                  "ui.panel.config.backup.data.history_description"
-                )}
-              </span>
-              <ha-switch
+        ${
+          this._showDbOption
+            ? html`<ha-list-item-switch
+                wrap-headline
+                wrap-supporting-text
                 id="database"
-                slot="end"
                 @change=${this._switchChanged}
                 .checked=${data.database}
-              ></ha-switch>
-            </ha-md-list-item>`
-          : nothing}
-        ${isHassio
-          ? html`
-              <ha-md-list-item>
-                <ha-svg-icon
-                  slot="start"
-                  .path=${mdiPlayBoxMultiple}
-                ></ha-svg-icon>
+              >
+                <ha-svg-icon slot="start" .path=${mdiChartBox}></ha-svg-icon>
                 <span slot="headline">
-                  ${this.hass.localize("ui.panel.config.backup.data.media")}
+                  ${this._localize("ui.panel.config.backup.data.history")}
                 </span>
                 <span slot="supporting-text">
-                  ${this.hass.localize(
-                    "ui.panel.config.backup.data.media_description"
+                  ${this._localize(
+                    "ui.panel.config.backup.data.history_description"
                   )}
                 </span>
-                <ha-switch
+              </ha-list-item-switch>`
+            : nothing
+        }
+        ${
+          isHassio
+            ? html`
+                <ha-list-item-switch
+                  wrap-headline
+                  wrap-supporting-text
                   id="media"
-                  slot="end"
                   @change=${this._switchChanged}
                   .checked=${data.media}
-                ></ha-switch>
-              </ha-md-list-item>
+                >
+                  <ha-svg-icon
+                    slot="start"
+                    .path=${mdiPlayBoxMultiple}
+                  ></ha-svg-icon>
+                  <span slot="headline">
+                    ${this._localize("ui.panel.config.backup.data.media")}
+                  </span>
+                  <span slot="supporting-text">
+                    ${this._localize(
+                      "ui.panel.config.backup.data.media_description"
+                    )}
+                  </span>
+                </ha-list-item-switch>
 
-              <ha-md-list-item>
-                <ha-svg-icon slot="start" .path=${mdiFolder}></ha-svg-icon>
-                <span slot="headline">
-                  ${this.hass.localize(
-                    "ui.panel.config.backup.data.share_folder"
-                  )}
-                </span>
-                <span slot="supporting-text">
-                  ${this.hass.localize(
-                    "ui.panel.config.backup.data.share_folder_description"
-                  )}
-                </span>
-                <ha-switch
+                <ha-list-item-switch
+                  wrap-headline
+                  wrap-supporting-text
                   id="share"
-                  slot="end"
                   @change=${this._switchChanged}
                   .checked=${data.share}
-                ></ha-switch>
-              </ha-md-list-item>
+                >
+                  <ha-svg-icon slot="start" .path=${mdiFolder}></ha-svg-icon>
+                  <span slot="headline">
+                    ${this._localize(
+                      "ui.panel.config.backup.data.share_folder"
+                    )}
+                  </span>
+                  <span slot="supporting-text">
+                    ${this._localize(
+                      "ui.panel.config.backup.data.share_folder_desc"
+                    )}
+                  </span>
+                </ha-list-item-switch>
 
-              ${this._hasLocalAddons(this._addons)
-                ? html`
-                    <ha-md-list-item>
-                      <ha-svg-icon
-                        slot="start"
-                        .path=${mdiFolder}
-                      ></ha-svg-icon>
-                      <span slot="headline">
-                        ${this.hass.localize(
-                          "ui.panel.config.backup.data.local_apps"
-                        )}
-                      </span>
-                      <span slot="supporting-text">
-                        ${this.hass.localize(
-                          "ui.panel.config.backup.data.local_apps_description"
-                        )}
-                      </span>
-                      <ha-switch
-                        id="local_addons"
-                        slot="end"
-                        @change=${this._switchChanged}
-                        .checked=${data.local_addons}
-                      ></ha-switch>
-                    </ha-md-list-item>
-                  `
-                : nothing}
-              ${this._addons.length
-                ? html`
-                    <ha-md-list-item>
-                      <ha-svg-icon
-                        slot="start"
-                        .path=${mdiPuzzle}
-                      ></ha-svg-icon>
-                      <span slot="headline">
-                        ${this.hass.localize(
-                          "ui.panel.config.backup.data.apps"
-                        )}
-                      </span>
-                      <span slot="supporting-text">
-                        ${this.hass.localize(
-                          "ui.panel.config.backup.data.apps_description"
-                        )}
-                      </span>
-                      <ha-select
-                        slot="end"
-                        @selected=${this._selectChanged}
-                        .value=${data.addons_mode}
-                        .options=${[
-                          {
-                            value: "all",
-                            label: this.hass.localize(
-                              "ui.panel.config.backup.data.apps_all"
-                            ),
-                          },
-                          {
-                            value: "none",
-                            label: this.hass.localize(
-                              "ui.panel.config.backup.data.apps_none"
-                            ),
-                          },
-                          {
-                            value: "custom",
-                            label: this.hass.localize(
-                              "ui.panel.config.backup.data.apps_custom"
-                            ),
-                          },
-                        ]}
-                      ></ha-select>
-                    </ha-md-list-item>
-                  `
-                : nothing}
+                ${
+                  this._hasLocalAddons(this._addons)
+                    ? html`
+                        <ha-list-item-switch
+                          wrap-headline
+                          wrap-supporting-text
+                          id="local_addons"
+                          @change=${this._switchChanged}
+                          .checked=${data.local_addons}
+                        >
+                          <ha-svg-icon
+                            slot="start"
+                            .path=${mdiFolder}
+                          ></ha-svg-icon>
+                          <span slot="headline">
+                            ${this._localize(
+                              "ui.panel.config.backup.data.local_apps"
+                            )}
+                          </span>
+                          <span slot="supporting-text">
+                            ${this._localize(
+                              "ui.panel.config.backup.data.local_apps_description"
+                            )}
+                          </span>
+                        </ha-list-item-switch>
+                      `
+                    : nothing
+                }
+                ${
+                  this._addons.length
+                    ? html`
+                        <ha-list-item-base wrap-headline wrap-supporting-text>
+                          <ha-svg-icon
+                            slot="start"
+                            .path=${mdiPuzzle}
+                          ></ha-svg-icon>
+                          <span slot="headline">
+                            ${this._localize(
+                              "ui.panel.config.backup.data.apps"
+                            )}
+                          </span>
+                          <span slot="supporting-text">
+                            ${this._localize(
+                              "ui.panel.config.backup.data.apps_description"
+                            )}
+                          </span>
+                          <ha-select
+                            slot="end"
+                            @selected=${this._selectChanged}
+                            .value=${data.addons_mode}
+                            .options=${[
+                              {
+                                value: "all",
+                                label: this._localize(
+                                  "ui.panel.config.backup.data.apps_all"
+                                ),
+                              },
+                              {
+                                value: "none",
+                                label: this._localize(
+                                  "ui.panel.config.backup.data.apps_none"
+                                ),
+                              },
+                              {
+                                value: "custom",
+                                label: this._localize(
+                                  "ui.panel.config.backup.data.apps_custom"
+                                ),
+                              },
+                            ]}
+                          ></ha-select>
+                        </ha-list-item-base>
+                      `
+                    : nothing
+                }
+              `
+            : nothing
+        }
+      </ha-list-base>
+      ${
+        isHassio && this._showAddons && this._addons.length
+          ? html`
+              <ha-expansion-panel
+                .header=${this._localize("ui.panel.config.backup.data.apps")}
+                outlined
+                expanded
+              >
+                <ha-backup-addons-picker
+                  .value=${data.addons}
+                  @value-changed=${this._addonsChanged}
+                  .addons=${this._addons}
+                  .hideVersion=${this.hideAddonVersion}
+                ></ha-backup-addons-picker>
+              </ha-expansion-panel>
             `
-          : nothing}
-      </ha-md-list>
-      ${isHassio && this._showAddons && this._addons.length
-        ? html`
-            <ha-expansion-panel
-              .header=${this.hass.localize("ui.panel.config.backup.data.apps")}
-              outlined
-              expanded
-            >
-              <ha-backup-addons-picker
-                .hass=${this.hass}
-                .value=${data.addons}
-                @value-changed=${this._addonsChanged}
-                .addons=${this._addons}
-                .hideVersion=${this.hideAddonVersion}
-              ></ha-backup-addons-picker>
-            </ha-expansion-panel>
-          `
-        : nothing}
+          : nothing
+      }
     `;
   }
 
-  private _switchChanged(ev: Event) {
-    const target = ev.currentTarget as HaSwitch;
+  private _switchChanged(ev: HASSDomCurrentTargetEvent<HaListItemSwitch>) {
+    const target = ev.currentTarget;
     const data = this._getData(this.value, this._showAddons);
     this._setData({
       ...data,
@@ -455,23 +498,21 @@ class HaBackupConfigData extends LitElement {
   }
 
   private _renderSizeEstimate() {
-    if (!isComponentLoaded(this.hass, "hassio")) {
+    if (!isComponentLoaded(this._hassConfig, "hassio")) {
       return nothing;
     }
 
     const data = this._getData(this.value, this._showAddons);
 
-    if (
-      !(
-        data.homeassistant ||
-        data.database ||
-        data.media ||
-        data.share ||
-        data.local_addons ||
-        data.addons_mode === "all" ||
-        (data.addons_mode === "custom" && data.addons.length > 0)
-      )
-    ) {
+    if (!(
+      data.homeassistant ||
+      data.database ||
+      data.media ||
+      data.share ||
+      data.local_addons ||
+      data.addons_mode === "all" ||
+      (data.addons_mode === "custom" && data.addons.length > 0)
+    )) {
       return nothing;
     }
 
@@ -479,7 +520,7 @@ class HaBackupConfigData extends LitElement {
       return html`
         <ha-alert alert-type="info">
           <ha-spinner slot="icon"></ha-spinner>
-          ${this.hass.localize(
+          ${this._localize(
             "ui.panel.config.backup.data.estimated_size_loading"
           )}
         </ha-alert>
@@ -504,20 +545,22 @@ class HaBackupConfigData extends LitElement {
     return html`
       <span class="estimated-size">
         <span class="estimated-size-heading">
-          ${this.hass.localize("ui.panel.config.backup.data.estimated_size")}
+          ${this._localize("ui.panel.config.backup.data.estimated_size")}
           <ha-svg-icon
             id="estimated-size-info"
             .path=${mdiInformationOutline}
           ></ha-svg-icon>
           <ha-tooltip for="estimated-size-info" placement="right">
-            ${this.hass.localize(
+            ${this._localize(
               "ui.panel.config.backup.data.estimated_size_disclaimer"
             )}
-            ${addonsNotAccurate
-              ? html`<br /><br />${this.hass.localize(
-                    "ui.panel.config.backup.data.estimated_size_disclaimer_apps_custom"
-                  )}`
-              : nothing}
+            ${
+              addonsNotAccurate
+                ? html`<br /><br />${this._localize(
+                      "ui.panel.config.backup.data.estimated_size_disclaimer_apps_custom"
+                    )}`
+                : nothing
+            }
           </ha-tooltip>
         </span>
         <span class="estimated-size-value">
@@ -551,13 +594,12 @@ class HaBackupConfigData extends LitElement {
     ha-spinner {
       --ha-spinner-size: 24px;
     }
-    ha-md-list {
-      background: none;
-      --md-list-item-leading-space: 0;
-      --md-list-item-trailing-space: 0;
+    ha-list-base {
+      --ha-row-item-padding-inline: 0;
     }
-    ha-md-list-item {
-      --md-item-overflow: visible;
+    ha-list-item-base::part(start),
+    ha-list-item-switch::part(start) {
+      color: var(--ha-color-text-secondary);
     }
     ha-select {
       min-width: 210px;
@@ -567,6 +609,9 @@ class HaBackupConfigData extends LitElement {
         min-width: 140px;
         width: 140px;
       }
+    }
+    ha-expansion-panel {
+      margin-bottom: var(--ha-space-4);
     }
   `;
 }

@@ -1,8 +1,12 @@
 import type { TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
 import { formatNumber } from "../../../../common/number/format_number";
-import type { LocalizeKeys } from "../../../../common/translations/localize";
+import type {
+  LocalizeFunc,
+  LocalizeKeys,
+} from "../../../../common/translations/localize";
 import "../../../../components/ha-alert";
 import "../../../../components/ha-button";
 import "../../../../components/ha-card";
@@ -10,14 +14,23 @@ import "../../../../components/ha-expansion-panel";
 import "../../../../components/ha-spinner";
 import "../../../../components/ha-yaml-editor";
 import type { PipelineRun } from "../../../../data/assist_pipeline";
+import { toolContentFromEvents } from "../../../../data/assist_pipeline";
 import type {
   ChatLog,
   ChatLogAssistantContent,
   ChatLogContent,
   ChatLogUserContent,
 } from "../../../../data/chat_log";
+import {
+  connectionContext,
+  internationalizationContext,
+} from "../../../../data/context";
+import type { FrontendLocaleData } from "../../../../data/translation";
 import { showAlertDialog } from "../../../../dialogs/generic/show-dialog-box";
-import type { HomeAssistant } from "../../../../types";
+import type {
+  HomeAssistantConnection,
+  HomeAssistantInternationalization,
+} from "../../../../types";
 
 const RUN_DATA = ["pipeline", "language"];
 const WAKE_WORD_DATA = ["engine"];
@@ -61,14 +74,16 @@ const maybeRenderError = (
 };
 
 const renderProgress = (
-  hass: HomeAssistant,
+  locale: FrontendLocaleData,
   pipelineRun: PipelineRun,
   stage: PipelineRun["stage"],
   start_suffix = "-start"
 ) => {
-  const startEvent = pipelineRun.events.find(
-    (ev) => ev.type === `${stage}` + start_suffix
-  );
+  // Speech-to-text times from the end of voice activity, but core only sends
+  // stt-vad-end when it runs VAD itself. Fall back to the stage start then.
+  const startEvent =
+    pipelineRun.events.find((ev) => ev.type === `${stage}${start_suffix}`) ??
+    pipelineRun.events.find((ev) => ev.type === `${stage}-start`);
   const finishEvent = pipelineRun.events.find(
     (ev) => ev.type === `${stage}-end`
   );
@@ -87,19 +102,19 @@ const renderProgress = (
   const duration =
     new Date(finishEvent.timestamp).getTime() -
     new Date(startEvent.timestamp).getTime();
-  const durationString = formatNumber(duration / 1000, hass.locale, {
+  const durationString = formatNumber(duration / 1000, locale, {
     maximumFractionDigits: 2,
   });
   return html`${durationString}s ✅`;
 };
 
 const renderData = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
   data: Record<string, any>,
   keys: string[]
 ) =>
   keys.map((key) => {
-    const label = hass.localize(
+    const label = localize(
       `ui.panel.config.voice_assistants.debug.stages.${key}` as LocalizeKeys
     );
     return html`
@@ -111,7 +126,7 @@ const renderData = (
   });
 
 const dataMinusKeysRender = (
-  hass: HomeAssistant,
+  localize: LocalizeFunc,
   data: Record<string, any>,
   keys: string[]
 ) => {
@@ -127,21 +142,21 @@ const dataMinusKeysRender = (
   return render
     ? html`<ha-expansion-panel class="yaml-expansion">
         <span slot="header"
-          >${hass.localize("ui.panel.config.voice_assistants.debug.raw")}</span
+          >${localize("ui.panel.config.voice_assistants.debug.raw")}</span
         >
-        <ha-yaml-editor
-          readOnly
-          autoUpdate
-          .hass=${hass}
-          .value=${result}
-        ></ha-yaml-editor>
+        <ha-yaml-editor read-only auto-update .value=${result}></ha-yaml-editor>
       </ha-expansion-panel>`
     : "";
 };
 
 @customElement("assist-render-pipeline-run")
 export class AssistPipelineDebug extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: HomeAssistantConnection;
 
   @property({ attribute: false }) public pipelineRun!: PipelineRun;
 
@@ -192,13 +207,15 @@ export class AssistPipelineDebug extends LitElement {
         } as ChatLogUserContent);
       }
 
+      messages.push(...toolContentFromEvents(this.pipelineRun.events));
+
       if (
         this.pipelineRun?.intent?.intent_output?.response?.speech?.plain?.speech
       ) {
         messages.push({
           role: "assistant",
           content:
-            this.pipelineRun.intent.intent_output.response.speech.plain.speech,
+            this.pipelineRun.intent.intent_output.response.speech.plain?.speech,
         } as ChatLogAssistantContent);
       }
     }
@@ -208,334 +225,380 @@ export class AssistPipelineDebug extends LitElement {
         <div class="card-content">
           <div class="row heading">
             <div>
-              ${this.hass.localize(
+              ${this._i18n.localize(
                 "ui.panel.config.voice_assistants.debug.run"
               )}
             </div>
             <div>${this.pipelineRun.stage}</div>
           </div>
 
-          ${renderData(this.hass, this.pipelineRun.run, RUN_DATA)}
-          ${messages.length > 0
-            ? html`
-                <div class="messages">
-                  ${messages.map((content) =>
-                    content.role === "system"
-                      ? content.content
-                        ? html`
-                            <ha-expansion-panel
-                              class="content-expansion ${content.role}"
-                            >
-                              <div slot="header">System</div>
-                              <pre>${content.content}</pre>
-                            </ha-expansion-panel>
-                          `
-                        : nothing
-                      : content.role === "tool_result"
-                        ? html`
-                            <ha-expansion-panel
-                              class="content-expansion ${content.role}"
-                            >
-                              <div slot="header">
-                                Result for ${content.tool_name}
-                              </div>
-                              <ha-yaml-editor
-                                read-only
-                                auto-update
-                                .hass=${this.hass}
-                                .value=${content}
-                              ></ha-yaml-editor>
-                            </ha-expansion-panel>
-                          `
-                        : html`
-                            ${content.content
-                              ? html`
-                                  <div class=${`message ${content.role}`}>
-                                    ${content.content}
-                                  </div>
-                                `
-                              : nothing}
-                            ${content.role === "assistant" &&
-                            content.tool_calls?.length
-                              ? html`
-                                  <ha-expansion-panel
-                                    class="content-expansion assistant"
-                                  >
-                                    <span slot="header">
-                                      Call
-                                      ${content.tool_calls.length === 1
-                                        ? content.tool_calls[0].tool_name
-                                        : `${content.tool_calls.length} tools`}
-                                    </span>
+          ${renderData(this._i18n.localize, this.pipelineRun.run, RUN_DATA)}
+          ${
+            messages.length > 0
+              ? html`
+                  <div class="messages">
+                    ${messages.map((content) =>
+                      content.role === "system"
+                        ? content.content
+                          ? html`
+                              <ha-expansion-panel
+                                class="content-expansion ${content.role}"
+                              >
+                                <div slot="header">System</div>
+                                <pre>${content.content}</pre>
+                              </ha-expansion-panel>
+                            `
+                          : nothing
+                        : content.role === "tool_result"
+                          ? html`
+                              <ha-expansion-panel
+                                class="content-expansion ${content.role}"
+                              >
+                                <div slot="header">
+                                  Result for ${content.tool_name}
+                                </div>
+                                <ha-yaml-editor
+                                  read-only
+                                  auto-update
+                                  .value=${content}
+                                ></ha-yaml-editor>
+                              </ha-expansion-panel>
+                            `
+                          : html`
+                              ${
+                                content.content
+                                  ? html`
+                                      <div class=${`message ${content.role}`}>
+                                        ${content.content}
+                                      </div>
+                                    `
+                                  : nothing
+                              }
+                              ${
+                                content.role === "assistant" &&
+                                content.tool_calls?.length
+                                  ? html`
+                                      <ha-expansion-panel
+                                        class="content-expansion assistant"
+                                      >
+                                        <span slot="header">
+                                          Call
+                                          ${
+                                            content.tool_calls.length === 1
+                                              ? content.tool_calls[0].tool_name
+                                              : `${content.tool_calls.length} tools`
+                                          }
+                                        </span>
 
-                                    <ha-yaml-editor
-                                      read-only
-                                      auto-update
-                                      .hass=${this.hass}
-                                      .value=${content.tool_calls}
-                                    ></ha-yaml-editor>
-                                  </ha-expansion-panel>
-                                `
-                              : nothing}
-                          `
-                  )}
-                </div>
-                <div style="clear:both"></div>
-              `
-            : ""}
+                                        <ha-yaml-editor
+                                          read-only
+                                          auto-update
+                                          .value=${content.tool_calls}
+                                        ></ha-yaml-editor>
+                                      </ha-expansion-panel>
+                                    `
+                                  : nothing
+                              }
+                            `
+                    )}
+                  </div>
+                  <div style="clear:both"></div>
+                `
+              : ""
+          }
         </div>
       </ha-card>
 
       ${maybeRenderError(this.pipelineRun, "ready", lastRunStage)}
-      ${hasStage(this.pipelineRun, "wake_word")
-        ? html`
-            <ha-card>
-              <div class="card-content">
-                <div class="row heading">
-                  <span
-                    >${this.hass.localize(
-                      "ui.panel.config.voice_assistants.debug.stages.wake_word"
-                    )}</span
-                  >
-                  ${renderProgress(this.hass, this.pipelineRun, "wake_word")}
-                </div>
-                ${this.pipelineRun.wake_word
-                  ? html`
-                      <div class="card-content">
-                        ${renderData(
-                          this.hass,
-                          this.pipelineRun.wake_word,
-                          WAKE_WORD_DATA
-                        )}
-                        ${this.pipelineRun.wake_word.wake_word_output
-                          ? html`<div class="row">
-                                <div>
-                                  ${this.hass.localize(
-                                    "ui.panel.config.voice_assistants.debug.stages.model"
-                                  )}
-                                </div>
-                                <div>
-                                  ${this.pipelineRun.wake_word.wake_word_output
-                                    .ww_id}
-                                </div>
-                              </div>
-                              <div class="row">
-                                <div>
-                                  ${this.hass.localize(
-                                    "ui.panel.config.voice_assistants.debug.stages.timestamp"
-                                  )}
-                                </div>
-                                <div>
-                                  ${this.pipelineRun.wake_word.wake_word_output
-                                    .timestamp}
-                                </div>
-                              </div>`
-                          : ""}
-                        ${dataMinusKeysRender(
-                          this.hass,
-                          this.pipelineRun.wake_word,
-                          WAKE_WORD_DATA
-                        )}
-                      </div>
-                    `
-                  : ""}
-              </div>
-            </ha-card>
-          `
-        : ""}
-      ${maybeRenderError(this.pipelineRun, "wake_word", lastRunStage)}
-      ${hasStage(this.pipelineRun, "stt")
-        ? html`
-            <ha-card>
-              <div class="card-content">
-                <div class="row heading">
-                  <span
-                    >${this.hass.localize(
-                      "ui.panel.config.voice_assistants.debug.stages.speech_to_text"
-                    )}</span
-                  >
-                  ${renderProgress(
-                    this.hass,
-                    this.pipelineRun,
-                    "stt",
-                    "-vad-end"
-                  )}
-                </div>
-                ${this.pipelineRun.stt
-                  ? html`
-                      <div class="card-content">
-                        ${renderData(this.hass, this.pipelineRun.stt, STT_DATA)}
-                        <div class="row">
-                          <div>
-                            ${this.hass.localize(
-                              "ui.panel.config.voice_assistants.debug.stages.language"
+      ${
+        hasStage(this.pipelineRun, "wake_word")
+          ? html`
+              <ha-card>
+                <div class="card-content">
+                  <div class="row heading">
+                    <span
+                      >${this._i18n.localize(
+                        "ui.panel.config.voice_assistants.debug.stages.wake_word"
+                      )}</span
+                    >
+                    ${renderProgress(this._i18n.locale, this.pipelineRun, "wake_word")}
+                  </div>
+                  ${
+                    this.pipelineRun.wake_word
+                      ? html`
+                          <div class="card-content">
+                            ${renderData(
+                              this._i18n.localize,
+                              this.pipelineRun.wake_word,
+                              WAKE_WORD_DATA
+                            )}
+                            ${
+                              this.pipelineRun.wake_word.wake_word_output
+                                ? html`<div class="row">
+                                      <div>
+                                        ${this._i18n.localize(
+                                          "ui.panel.config.voice_assistants.debug.stages.model"
+                                        )}
+                                      </div>
+                                      <div>
+                                        ${
+                                          this.pipelineRun.wake_word
+                                            .wake_word_output.wake_word_id
+                                        }
+                                      </div>
+                                    </div>
+                                    <div class="row">
+                                      <div>
+                                        ${this._i18n.localize(
+                                          "ui.panel.config.voice_assistants.debug.stages.timestamp"
+                                        )}
+                                      </div>
+                                      <div>
+                                        ${
+                                          this.pipelineRun.wake_word
+                                            .wake_word_output.timestamp
+                                        }
+                                      </div>
+                                    </div>`
+                                : ""
+                            }
+                            ${dataMinusKeysRender(
+                              this._i18n.localize,
+                              this.pipelineRun.wake_word,
+                              WAKE_WORD_DATA
                             )}
                           </div>
-                          <div>${this.pipelineRun.stt.metadata.language}</div>
-                        </div>
-                        ${this.pipelineRun.stt.stt_output
-                          ? html`<div class="row">
+                        `
+                      : ""
+                  }
+                </div>
+              </ha-card>
+            `
+          : ""
+      }
+      ${maybeRenderError(this.pipelineRun, "wake_word", lastRunStage)}
+      ${
+        hasStage(this.pipelineRun, "stt")
+          ? html`
+              <ha-card>
+                <div class="card-content">
+                  <div class="row heading">
+                    <span
+                      >${this._i18n.localize(
+                        "ui.panel.config.voice_assistants.debug.stages.speech_to_text"
+                      )}</span
+                    >
+                    ${renderProgress(
+                      this._i18n.locale,
+                      this.pipelineRun,
+                      "stt",
+                      "-vad-end"
+                    )}
+                  </div>
+                  ${
+                    this.pipelineRun.stt
+                      ? html`
+                          <div class="card-content">
+                            ${renderData(this._i18n.localize, this.pipelineRun.stt, STT_DATA)}
+                            <div class="row">
                               <div>
-                                ${this.hass.localize(
-                                  "ui.panel.config.voice_assistants.debug.stages.output"
+                                ${this._i18n.localize(
+                                  "ui.panel.config.voice_assistants.debug.stages.language"
                                 )}
                               </div>
-                              <div>${this.pipelineRun.stt.stt_output.text}</div>
-                            </div>`
-                          : ""}
-                        ${dataMinusKeysRender(
-                          this.hass,
-                          this.pipelineRun.stt,
-                          STT_DATA
-                        )}
-                      </div>
-                    `
-                  : ""}
-              </div>
-            </ha-card>
-          `
-        : ""}
-      ${maybeRenderError(this.pipelineRun, "stt", lastRunStage)}
-      ${hasStage(this.pipelineRun, "intent")
-        ? html`
-            <ha-card>
-              <div class="card-content">
-                <div class="row heading">
-                  <span
-                    >${this.hass.localize(
-                      "ui.panel.config.voice_assistants.debug.stages.natural_language_processing"
-                    )}</span
-                  >
-                  ${renderProgress(this.hass, this.pipelineRun, "intent")}
-                </div>
-                ${this.pipelineRun.intent
-                  ? html`
-                      <div class="card-content">
-                        ${renderData(
-                          this.hass,
-                          this.pipelineRun.intent,
-                          INTENT_DATA
-                        )}
-                        ${this.pipelineRun.intent.intent_output
-                          ? html`<div class="row">
-                                <div>
-                                  ${this.hass.localize(
-                                    "ui.panel.config.voice_assistants.debug.stages.response_type"
-                                  )}
-                                </div>
-                                <div>
-                                  ${this.pipelineRun.intent.intent_output
-                                    .response.response_type}
-                                </div>
+                              <div>
+                                ${this.pipelineRun.stt.metadata.language}
                               </div>
-                              ${this.pipelineRun.intent.intent_output.response
-                                .response_type === "error"
+                            </div>
+                            ${
+                              this.pipelineRun.stt.stt_output
                                 ? html`<div class="row">
                                     <div>
-                                      ${this.hass.localize(
-                                        "ui.panel.config.voice_assistants.debug.error.code"
+                                      ${this._i18n.localize(
+                                        "ui.panel.config.voice_assistants.debug.stages.output"
                                       )}
                                     </div>
                                     <div>
-                                      ${this.pipelineRun.intent.intent_output
-                                        .response.data.code}
+                                      ${this.pipelineRun.stt.stt_output.text}
                                     </div>
                                   </div>`
-                                : ""}`
-                          : ""}
-                        <div class="row">
-                          <div>
-                            ${this.hass.localize(
-                              "ui.panel.config.voice_assistants.debug.stages.prefer_local"
+                                : ""
+                            }
+                            ${dataMinusKeysRender(
+                              this._i18n.localize,
+                              this.pipelineRun.stt,
+                              STT_DATA
                             )}
                           </div>
-                          <div>
-                            ${this.pipelineRun.intent.prefer_local_intents}
-                          </div>
-                        </div>
-                        <div class="row">
-                          <div>
-                            ${this.hass.localize(
-                              "ui.panel.config.voice_assistants.debug.stages.processed_locally"
-                            )}
-                          </div>
-                          <div>
-                            ${this.pipelineRun.intent.processed_locally}
-                          </div>
-                        </div>
-                        ${dataMinusKeysRender(
-                          this.hass,
-                          this.pipelineRun.intent,
-                          INTENT_DATA
-                        )}
-                      </div>
-                    `
-                  : ""}
-              </div>
-            </ha-card>
-          `
-        : ""}
-      ${maybeRenderError(this.pipelineRun, "intent", lastRunStage)}
-      ${hasStage(this.pipelineRun, "tts")
-        ? html`
-            <ha-card>
-              <div class="card-content">
-                <div class="row heading">
-                  <span
-                    >${this.hass.localize(
-                      "ui.panel.config.voice_assistants.debug.stages.text_to_speech"
-                    )}</span
-                  >
-                  ${renderProgress(this.hass, this.pipelineRun, "tts")}
+                        `
+                      : ""
+                  }
                 </div>
-                ${this.pipelineRun.tts
-                  ? html`
-                      <div class="card-content">
-                        ${renderData(this.hass, this.pipelineRun.tts, TTS_DATA)}
-                        ${dataMinusKeysRender(
-                          this.hass,
-                          this.pipelineRun.tts,
-                          TTS_DATA
-                        )}
-                      </div>
-                    `
-                  : ""}
-              </div>
-              ${this.pipelineRun?.tts?.tts_output
-                ? html`
-                    <div class="card-actions">
-                      <ha-button
-                        .variant=${this._isPlaying ? "danger" : "brand"}
-                        @click=${this._isPlaying
-                          ? this._stopTTS
-                          : this._playTTS}
-                      >
-                        ${this._isPlaying
-                          ? this.hass.localize(
-                              "ui.panel.config.voice_assistants.debug.stop_audio"
-                            )
-                          : this.hass.localize(
-                              "ui.panel.config.voice_assistants.debug.play_audio"
+              </ha-card>
+            `
+          : ""
+      }
+      ${maybeRenderError(this.pipelineRun, "stt", lastRunStage)}
+      ${
+        hasStage(this.pipelineRun, "intent")
+          ? html`
+              <ha-card>
+                <div class="card-content">
+                  <div class="row heading">
+                    <span
+                      >${this._i18n.localize(
+                        "ui.panel.config.voice_assistants.debug.stages.natural_language_processing"
+                      )}</span
+                    >
+                    ${renderProgress(this._i18n.locale, this.pipelineRun, "intent")}
+                  </div>
+                  ${
+                    this.pipelineRun.intent
+                      ? html`
+                          <div class="card-content">
+                            ${renderData(
+                              this._i18n.localize,
+                              this.pipelineRun.intent,
+                              INTENT_DATA
                             )}
-                      </ha-button>
-                    </div>
-                  `
-                : ""}
-            </ha-card>
-          `
-        : ""}
+                            ${
+                              this.pipelineRun.intent.intent_output
+                                ? html`<div class="row">
+                                      <div>
+                                        ${this._i18n.localize(
+                                          "ui.panel.config.voice_assistants.debug.stages.response_type"
+                                        )}
+                                      </div>
+                                      <div>
+                                        ${
+                                          this.pipelineRun.intent.intent_output
+                                            .response.response_type
+                                        }
+                                      </div>
+                                    </div>
+                                    ${
+                                      this.pipelineRun.intent.intent_output
+                                        .response.response_type === "error"
+                                        ? html`<div class="row">
+                                            <div>
+                                              ${this._i18n.localize(
+                                                "ui.panel.config.voice_assistants.debug.error.code"
+                                              )}
+                                            </div>
+                                            <div>
+                                              ${
+                                                this.pipelineRun.intent
+                                                  .intent_output.response.data
+                                                  .code
+                                              }
+                                            </div>
+                                          </div>`
+                                        : ""
+                                    }`
+                                : ""
+                            }
+                            <div class="row">
+                              <div>
+                                ${this._i18n.localize(
+                                  "ui.panel.config.voice_assistants.debug.stages.prefer_local"
+                                )}
+                              </div>
+                              <div>
+                                ${this.pipelineRun.intent.prefer_local_intents}
+                              </div>
+                            </div>
+                            <div class="row">
+                              <div>
+                                ${this._i18n.localize(
+                                  "ui.panel.config.voice_assistants.debug.stages.processed_locally"
+                                )}
+                              </div>
+                              <div>
+                                ${this.pipelineRun.intent.processed_locally}
+                              </div>
+                            </div>
+                            ${dataMinusKeysRender(
+                              this._i18n.localize,
+                              this.pipelineRun.intent,
+                              INTENT_DATA
+                            )}
+                          </div>
+                        `
+                      : ""
+                  }
+                </div>
+              </ha-card>
+            `
+          : ""
+      }
+      ${maybeRenderError(this.pipelineRun, "intent", lastRunStage)}
+      ${
+        hasStage(this.pipelineRun, "tts")
+          ? html`
+              <ha-card>
+                <div class="card-content">
+                  <div class="row heading">
+                    <span
+                      >${this._i18n.localize(
+                        "ui.panel.config.voice_assistants.debug.stages.text_to_speech"
+                      )}</span
+                    >
+                    ${renderProgress(this._i18n.locale, this.pipelineRun, "tts")}
+                  </div>
+                  ${
+                    this.pipelineRun.tts
+                      ? html`
+                          <div class="card-content">
+                            ${renderData(this._i18n.localize, this.pipelineRun.tts, TTS_DATA)}
+                            ${dataMinusKeysRender(
+                              this._i18n.localize,
+                              this.pipelineRun.tts,
+                              TTS_DATA
+                            )}
+                          </div>
+                        `
+                      : ""
+                  }
+                </div>
+                ${
+                  this.pipelineRun?.tts?.tts_output
+                    ? html`
+                        <div class="card-actions">
+                          <ha-button
+                            .variant=${this._isPlaying ? "danger" : "brand"}
+                            @click=${
+                              this._isPlaying ? this._stopTTS : this._playTTS
+                            }
+                          >
+                            ${
+                              this._isPlaying
+                                ? this._i18n.localize(
+                                    "ui.panel.config.voice_assistants.debug.stop_audio"
+                                  )
+                                : this._i18n.localize(
+                                    "ui.panel.config.voice_assistants.debug.play_audio"
+                                  )
+                            }
+                          </ha-button>
+                        </div>
+                      `
+                    : ""
+                }
+              </ha-card>
+            `
+          : ""
+      }
       ${maybeRenderError(this.pipelineRun, "tts", lastRunStage)}
       <ha-card>
         <ha-expansion-panel class="yaml-expansion">
           <span slot="header"
-            >${this.hass.localize(
+            >${this._i18n.localize(
               "ui.panel.config.voice_assistants.debug.raw"
             )}</span
           >
           <ha-yaml-editor
             read-only
             auto-update
-            .hass=${this.hass}
             .value=${this.pipelineRun}
           ></ha-yaml-editor>
         </ha-expansion-panel>
@@ -547,15 +610,17 @@ export class AssistPipelineDebug extends LitElement {
     // Stop any existing audio first
     this._stopTTS();
 
-    const url = this.pipelineRun!.tts!.tts_output!.url;
+    const url = this._connection.hassUrl(
+      this.pipelineRun!.tts!.tts_output!.url
+    );
     this._audioElement = new Audio(url);
 
     this._audioElement.addEventListener("error", () => {
       showAlertDialog(this, {
-        title: this.hass.localize(
+        title: this._i18n.localize(
           "ui.panel.config.voice_assistants.debug.error.title"
         ),
-        text: this.hass.localize(
+        text: this._i18n.localize(
           "ui.panel.config.voice_assistants.debug.error.playing_audio"
         ),
       });

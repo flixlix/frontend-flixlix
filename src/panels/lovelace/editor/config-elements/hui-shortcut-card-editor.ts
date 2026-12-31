@@ -1,0 +1,244 @@
+import { mdiGestureTap, mdiTextShort } from "@mdi/js";
+import { html, LitElement, nothing, type PropertyValues } from "lit";
+import { customElement, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
+import { assert, assign, boolean, object, optional, string } from "superstruct";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
+import "../../../../components/ha-form/ha-form";
+import type { HaFormSchema } from "../../../../components/ha-form/types";
+import { NavigationPathInfoController } from "../../../../data/navigation-path-controller";
+import { ServiceInfoController } from "../../../../data/service-info-controller";
+import { getShortcutCardDefaults } from "../../cards/hui-shortcut-card-defaults";
+import type { ShortcutCardConfig } from "../../cards/types";
+import type { UiAction } from "../../components/hui-action-editor";
+import type { LovelaceCardEditor } from "../../types";
+import { editorTranslations } from "../editor-translations";
+import { actionConfigStruct } from "../structs/action-struct";
+import { baseLovelaceCardConfig } from "../structs/base-card-struct";
+import { configElementStyle } from "./config-elements-style";
+
+const actions: UiAction[] = [
+  "navigate",
+  "url",
+  "assist",
+  "perform-action",
+  "none",
+];
+
+const cardConfigStruct = assign(
+  baseLovelaceCardConfig,
+  object({
+    label: optional(string()),
+    description: optional(string()),
+    icon: optional(string()),
+    color: optional(string()),
+    vertical: optional(boolean()),
+    tap_action: optional(actionConfigStruct),
+    hold_action: optional(actionConfigStruct),
+    double_tap_action: optional(actionConfigStruct),
+  })
+);
+
+@customElement("hui-shortcut-card-editor")
+export class HuiShortcutCardEditor
+  extends LitElement
+  implements LovelaceCardEditor
+{
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state() private _config?: ShortcutCardConfig;
+
+  private _navInfo = new NavigationPathInfoController(this);
+
+  private _serviceInfo = new ServiceInfoController(this);
+
+  public setConfig(config: ShortcutCardConfig): void {
+    assert(config, cardConfigStruct);
+    this._config = config;
+  }
+
+  protected willUpdate(changedProps: PropertyValues): void {
+    if (changedProps.has("_config")) {
+      const action = this._config?.tap_action;
+      this._navInfo.update(
+        action?.action === "navigate" ? action.navigation_path : undefined
+      );
+      this._serviceInfo.updateService(
+        action?.action === "perform-action" || action?.action === "call-service"
+          ? action.perform_action || action.service
+          : undefined
+      );
+    }
+  }
+
+  private _schema = memoizeOne(
+    (label: string, icon?: string) =>
+      [
+        {
+          name: "tap_action",
+          required: true,
+          selector: {
+            ui_action: {
+              actions,
+            },
+          },
+        },
+        {
+          name: "content",
+          flatten: true,
+          type: "expandable",
+          expanded: true,
+          iconPath: mdiTextShort,
+          schema: [
+            {
+              name: "",
+              type: "grid",
+              schema: [
+                {
+                  name: "label",
+                  selector: {
+                    text: { placeholder: label },
+                  },
+                },
+                {
+                  name: "description",
+                  selector: { text: {} },
+                },
+              ],
+            },
+            {
+              name: "",
+              type: "grid",
+              schema: [
+                {
+                  name: "icon",
+                  selector: {
+                    icon: {
+                      placeholder: icon || "mdi:link",
+                    },
+                  },
+                },
+                {
+                  name: "color",
+                  selector: {
+                    ui_color: { default_color: "primary" },
+                  },
+                },
+              ],
+            },
+            {
+              name: "content_layout",
+              required: true,
+              selector: {
+                select: {
+                  mode: "box",
+                  translation_key: "content_layout",
+                  options: ["horizontal", "vertical"].map((value) => ({
+                    value,
+                    image: {
+                      src: `/static/images/form/tile_content_layout_${value}.svg`,
+                      src_dark: `/static/images/form/tile_content_layout_${value}_dark.svg`,
+                      flip_rtl: true,
+                    },
+                  })),
+                },
+              },
+            },
+          ],
+        },
+        {
+          name: "additional_interactions",
+          type: "expandable",
+          flatten: true,
+          iconPath: mdiGestureTap,
+          schema: [
+            {
+              name: "hold_action",
+              selector: {
+                ui_action: {
+                  default_action: "none",
+                  actions,
+                },
+              },
+            },
+            {
+              name: "",
+              type: "divider",
+            },
+            {
+              name: "double_tap_action",
+              selector: {
+                ui_action: {
+                  default_action: "none",
+                  actions,
+                },
+              },
+            },
+          ],
+        },
+      ] as const satisfies readonly HaFormSchema[]
+  );
+
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(localize, "ui.panel.lovelace.editor.card.shortcut")
+  );
+
+  protected render() {
+    if (!this._config) {
+      return nothing;
+    }
+
+    const defaults = getShortcutCardDefaults(
+      this._localize,
+      this._config.tap_action,
+      this._navInfo.info,
+      this._serviceInfo.info
+    );
+
+    const translations = this._translations(this._localize);
+
+    const data = {
+      ...this._config,
+      content_layout: this._config.vertical ? "vertical" : "horizontal",
+    };
+
+    return html`
+      <ha-form
+        .data=${data}
+        .schema=${this._schema(defaults.label, defaults.icon)}
+        .computeLabel=${translations.computeLabel}
+        .computeHelper=${translations.computeHelper}
+        .localizeValue=${translations.localizeValue}
+        @value-changed=${this._valueChanged}
+      ></ha-form>
+    `;
+  }
+
+  private _valueChanged(ev: CustomEvent): void {
+    ev.stopPropagation();
+    if (!this._config) {
+      return;
+    }
+
+    const config = { ...ev.detail.value } as ShortcutCardConfig & {
+      content_layout?: string;
+    };
+
+    if (config.content_layout) {
+      config.vertical = config.content_layout === "vertical";
+      delete config.content_layout;
+    }
+
+    fireEvent(this, "config-changed", { config });
+  }
+
+  static styles = configElementStyle;
+}
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "hui-shortcut-card-editor": HuiShortcutCardEditor;
+  }
+}

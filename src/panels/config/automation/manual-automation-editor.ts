@@ -1,8 +1,9 @@
-import type { HassEntity } from "home-assistant-js-websocket";
-import { load } from "js-yaml";
+import type { ContextType } from "@lit/context";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import { load, YAML11_SCHEMA } from "js-yaml";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, queryAll } from "lit/decorators";
+import { customElement, property, queryAll, state } from "lit/decorators";
 import {
   any,
   array,
@@ -13,11 +14,12 @@ import {
   string,
   union,
 } from "superstruct";
+import { consume } from "../../../common/decorators/consume";
+import { configContext } from "../../../data/context";
 import { ensureArray } from "../../../common/array/ensure-array";
 import { canOverrideAlphanumericInput } from "../../../common/dom/can-override-input";
 import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-button";
-import "../../../components/ha-fab";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-markdown";
 import type {
@@ -33,15 +35,24 @@ import {
   normalizeAutomationConfig,
 } from "../../../data/automation";
 import { getActionType, type Action } from "../../../data/script";
-import { showToast } from "../../../util/toast";
+import { showEditorToast } from "./editor-toast";
 import "./action/ha-automation-action";
 import type HaAutomationAction from "./action/ha-automation-action";
 import "./condition/ha-automation-condition";
 import type HaAutomationCondition from "./condition/ha-automation-condition";
-import { ManualEditorMixin } from "./ha-manual-editor-mixin";
+import {
+  ManualEditorMixin,
+  PASTED_CONFIG_TOAST_ID,
+} from "./ha-manual-editor-mixin";
 import { showPasteReplaceDialog } from "./paste-replace-dialog/show-dialog-paste-replace";
 import { manualEditorStyles, saveFabStyles } from "./styles";
 import "./trigger/ha-automation-trigger";
+import {
+  cleanupRemovedGeneratedTriggerReferences,
+  getExplicitTriggerIds,
+  isGeneratedTriggerId,
+  stripGeneratedTriggerIds,
+} from "./trigger/automation-trigger-id";
 
 const baseConfigStruct = object({
   alias: optional(string()),
@@ -52,6 +63,8 @@ const baseConfigStruct = object({
   mode: optional(string()),
   max_exceeded: optional(string()),
   id: optional(string()),
+  variables: optional(object()),
+  trigger_variables: optional(object()),
 });
 
 const automationConfigStruct = union([
@@ -64,7 +77,11 @@ const automationConfigStruct = union([
 export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomationConfig>(
   LitElement
 ) {
-  @property({ attribute: false }) public stateObj?: HassEntity;
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _config!: ContextType<typeof configContext>;
+
+  @property({ attribute: false }) public stateObj?: HassEntityState;
 
   @queryAll("ha-automation-action, ha-automation-condition")
   protected collapsableElements?: NodeListOf<
@@ -73,35 +90,40 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
 
   protected renderContent() {
     return html`
-      ${this.config.description
-        ? html`<ha-markdown
-            class="description"
-            breaks
-            .content=${this.config.description}
-          ></ha-markdown>`
-        : nothing}
+      ${
+        this.config.description
+          ? html`<ha-markdown
+              class="description"
+              breaks
+              .content=${this.config.description}
+            ></ha-markdown>`
+          : nothing
+      }
       <div class="header">
         <h2 id="triggers-heading" class="name">
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.automation.editor.triggers.header"
           )}
         </h2>
       </div>
-      ${!ensureArray(this.config.triggers)?.length
-        ? html`<p>
-            ${this.hass.localize(
-              "ui.panel.config.automation.editor.triggers.description"
-            )}
-          </p>`
-        : nothing}
+      ${
+        !ensureArray(this.config.triggers)?.length
+          ? html`<p>
+              ${this._i18n.localize(
+                "ui.panel.config.automation.editor.triggers.description"
+              )}
+            </p>`
+          : nothing
+      }
 
       <ha-automation-trigger
         role="region"
+        path-key="triggers"
         aria-labelledby="triggers-heading"
         .triggers=${this.config.triggers || []}
         .highlightedTriggers=${this.pastedConfig?.triggers}
         @value-changed=${this._triggerChanged}
-        .hass=${this.hass}
+        .editorDirty=${this.dirty}
         .disabled=${this.disabled || this.saving}
         .narrow=${this.narrow}
         @open-sidebar=${this.openSidebar}
@@ -113,30 +135,33 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
 
       <div class="header">
         <h2 id="conditions-heading" class="name">
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.automation.editor.conditions.header"
           )}
           <span class="small"
-            >(${this.hass.localize("ui.common.optional")})</span
+            >(${this._i18n.localize("ui.common.optional")})</span
           >
         </h2>
       </div>
-      ${!ensureArray(this.config.conditions)?.length
-        ? html`<p>
-            ${this.hass.localize(
-              "ui.panel.config.automation.editor.conditions.description",
-              { user: this.hass.user?.name || "Alice" }
-            )}
-          </p>`
-        : nothing}
+      ${
+        !ensureArray(this.config.conditions)?.length
+          ? html`<p>
+              ${this._i18n.localize(
+                "ui.panel.config.automation.editor.conditions.description",
+                { user: this._config.user?.name || "Alice" }
+              )}
+            </p>`
+          : nothing
+      }
 
       <ha-automation-condition
         role="region"
+        path-key="conditions"
         aria-labelledby="conditions-heading"
         .conditions=${this.config.conditions || []}
         .highlightedConditions=${this.pastedConfig?.conditions}
         @value-changed=${this._conditionChanged}
-        .hass=${this.hass}
+        .editorDirty=${this.dirty}
         .disabled=${this.disabled || this.saving}
         .narrow=${this.narrow}
         @open-sidebar=${this.openSidebar}
@@ -148,21 +173,24 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
 
       <div class="header">
         <h2 id="actions-heading" class="name">
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.automation.editor.actions.header"
           )}
         </h2>
       </div>
-      ${!ensureArray(this.config.actions)?.length
-        ? html`<p>
-            ${this.hass.localize(
-              "ui.panel.config.automation.editor.actions.description"
-            )}
-          </p>`
-        : nothing}
+      ${
+        !ensureArray(this.config.actions)?.length
+          ? html`<p>
+              ${this._i18n.localize(
+                "ui.panel.config.automation.editor.actions.description"
+              )}
+            </p>`
+          : nothing
+      }
 
       <ha-automation-action
         role="region"
+        path-key="actions"
         aria-labelledby="actions-heading"
         .actions=${this.config.actions || []}
         .highlightedActions=${this.pastedConfig?.actions}
@@ -170,7 +198,7 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
         @open-sidebar=${this.openSidebar}
         @request-close-sidebar=${this.triggerCloseSidebar}
         @close-sidebar=${this.handleCloseSidebar}
-        .hass=${this.hass}
+        .editorDirty=${this.dirty}
         .narrow=${this.narrow}
         .disabled=${this.disabled || this.saving}
         root
@@ -222,10 +250,10 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
 
     let loaded: any;
     try {
-      loaded = load(paste);
+      loaded = load(paste, { schema: YAML11_SCHEMA });
     } catch (_err: any) {
-      showToast(this, {
-        message: this.hass.localize(
+      showEditorToast(this, {
+        message: this._i18n.localize(
           "ui.panel.config.automation.editor.paste_invalid_yaml"
         ),
         duration: 4000,
@@ -247,6 +275,27 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
       }
     }
 
+    // If an object can be ambiguously an action or an automation, check for
+    // toplevel automation keywords to disqualify it
+    function isQualifiedAction(cfg): boolean {
+      const type = getActionType(cfg);
+      if (type === "variables") {
+        if (
+          [
+            "trigger",
+            "triggers",
+            "condition",
+            "conditions",
+            "action",
+            "actions",
+          ].some((key) => key in cfg)
+        ) {
+          return false;
+        }
+      }
+      return type !== "unknown";
+    }
+
     if (Array.isArray(config)) {
       if (config.length === 1) {
         config = config[0];
@@ -266,7 +315,7 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
             found = true;
             (newConfig.conditions as Condition[]).push(cfg);
           }
-          if (getActionType(cfg) !== "unknown") {
+          if (isQualifiedAction(cfg)) {
             found = true;
             (newConfig.actions as Action[]).push(cfg);
           }
@@ -283,7 +332,7 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
     if (isCondition(config)) {
       config = { conditions: [config] };
     }
-    if (getActionType(config) !== "unknown") {
+    if (isQualifiedAction(config)) {
       config = { actions: [config] };
     }
 
@@ -298,8 +347,8 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
     try {
       assert(normalized, automationConfigStruct);
     } catch (_err: any) {
-      showToast(this, {
-        message: this.hass.localize(
+      showEditorToast(this, {
+        message: this._i18n.localize(
           "ui.panel.config.automation.editor.paste_invalid_config"
         ),
         duration: 4000,
@@ -365,40 +414,58 @@ export class HaManualAutomationEditor extends ManualEditorMixin<ManualAutomation
     if (!workingCopy) {
       return;
     }
+    ["variables", "trigger_variables"].forEach((key) => {
+      if (key in config) {
+        workingCopy[key] = { ...workingCopy[key], ...config[key] };
+      }
+    });
 
+    let appendedConfig = config;
     if ("triggers" in config) {
+      const pastedTriggers = ensureArray(config.triggers);
+      // Strip generated trigger IDs and remove matching references from pasted
+      // conditions/actions so they do not dangle against the stripped triggers.
+      const strippedIds = new Set(
+        getExplicitTriggerIds(pastedTriggers).filter(isGeneratedTriggerId)
+      );
+      appendedConfig = strippedIds.size
+        ? cleanupRemovedGeneratedTriggerReferences(config, strippedIds)
+        : config;
       workingCopy.triggers = ensureArray(workingCopy.triggers || []).concat(
-        ensureArray(config.triggers)
+        pastedTriggers.map((t) => stripGeneratedTriggerIds(t))
       );
     }
-    if ("conditions" in config) {
+    if ("conditions" in appendedConfig) {
       workingCopy.conditions = ensureArray(workingCopy.conditions || []).concat(
-        ensureArray(config.conditions)
+        ensureArray(appendedConfig.conditions)
       );
     }
-    if ("actions" in config) {
+    if ("actions" in appendedConfig) {
       workingCopy.actions = ensureArray(workingCopy.actions || []).concat(
-        ensureArray(config.actions)
+        ensureArray(appendedConfig.actions)
       ) as Action[];
     }
-
-    this.showPastedToastWithUndo();
 
     fireEvent(this, "value-changed", {
       value: {
         ...workingCopy!,
       },
     });
+
+    // After value-changed, so the editor is dirty and the toast is raised
+    // above the save button that appears with it.
+    this.showPastedToastWithUndo();
   }
 
   protected showPastedToastWithUndo() {
-    showToast(this, {
-      message: this.hass.localize(
+    showEditorToast(this, {
+      id: PASTED_CONFIG_TOAST_ID,
+      message: this._i18n.localize(
         "ui.panel.config.automation.editor.paste_toast_message"
       ),
       duration: 4000,
       action: {
-        text: this.hass.localize("ui.common.undo"),
+        text: this._i18n.localize("ui.common.undo"),
         action: () => {
           fireEvent(this, "undo-change");
 
@@ -449,6 +516,7 @@ declare global {
 
   interface HASSDomEvents {
     "open-sidebar": SidebarConfig;
+    "refresh-sidebar": SidebarConfig;
     "request-close-sidebar": undefined;
     "close-sidebar": undefined;
   }

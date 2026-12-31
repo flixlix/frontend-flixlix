@@ -1,9 +1,10 @@
 import { mdiDotsVertical } from "@mdi/js";
-import { DEFAULT_SCHEMA, Type } from "js-yaml";
+import { defineScalarTag, YAML11_SCHEMA } from "js-yaml";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
+import { consume } from "../../../../../common/decorators/consume";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import "../../../../../components/buttons/ha-progress-button";
 import "../../../../../components/ha-alert";
@@ -16,7 +17,6 @@ import type {
   HaFormDataContainer,
   HaFormSchema,
 } from "../../../../../components/ha-form/types";
-import "../../../../../components/ha-formfield";
 import "../../../../../components/ha-icon-button";
 import "../../../../../components/ha-switch";
 import "../../../../../components/ha-yaml-editor";
@@ -29,13 +29,22 @@ import {
   setHassioAddonOption,
   validateHassioAddonOption,
 } from "../../../../../data/hassio/addon";
+import {
+  apiContext,
+  internationalizationContext,
+} from "../../../../../data/context";
 import { extractApiErrorMessage } from "../../../../../data/hassio/common";
 import type { ObjectSelector, Selector } from "../../../../../data/selector";
 import { showConfirmationDialog } from "../../../../../dialogs/generic/show-dialog-box";
+import { DirtyStateProviderMixin } from "../../../../../mixins/dirty-state-provider-mixin";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
+import type {
+  HomeAssistantApi,
+  HomeAssistantInternationalization,
+} from "../../../../../types";
 import { supervisorAppsStyle } from "../../resources/supervisor-apps-style";
 import { suggestSupervisorAppRestart } from "../dialogs/suggestSupervisorAppRestart";
+import { KeyboardShortcutMixin } from "../../../../../mixins/keyboard-shortcut-mixin";
 
 const SUPPORTED_UI_TYPES = [
   "string",
@@ -46,24 +55,29 @@ const SUPPORTED_UI_TYPES = [
   "schema",
 ];
 
-const ADDON_YAML_SCHEMA = DEFAULT_SCHEMA.extend([
-  new Type("!secret", {
-    kind: "scalar",
-    construct: (data) => `!secret ${data}`,
-  }),
-]);
+const secretTag = defineScalarTag("!secret", {
+  resolve: (data) => `!secret ${data}`,
+  identify: () => false,
+});
+
+const ADDON_YAML_SCHEMA = YAML11_SCHEMA.withTags(secretTag);
 
 const MASKED_FIELDS = ["password", "secret", "token"];
 
 @customElement("supervisor-app-config")
-class SupervisorAppConfig extends LitElement {
+class SupervisorAppConfig extends DirtyStateProviderMixin<
+  Record<string, unknown>
+>()(KeyboardShortcutMixin(LitElement)) {
   @property({ attribute: false }) public addon!: HassioAddonDetails;
 
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @property({ type: Boolean }) public disabled = false;
-
-  @state() private _configHasChanged = false;
 
   @state() private _valid = true;
 
@@ -100,7 +114,7 @@ class SupervisorAppConfig extends LitElement {
     _data: HaFormDataContainer,
     options?: { path?: string[] }
   ): string =>
-    this._getTranslationEntry(this.hass.language, entry, options)?.name ||
+    this._getTranslationEntry(this._i18n.language, entry, options)?.name ||
     this._getTranslationEntry("en", entry, options)?.name ||
     entry.name;
 
@@ -108,7 +122,7 @@ class SupervisorAppConfig extends LitElement {
     entry: HaFormSchema,
     options?: { path?: string[] }
   ): string =>
-    this._getTranslationEntry(this.hass.language, entry, options)
+    this._getTranslationEntry(this._i18n.language, entry, options)
       ?.description ||
     this._getTranslationEntry("en", entry, options)?.description ||
     "";
@@ -178,7 +192,7 @@ class SupervisorAppConfig extends LitElement {
     path: string[]
   ): Selector | null {
     if (entry.type === "select") {
-      return { select: { options: entry.options } };
+      return { select: { options: entry.options, multiple: entry.multiple } };
     }
     if (entry.type === "string") {
       return entry.multiple
@@ -255,18 +269,18 @@ class SupervisorAppConfig extends LitElement {
           this._filteredSchema(this.addon.options, this.addon.schema!)
         );
     return html`
-      <h1>${this.addon.name}</h1>
+      <h2 class="app-name">${this.addon.name}</h2>
       <ha-card outlined>
         <div class="header">
-          <h2>
-            ${this.hass.localize(
+          <h3>
+            ${this._i18n.localize(
               "ui.panel.config.apps.configuration.options.header"
             )}
-          </h2>
+          </h3>
           <div class="card-menu">
             <ha-dropdown @wa-select=${this._handleAction}>
               <ha-icon-button
-                .label=${this.hass.localize("ui.common.menu")}
+                .label=${this._i18n.localize("ui.common.menu")}
                 .path=${mdiDotsVertical}
                 slot="trigger"
               ></ha-icon-button>
@@ -274,20 +288,22 @@ class SupervisorAppConfig extends LitElement {
                 value="toggle_yaml"
                 .disabled=${!this._canShowSchema || this.disabled}
               >
-                ${this._yamlMode
-                  ? this.hass.localize(
-                      "ui.panel.config.apps.configuration.options.edit_in_ui"
-                    )
-                  : this.hass.localize(
-                      "ui.panel.config.apps.configuration.options.edit_in_yaml"
-                    )}
+                ${
+                  this._yamlMode
+                    ? this._i18n.localize(
+                        "ui.panel.config.apps.configuration.options.edit_in_ui"
+                      )
+                    : this._i18n.localize(
+                        "ui.panel.config.apps.configuration.options.edit_in_yaml"
+                      )
+                }
               </ha-dropdown-item>
               <ha-dropdown-item
                 value="reset"
                 .variant=${!this.disabled ? "danger" : "default"}
                 .disabled=${this.disabled}
               >
-                ${this.hass.localize(
+                ${this._i18n.localize(
                   "ui.panel.config.apps.configuration.reset_defaults"
                 )}
               </ha-dropdown-item>
@@ -296,73 +312,74 @@ class SupervisorAppConfig extends LitElement {
         </div>
 
         <div class="card-content">
-          ${showForm
-            ? html`<ha-form
-                .hass=${this.hass}
-                .disabled=${this.disabled}
-                .data=${this._options!}
-                @value-changed=${this._configChanged}
-                .computeLabel=${this.computeLabel}
-                .computeHelper=${this.computeHelper}
-                .schema=${this._convertSchema(
-                  this._showOptional
-                    ? this.addon.schema!
-                    : this._filteredSchema(
-                        this.addon.options,
-                        this.addon.schema!
-                      ),
-                  this.hass.language,
-                  this.addon.translations
-                )}
-              ></ha-form>`
-            : html`<ha-yaml-editor
-                @value-changed=${this._configChanged}
-                .yamlSchema=${ADDON_YAML_SCHEMA}
-              ></ha-yaml-editor>`}
-          ${this._error
-            ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-            : ""}
-          ${!this._yamlMode ||
-          (this._canShowSchema && this.addon.schema) ||
-          this._valid
-            ? ""
-            : html`
-                <ha-alert alert-type="error">
-                  ${this.hass.localize(
-                    "ui.panel.config.apps.configuration.options.invalid_yaml"
+          ${
+            showForm
+              ? html`<ha-form
+                  .disabled=${this.disabled}
+                  .data=${this._options!}
+                  @value-changed=${this._configChanged}
+                  .computeLabel=${this.computeLabel}
+                  .computeHelper=${this.computeHelper}
+                  .schema=${this._convertSchema(
+                    this._showOptional
+                      ? this.addon.schema!
+                      : this._filteredSchema(
+                          this.addon.options,
+                          this.addon.schema!
+                        ),
+                    this._i18n.language,
+                    this.addon.translations
                   )}
-                </ha-alert>
-              `}
+                ></ha-form>`
+              : html`<ha-yaml-editor
+                  @value-changed=${this._configChanged}
+                  .yamlSchema=${ADDON_YAML_SCHEMA}
+                ></ha-yaml-editor>`
+          }
+          ${
+            this._error
+              ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+              : ""
+          }
+          ${
+            !this._yamlMode ||
+            (this._canShowSchema && this.addon.schema) ||
+            this._valid
+              ? ""
+              : html`
+                  <ha-alert alert-type="error">
+                    ${this._i18n.localize(
+                      "ui.panel.config.apps.configuration.options.invalid_yaml"
+                    )}
+                  </ha-alert>
+                `
+          }
         </div>
-        ${hasHiddenOptions
-          ? html`<ha-formfield
-              class="show-additional"
-              .label=${this.hass.localize(
-                "ui.panel.config.apps.configuration.options.show_unused_optional"
-              )}
-            >
-              <ha-switch
+        ${
+          hasHiddenOptions
+            ? html`<ha-switch
                 @change=${this._toggleOptional}
                 .checked=${this._showOptional}
-              >
-              </ha-switch>
-            </ha-formfield>`
-          : ""}
+                class="show-additional"
+                >${this._i18n.localize(
+                  "ui.panel.config.apps.configuration.options.show_unused_optional"
+                )}</ha-switch
+              >`
+            : ""
+        }
         <div class="card-actions right">
           <ha-progress-button
             @click=${this._saveTapped}
-            .disabled=${this.disabled ||
-            !this._configHasChanged ||
-            !this._valid}
+            .disabled=${this.disabled || !this.isDirtyState || !this._valid}
           >
-            ${this.hass.localize("ui.common.save")}
+            ${this._i18n.localize("ui.common.save")}
           </ha-progress-button>
         </div>
       </ha-card>
     `;
   }
 
-  protected firstUpdated(changedProps) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     this._canShowSchema =
       this.addon.schema !== null &&
@@ -377,6 +394,7 @@ class SupervisorAppConfig extends LitElement {
   protected updated(changedProperties: PropertyValues): void {
     if (changedProperties.has("addon")) {
       this._options = { ...this.addon.options };
+      this._initDirtyTracking({ type: "deep" }, this.addon.options);
     }
     super.updated(changedProperties);
     if (
@@ -401,11 +419,25 @@ class SupervisorAppConfig extends LitElement {
 
     switch (action) {
       case "toggle_yaml":
-        this._yamlMode = !this._yamlMode;
+        this._toggleYamlMode();
         return;
       case "reset":
         this._resetTapped(ev);
     }
+  }
+
+  private async _toggleYamlMode() {
+    this._yamlMode = !this._yamlMode;
+    if (this._yamlMode) {
+      await this.updateComplete;
+      this._editor?.focus();
+    }
+  }
+
+  protected supportedShortcutsInInput(): SupportedShortcuts {
+    return this._canShowSchema && !this.disabled
+      ? { Y: () => this._toggleYamlMode() }
+      : {};
   }
 
   private _toggleOptional() {
@@ -415,11 +447,13 @@ class SupervisorAppConfig extends LitElement {
   private _configChanged(ev): void {
     if (this.addon.schema && this._canShowSchema && !this._yamlMode) {
       this._valid = true;
-      this._configHasChanged = true;
       this._options = ev.detail.value;
+      this._updateDirtyState(ev.detail.value);
     } else {
-      this._configHasChanged = true;
       this._valid = ev.detail.isValid;
+      if (ev.detail.isValid) {
+        this._updateDirtyState(ev.detail.value);
+      }
     }
   }
 
@@ -428,14 +462,14 @@ class SupervisorAppConfig extends LitElement {
     button.progress = true;
 
     const confirmed = await showConfirmationDialog(this, {
-      title: this.hass.localize(
+      title: this._i18n.localize(
         "ui.panel.config.apps.configuration.confirm.reset_options.title"
       ),
-      text: this.hass.localize(
+      text: this._i18n.localize(
         "ui.panel.config.apps.configuration.confirm.reset_options.text"
       ),
-      confirmText: this.hass.localize("ui.common.reset_options"),
-      dismissText: this.hass.localize("ui.common.cancel"),
+      confirmText: this._i18n.localize("ui.common.reset"),
+      dismissText: this._i18n.localize("ui.common.cancel"),
       destructive: true,
     });
 
@@ -449,8 +483,8 @@ class SupervisorAppConfig extends LitElement {
       options: null,
     };
     try {
-      await setHassioAddonOption(this.hass, this.addon.slug, data);
-      this._configHasChanged = false;
+      await setHassioAddonOption(this._api.callWS, this.addon.slug, data);
+      this._markDirtyStateClean();
       const eventdata = {
         success: true,
         response: undefined,
@@ -458,10 +492,10 @@ class SupervisorAppConfig extends LitElement {
       };
       fireEvent(this, "hass-api-called", eventdata);
     } catch (err: any) {
-      this._error = this.hass.localize(
+      this._error = this._i18n.localize(
         "ui.panel.config.apps.dashboard.failed_to_reset",
         {
-          error: extractApiErrorMessage(err),
+          error: extractApiErrorMessage(err, this._i18n.localize),
         }
       );
     }
@@ -469,7 +503,7 @@ class SupervisorAppConfig extends LitElement {
   }
 
   private async _saveTapped(ev: CustomEvent): Promise<void> {
-    if (this.disabled || !this._configHasChanged || !this._valid) {
+    if (this.disabled || !this.isDirtyState || !this._valid) {
       return;
     }
 
@@ -488,26 +522,31 @@ class SupervisorAppConfig extends LitElement {
 
     try {
       const validation = await validateHassioAddonOption(
-        this.hass,
+        this._api.callWS,
         this.addon.slug,
         options
       );
       if (!validation.valid) {
         throw Error(validation.message);
       }
-      await setHassioAddonOption(this.hass, this.addon.slug, {
+      await setHassioAddonOption(this._api.callWS, this.addon.slug, {
         options,
       });
 
-      this._configHasChanged = false;
+      this._markDirtyStateClean();
       if (this.addon?.state === "started") {
-        await suggestSupervisorAppRestart(this, this.hass, this.addon);
+        await suggestSupervisorAppRestart(
+          this,
+          this._i18n.localize,
+          this._api.callWS,
+          this.addon
+        );
       }
     } catch (err: any) {
-      this._error = this.hass.localize(
+      this._error = this._i18n.localize(
         "ui.panel.config.apps.dashboard.failed_to_save",
         {
-          error: extractApiErrorMessage(err),
+          error: extractApiErrorMessage(err, this._i18n.localize),
         }
       );
       eventdata.success = false;
@@ -540,11 +579,22 @@ class SupervisorAppConfig extends LitElement {
         ha-dropdown-item[disabled] {
           --mdc-theme-text-primary-on-background: var(--disabled-text-color);
         }
+        .app-name {
+          margin-block: var(--ha-space-4) var(--ha-space-2);
+          padding-inline-start: var(--ha-space-2);
+          color: var(--primary-text-color);
+          font-family: var(--ha-font-family-body);
+          font-size: var(--ha-font-size-2xl);
+          font-weight: var(--ha-font-weight-normal);
+          line-height: var(--ha-line-height-condensed);
+          white-space: normal;
+          overflow: visible;
+        }
         .header {
           display: flex;
           justify-content: space-between;
         }
-        .header h2 {
+        .header h3 {
           color: var(--ha-card-header-color, var(--primary-text-color));
           font-family: var(--ha-card-header-font-family, inherit);
           font-size: var(--ha-card-header-font-size, var(--ha-font-size-2xl));
@@ -554,6 +604,9 @@ class SupervisorAppConfig extends LitElement {
           display: block;
           margin-block: 0px;
           font-weight: var(--ha-font-weight-normal);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .card-actions.right {
           justify-content: flex-end;

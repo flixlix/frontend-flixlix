@@ -1,6 +1,10 @@
 import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import { createConnection, getAuth } from "home-assistant-js-websocket";
-import type { TemplateResult } from "lit";
+import {
+  createConnection,
+  getAuth,
+  getEntityStatesStore,
+} from "home-assistant-js-websocket";
+import type { TemplateResult, PropertyValues } from "lit";
 import { html } from "lit";
 import { customElement, state } from "lit/decorators";
 import { CAST_NS } from "../../../../src/cast/const";
@@ -27,6 +31,7 @@ import type {
   LovelaceConfig,
   LovelaceDashboardStrategyConfig,
 } from "../../../../src/data/lovelace/config/types";
+import { normalizeLovelaceConfig } from "../../../../src/data/lovelace/config/normalize";
 import { isStrategyDashboard } from "../../../../src/data/lovelace/config/types";
 import { fetchResources } from "../../../../src/data/lovelace/resource";
 import { loadLovelaceResources } from "../../../../src/panels/lovelace/common/load-resources";
@@ -34,7 +39,6 @@ import { HassElement } from "../../../../src/state/hass-element";
 import { castContext } from "../cast_context";
 import "./hc-launch-screen";
 import { getPanelTitleFromUrlPath } from "../../../../src/data/panel";
-import { checkLovelaceConfig } from "../../../../src/panels/lovelace/common/check-lovelace-config";
 
 const DEFAULT_CONFIG: LovelaceDashboardStrategyConfig = {
   strategy: {
@@ -58,6 +62,30 @@ export class HcMain extends HassElement {
   private _hassUUID?: string;
 
   private _unsubLovelace?: UnsubscribeFunc;
+
+  @state() private _statesReady = false;
+
+  private _unsubStatesReady?: UnsubscribeFunc;
+
+  protected hassConnected() {
+    super.hassConnected();
+    // `hass` doesn't change when the states load, so wait for the store.
+    this._unsubStatesReady?.();
+    this._unsubStatesReady = undefined;
+    const store = getEntityStatesStore(this.hass!.connection, {
+      batchUpdates: true,
+    });
+    this._statesReady = store.ready;
+    if (!store.ready) {
+      this._unsubStatesReady = store.subscribe(() => {
+        if (store.ready) {
+          this._statesReady = true;
+          this._unsubStatesReady?.();
+          this._unsubStatesReady = undefined;
+        }
+      });
+    }
+  }
 
   public processIncomingMessage(msg: HassMessage) {
     if (msg.type === "connect") {
@@ -84,7 +112,7 @@ export class HcMain extends HassElement {
       this._urlPath === undefined ||
       // Guard against part of HA not being loaded yet.
       !this.hass ||
-      !this.hass.states ||
+      !this._statesReady ||
       !this.hass.config ||
       !this.hass.services
     ) {
@@ -106,7 +134,7 @@ export class HcMain extends HassElement {
     `;
   }
 
-  protected firstUpdated(changedProps) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     import("./hc-lovelace");
     import("../../../../src/resources/append-ha-style");
@@ -296,6 +324,9 @@ export class HcMain extends HassElement {
         this._unsubLovelace();
         this._unsubLovelace = undefined;
       }
+      // The receiver can be cast from an older Core than this frontend ships
+      // with, so it keeps a fallback for Core before 0.107, which has only the
+      // single legacy dashboard config with its resources inside it.
       const llColl = atLeastVersion(this.hass.connection.haVersion, 0, 107)
         ? getLovelaceCollection(this.hass.connection, msg.urlPath)
         : getLegacyLovelaceCollection(this.hass.connection);
@@ -338,7 +369,7 @@ export class HcMain extends HassElement {
         ? await fetchResources(this.hass!.connection)
         : (this._lovelaceConfig as LegacyLovelaceConfig).resources;
       if (resources) {
-        loadLovelaceResources(resources, this.hass!);
+        loadLovelaceResources(resources, this.hass!.hassUrl);
       }
     }
 
@@ -355,11 +386,12 @@ export class HcMain extends HassElement {
 
   private _handleNewLovelaceConfig(lovelaceConfig: LovelaceConfig) {
     const title = getPanelTitleFromUrlPath(
-      this.hass!,
+      this.hass!.localize,
+      this.hass!.panels,
       this._urlPath || "lovelace"
     );
     castContext.setApplicationState(title || "");
-    this._lovelaceConfig = checkLovelaceConfig(
+    this._lovelaceConfig = normalizeLovelaceConfig(
       lovelaceConfig
     ) as LovelaceConfig;
   }

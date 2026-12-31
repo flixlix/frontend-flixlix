@@ -1,4 +1,4 @@
-import type { HomeAssistant } from "../types";
+import type { HomeAssistantApi } from "../types";
 import type { IntegrationType } from "./integration";
 
 export type IotStandards = "zwave" | "zigbee" | "homekit" | "matter";
@@ -13,6 +13,8 @@ export interface Integration {
   is_built_in?: boolean;
   overwrites_built_in?: boolean;
   single_config_entry?: boolean;
+  // Categories like `energy` or subcategories like `energy.ev_charging`
+  categories?: string[];
 }
 
 export type Integrations = Record<string, Integration>;
@@ -39,12 +41,42 @@ export interface IntegrationDescriptions {
   };
 }
 
+export interface IntegrationFilter {
+  domains: string[];
+}
+
 export const getIntegrationDescriptions = (
-  hass: HomeAssistant
+  callWS: HomeAssistantApi["callWS"]
 ): Promise<IntegrationDescriptions> =>
-  hass.callWS<IntegrationDescriptions>({
+  callWS<IntegrationDescriptions>({
     type: "integration/descriptions",
   });
+
+export const filterIntegrationsByDomains = <T extends Brands>(
+  integrations: T,
+  domains: string[]
+): T => {
+  const filtered: Brands = {};
+  for (const [domain, integration] of Object.entries(integrations)) {
+    if ("integration_type" in integration) {
+      if (domains.includes(domain)) {
+        filtered[domain] = integration;
+      }
+      continue;
+    }
+    const subIntegrations = Object.entries(
+      integration.integrations ?? {}
+    ).filter(([subDomain]) => domains.includes(subDomain));
+    if (subIntegrations.length) {
+      const { iot_standards: _iotStandards, ...brand } = integration;
+      filtered[domain] = {
+        ...brand,
+        integrations: Object.fromEntries(subIntegrations),
+      };
+    }
+  }
+  return filtered as T;
+};
 
 export const findIntegration = (
   integrations: Brands | undefined,

@@ -1,21 +1,30 @@
-import type { HassEntity, UnsubscribeFunc } from "home-assistant-js-websocket";
+import { ResizeController } from "@lit-labs/observers/resize-controller";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { PropertyValues, TemplateResult } from "lit";
-import { html, LitElement } from "lit";
+import { css, html, LitElement } from "lit";
 import { property, state } from "lit/decorators";
 import { styleMap } from "lit/directives/style-map";
+import { consume } from "../../../common/decorators/consume";
 import { computeCssColor } from "../../../common/color/compute-color";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
 import type { HASSDomEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
 import { stateColorCss } from "../../../common/entity/state_color";
-import type { LocalizeKeys } from "../../../common/translations/localize";
+import type {
+  LocalizeFunc,
+  LocalizeKeys,
+} from "../../../common/translations/localize";
 import "../../../components/ha-control-select";
+import { SkeletonLoadingController } from "../../../components/skeleton/skeleton-loading-controller";
+import { ConnectionSubscriptionController } from "../../../data/connection-subscription-controller";
+import { apiContext } from "../../../data/context";
 import { UNAVAILABLE } from "../../../data/entity/entity";
 import type { ExtEntityRegistryEntry } from "../../../data/entity/entity_registry";
-import {
-  getExtendedEntityRegistryEntry,
-  subscribeEntityRegistry,
-} from "../../../data/entity/entity_registry";
-import type { HomeAssistant } from "../../../types";
+import { subscribeEntityRegistryEntries } from "../../../data/entity/entity_registry";
+import type { HomeAssistant, HomeAssistantApi } from "../../../types";
 import type { LovelaceCardFeature } from "../types";
 import { cardFeatureStyles } from "./common/card-feature-styles";
 import type {
@@ -23,10 +32,12 @@ import type {
   LovelaceCardFeatureContext,
 } from "./types";
 
-type NumericFavoriteEntity = HassEntity & {
-  attributes: HassEntity["attributes"] & {
-    current_position?: number;
-    current_tilt_position?: number;
+const OPTION_MIN_WIDTH = 30;
+
+type NumericFavoriteEntity = HassEntityState & {
+  attributes: HassEntityState["attributes"] & {
+    current_position?: number | null;
+    current_tilt_position?: number | null;
   };
 };
 
@@ -47,6 +58,15 @@ export interface NumericFavoriteCardFeatureDefinition<
   featureLabelKey: LocalizeKeys;
 }
 
+const supportsNumericFavoriteCardFeatureFromState = <
+  TEntity extends NumericFavoriteEntity,
+>(
+  stateObj: TEntity,
+  definition: NumericFavoriteCardFeatureDefinition<TEntity>
+) =>
+  computeDomain(stateObj.entity_id) === definition.domain &&
+  definition.supportsPosition(stateObj);
+
 export const supportsNumericFavoriteCardFeature = <
   TEntity extends NumericFavoriteEntity,
 >(
@@ -62,10 +82,7 @@ export const supportsNumericFavoriteCardFeature = <
     return false;
   }
 
-  return (
-    computeDomain(stateObj.entity_id) === definition.domain &&
-    definition.supportsPosition(stateObj)
-  );
+  return supportsNumericFavoriteCardFeatureFromState(stateObj, definition);
 };
 
 export abstract class HuiNumericFavoriteCardFeatureBase<
@@ -75,11 +92,21 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
   extends LitElement
   implements LovelaceCardFeature
 {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
 
   @property({ attribute: false }) public color?: string;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  protected _stateObj?: TEntity | null;
+
+  @state()
+  @consumeLocalize()
+  protected _localize!: LocalizeFunc;
+
+  @state()
+  @consume({ context: apiContext, subscribe: true })
+  protected _api!: HomeAssistantApi;
 
   @state() protected _config?: TConfig;
 
@@ -87,30 +114,40 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
 
   @state() protected _currentPosition?: number;
 
-  private _unsubEntityRegistry?: UnsubscribeFunc;
+  // The favourites are read from the entity's settings
+  protected readonly _skeletonLoading = new SkeletonLoadingController(
+    this,
+    () => Boolean(this.context?.entity_id) && this._entry === undefined
+  );
 
-  private _subscribedEntityId?: string;
-
-  private _subscribedConnection?: HomeAssistant["connection"];
+  private _resizeController = new ResizeController<number | undefined>(this, {
+    callback: (entries: { contentRect?: { width: number } }[]) => {
+      const width = entries[0]?.contentRect?.width;
+      if (!width) {
+        return undefined;
+      }
+      return Math.max(1, Math.floor(width / OPTION_MIN_WIDTH));
+    },
+  });
 
   protected abstract get _definition(): NumericFavoriteCardFeatureDefinition<TEntity>;
 
-  protected get _stateObj(): TEntity | undefined {
-    if (!this.hass || !this.context?.entity_id) {
-      return undefined;
-    }
-
-    return this.hass.states[this.context.entity_id] as TEntity | undefined;
-  }
-
-  public connectedCallback() {
-    super.connectedCallback();
-    this._refreshEntitySubscription();
-  }
-
-  public disconnectedCallback() {
-    super.disconnectedCallback();
-    this._unsubscribeEntityRegistry();
+  constructor() {
+    super();
+    new ConnectionSubscriptionController(this, {
+      enabled: () => Boolean(this.context?.entity_id),
+      key: () => this.context?.entity_id,
+      subscribe: (connection) => {
+        const entityId = this.context!.entity_id!;
+        return subscribeEntityRegistryEntries(
+          connection,
+          { entity_ids: [entityId] },
+          (entries) => {
+            this._entry = entries[entityId];
+          }
+        );
+      },
+    });
   }
 
   public setConfig(config: LovelaceCardFeatureConfig): void {
@@ -124,118 +161,9 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
   protected willUpdate(changedProp: PropertyValues): void {
     super.willUpdate(changedProp);
 
-    if (
-      (changedProp.has("hass") || changedProp.has("context")) &&
-      this._stateObj
-    ) {
-      const oldHass = changedProp.get("hass") as HomeAssistant | undefined;
-      const oldStateObj = this.context?.entity_id
-        ? (oldHass?.states[this.context.entity_id] as TEntity | undefined)
-        : undefined;
-
-      if (oldStateObj !== this._stateObj) {
-        this._currentPosition = this._definition.getCurrentValue(
-          this._stateObj
-        );
-      }
+    if (changedProp.has("_stateObj") && this._stateObj) {
+      this._currentPosition = this._definition.getCurrentValue(this._stateObj);
     }
-
-    if (
-      changedProp.has("context") &&
-      (changedProp.get("context") as LovelaceCardFeatureContext | undefined)
-        ?.entity_id !== this.context?.entity_id
-    ) {
-      this._refreshEntitySubscription();
-    }
-
-    if (
-      changedProp.has("hass") &&
-      (changedProp.get("hass") as HomeAssistant | undefined)?.connection !==
-        this.hass?.connection
-    ) {
-      this._refreshEntitySubscription();
-    }
-  }
-
-  private _refreshEntitySubscription(): void {
-    this._ensureEntitySubscription().catch(() => undefined);
-  }
-
-  private _unsubscribeEntityRegistry(): void {
-    if (this._unsubEntityRegistry) {
-      this._unsubEntityRegistry();
-      this._unsubEntityRegistry = undefined;
-    }
-  }
-
-  private async _loadEntityEntry(entityId: string): Promise<void> {
-    if (!this.hass) {
-      return;
-    }
-
-    try {
-      const entry = await getExtendedEntityRegistryEntry(this.hass, entityId);
-
-      if (this.context?.entity_id === entityId) {
-        this._entry = entry;
-      }
-    } catch (_err) {
-      if (this.context?.entity_id === entityId) {
-        this._entry = null;
-      }
-    }
-  }
-
-  private async _subscribeEntityEntry(entityId: string): Promise<void> {
-    this._unsubscribeEntityRegistry();
-
-    await this._loadEntityEntry(entityId);
-
-    try {
-      this._unsubEntityRegistry = subscribeEntityRegistry(
-        this.hass!.connection,
-        async (entries) => {
-          if (this.context?.entity_id !== entityId) {
-            return;
-          }
-
-          if (entries.some((entry) => entry.entity_id === entityId)) {
-            await this._loadEntityEntry(entityId);
-            return;
-          }
-
-          this._entry = null;
-        }
-      );
-    } catch (_err) {
-      this._unsubEntityRegistry = undefined;
-    }
-  }
-
-  private async _ensureEntitySubscription(): Promise<void> {
-    const entityId = this.context?.entity_id;
-    const connection = this.hass?.connection;
-
-    if (!this.hass || !entityId || !connection) {
-      this._unsubscribeEntityRegistry();
-      this._subscribedEntityId = undefined;
-      this._subscribedConnection = undefined;
-      this._entry = undefined;
-      return;
-    }
-
-    if (
-      this._subscribedEntityId === entityId &&
-      this._subscribedConnection === connection &&
-      this._unsubEntityRegistry
-    ) {
-      return;
-    }
-
-    this._subscribedEntityId = entityId;
-    this._subscribedConnection = connection;
-
-    await this._subscribeEntityEntry(entityId);
   }
 
   private async _valueChanged(
@@ -243,7 +171,7 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
   ) {
     const value = ev.detail.value;
 
-    if (value == null || !this.hass || !this._stateObj) {
+    if (value == null || !this._stateObj) {
       return;
     }
 
@@ -262,7 +190,7 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
     this._currentPosition = position;
 
     try {
-      await this.hass.callService(
+      await this._api.callService(
         this._definition.domain,
         this._definition.setPositionService,
         {
@@ -278,12 +206,10 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
   protected render(): TemplateResult | null {
     if (
       !this._config ||
-      !this.hass ||
       !this.context ||
       !this._stateObj ||
-      !supportsNumericFavoriteCardFeature(
-        this.hass,
-        this.context,
+      !supportsNumericFavoriteCardFeatureFromState(
+        this._stateObj,
         this._definition
       )
     ) {
@@ -295,16 +221,18 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
         this._definition.defaultFavoritePositions
     );
 
-    const hass = this.hass;
-
-    if (positions.length === 0 || !hass) {
+    if (positions.length === 0) {
       return null;
     }
 
-    const options = positions.map((position) => ({
+    const maxVisible = this._resizeController.value;
+    const visiblePositions =
+      maxVisible != null ? positions.slice(0, maxVisible) : positions;
+
+    const options = visiblePositions.map((position) => ({
       value: String(position),
       label: `${position}%`,
-      ariaLabel: hass.localize(this._definition.setPositionLabelKey, {
+      ariaLabel: this._localize(this._definition.setPositionLabelKey, {
         value: `${position}%`,
       }),
     }));
@@ -322,7 +250,7 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
         .options=${options}
         .value=${currentValue}
         @value-changed=${this._valueChanged}
-        .label=${hass.localize(this._definition.featureLabelKey)}
+        .label=${this._localize(this._definition.featureLabelKey)}
         .disabled=${this._stateObj.state === UNAVAILABLE}
       >
       </ha-control-select>
@@ -330,6 +258,13 @@ export abstract class HuiNumericFavoriteCardFeatureBase<
   }
 
   static get styles() {
-    return cardFeatureStyles;
+    return [
+      cardFeatureStyles,
+      css`
+        :host {
+          display: block;
+        }
+      `,
+    ];
   }
 }

@@ -1,30 +1,33 @@
-import { consume } from "@lit/context";
+import type { ContextType } from "@lit/context";
 import { mdiPlaylistPlus } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import type { TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
 import { customElement, property, query, state } from "lit/decorators";
 import { repeat } from "lit/directives/repeat";
 import memoizeOne from "memoize-one";
-import { computeCssColor } from "../common/color/compute-color";
+import { consume } from "../common/decorators/consume";
 import { fireEvent } from "../common/dom/fire_event";
 import { stringCompare } from "../common/string/compare";
-import { labelsContext } from "../data/context";
+import {
+  apiContext,
+  internationalizationContext,
+  labelsContext,
+} from "../data/context";
 import type { LabelRegistryEntry } from "../data/label/label_registry";
 import { updateLabelRegistryEntry } from "../data/label/label_registry";
 import { showLabelDetailDialog } from "../panels/config/labels/show-dialog-label-detail";
-import type { HomeAssistant, ValueChangedEvent } from "../types";
+import type { ValueChangedEvent } from "../types";
 import "./chips/ha-chip-set";
 import "./chips/ha-input-chip";
 import type { HaDevicePickerDeviceFilterFunc } from "./device/ha-device-picker";
+import { getLabelColorStyle } from "./ha-label";
 import "./ha-label-picker";
 import type { HaLabelPicker } from "./ha-label-picker";
 import "./ha-tooltip";
 
 @customElement("ha-labels-picker")
 export class HaLabelsPicker extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property() public label?: string;
 
   @property({ attribute: false }) public value?: string[];
@@ -63,7 +66,7 @@ export class HaLabelsPicker extends LitElement {
   /**
    * List of labels to be excluded.
    * @type {Array}
-   * @attr exclude-labels
+   * @attr exclude-label
    */
   @property({ type: Array, attribute: "exclude-label" })
   public excludeLabels?: string[];
@@ -72,7 +75,7 @@ export class HaLabelsPicker extends LitElement {
   public deviceFilter?: HaDevicePickerDeviceFilterFunc;
 
   @property({ attribute: false })
-  public entityFilter?: (entity: HassEntity) => boolean;
+  public entityFilter?: (entity: HassEntityState) => boolean;
 
   @property({ type: Boolean }) public disabled = false;
 
@@ -81,6 +84,13 @@ export class HaLabelsPicker extends LitElement {
   @consume({ context: labelsContext, subscribe: true })
   @state()
   private _labels?: LabelRegistryEntry[];
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @query("ha-label-picker", true) public labelPicker!: HaLabelPicker;
 
@@ -101,26 +111,24 @@ export class HaLabelsPicker extends LitElement {
       language: string
     ) =>
       value
-        ?.map(
-          (id) =>
-            labels?.find((label) => label.label_id === id) || {
-              label_id: id,
-              name: id,
-            }
-        )
-        .sort((a, b) => stringCompare(a?.name || "", b?.name || "", language))
+        ?.map((id) => labels?.find((label) => label.label_id === id))
+        .filter((label): label is LabelRegistryEntry => label !== undefined)
+        .sort((a, b) => stringCompare(a.name, b.name, language))
+        .map((label) => ({
+          ...label,
+          style: getLabelColorStyle(label.color),
+        }))
   );
 
   protected render(): TemplateResult {
     const labels = this._sortedLabels(
       this.value,
       this._labels,
-      this.hass.locale.language
+      this._i18n.locale.language
     );
     return html`
       ${this.label ? html`<label>${this.label}</label>` : nothing}
       <ha-label-picker
-        .hass=${this.hass}
         .helper=${this.helper}
         .disabled=${this.disabled}
         .required=${this.required}
@@ -129,53 +137,54 @@ export class HaLabelsPicker extends LitElement {
         @value-changed=${this._labelChanged}
       >
         <ha-chip-set>
-          ${labels?.length
-            ? repeat(
-                labels,
-                (label) => label?.label_id,
-                (label) => {
-                  if (!label) return nothing;
-                  const color = label.color
-                    ? computeCssColor(label.color)
-                    : undefined;
-                  const elementId = "label-" + label.label_id;
-                  return html`
-                    <ha-tooltip
-                      .for=${elementId}
-                      .disabled=${!label.description?.trim()}
-                    >
-                      ${label.description}
-                    </ha-tooltip>
-                    <ha-input-chip
-                      .item=${label}
-                      .id=${elementId}
-                      @remove=${this._removeItem}
-                      @click=${this._openDetail}
-                      .disabled=${this.disabled}
-                      .label=${label.name}
-                      selected
-                      style=${color ? `--color: ${color}` : ""}
-                    >
-                      ${label.icon
-                        ? html`<ha-icon
-                            slot="icon"
-                            .icon=${label.icon}
-                          ></ha-icon>`
-                        : nothing}
-                    </ha-input-chip>
-                  `;
-                }
-              )
-            : nothing}
+          ${
+            labels?.length
+              ? repeat(
+                  labels,
+                  (label) => label?.label_id,
+                  (label) => {
+                    if (!label) return nothing;
+                    const elementId = "label-" + label.label_id;
+                    return html`
+                      <ha-tooltip
+                        .for=${elementId}
+                        .disabled=${!label.description?.trim()}
+                      >
+                        ${label.description}
+                      </ha-tooltip>
+                      <ha-input-chip
+                        .item=${label}
+                        .id=${elementId}
+                        @remove=${this._removeItem}
+                        @click=${this._openDetail}
+                        .disabled=${this.disabled}
+                        .label=${label.name}
+                        selected
+                        style=${label.style}
+                      >
+                        ${
+                          label.icon
+                            ? html`<ha-icon
+                                slot="icon"
+                                .icon=${label.icon}
+                              ></ha-icon>`
+                            : nothing
+                        }
+                      </ha-input-chip>
+                    `;
+                  }
+                )
+              : nothing
+          }
           <ha-button
             id="picker"
-            size="small"
+            size="s"
             appearance="filled"
             @click=${this._openPicker}
             .disabled=${this.disabled}
           >
             <ha-svg-icon .path=${mdiPlaylistPlus} slot="start"></ha-svg-icon>
-            ${this.hass.localize("ui.components.label-picker.add")}
+            ${this._i18n.localize("ui.components.label-picker.add")}
           </ha-button>
         </ha-chip-set>
       </ha-label-picker>
@@ -196,7 +205,11 @@ export class HaLabelsPicker extends LitElement {
     showLabelDetailDialog(this, {
       entry: label,
       updateEntry: async (values) => {
-        await updateLabelRegistryEntry(this.hass, label.label_id, values);
+        await updateLabelRegistryEntry(
+          this._api.callWS,
+          label.label_id,
+          values
+        );
       },
     });
   }
@@ -239,9 +252,11 @@ export class HaLabelsPicker extends LitElement {
       height: var(--ha-space-8);
     }
     ha-input-chip {
-      --md-input-chip-selected-container-color: var(--color, var(--grey-color));
-      --ha-input-chip-selected-container-opacity: 0.5;
-      --md-input-chip-selected-outline-width: 1px;
+      --ha-input-chip-selected-container-color: var(
+        --ha-label-background-color,
+        var(--grey-color)
+      );
+      --ha-input-chip-selected-outline-width: 1px;
     }
     label {
       display: block;

@@ -1,17 +1,18 @@
 import { mdiClose, mdiPencil, mdiPlus } from "@mdi/js";
 import type { TemplateResult } from "lit";
 import { LitElement, css, html } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-icon-button";
 import type { LovelaceConfig } from "../../../../data/lovelace/config/types";
-import type { HomeAssistant } from "../../../../types";
 import type { LovelaceHeaderFooterConfig } from "../../header-footer/types";
 import { showCreateHeaderFooterDialog } from "./show-create-headerfooter-dialog";
 
 @customElement("hui-header-footer-editor")
 export class HuiHeaderFooterEditor extends LitElement {
-  public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   public lovelaceConfig!: LovelaceConfig;
 
@@ -23,46 +24,50 @@ export class HuiHeaderFooterEditor extends LitElement {
     return html`
       <div>
         <span>
-          ${this.hass.localize(
+          ${this._localize(
             `ui.panel.lovelace.editor.header-footer.${this.configValue}`
           )}:
-          ${!this.config?.type
-            ? this.hass!.localize("ui.panel.lovelace.editor.common.none")
-            : this.hass!.localize(
-                `ui.panel.lovelace.editor.header-footer.types.${this.config?.type}.name`
-              )}
+          ${
+            !this.config?.type
+              ? this._localize("ui.panel.lovelace.editor.common.none")
+              : this._localize(
+                  `ui.panel.lovelace.editor.header-footer.types.${this.config?.type}.name`
+                )
+          }
         </span>
       </div>
       <div>
-        ${!this.config?.type
-          ? html`
-              <ha-icon-button
-                .label=${this.hass!.localize(
-                  "ui.panel.lovelace.editor.common.add"
-                )}
-                .path=${mdiPlus}
-                class="add-icon"
-                @click=${this._add}
-              ></ha-icon-button>
-            `
-          : html`
-              <ha-icon-button
-                .label=${this.hass!.localize(
-                  "ui.panel.lovelace.editor.common.clear"
-                )}
-                .path=${mdiClose}
-                class="remove-icon"
-                @click=${this._delete}
-              ></ha-icon-button>
-              <ha-icon-button
-                .label=${this.hass!.localize(
-                  "ui.panel.lovelace.editor.common.edit"
-                )}
-                .path=${mdiPencil}
-                class="edit-icon"
-                @click=${this._edit}
-              ></ha-icon-button>
-            `}
+        ${
+          !this.config?.type
+            ? html`
+                <ha-icon-button
+                  .label=${this._localize(
+                    "ui.panel.lovelace.editor.common.add"
+                  )}
+                  .path=${mdiPlus}
+                  class="add-icon"
+                  @click=${this._add}
+                ></ha-icon-button>
+              `
+            : html`
+                <ha-icon-button
+                  .label=${this._localize(
+                    "ui.panel.lovelace.editor.common.clear"
+                  )}
+                  .path=${mdiClose}
+                  class="remove-icon"
+                  @click=${this._delete}
+                ></ha-icon-button>
+                <ha-icon-button
+                  .label=${this._localize(
+                    "ui.panel.lovelace.editor.common.edit"
+                  )}
+                  .path=${mdiPencil}
+                  class="edit-icon"
+                  @click=${this._edit}
+                ></ha-icon-button>
+              `
+        }
       </div>
     `;
   }

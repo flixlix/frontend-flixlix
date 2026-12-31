@@ -1,18 +1,14 @@
 import { mdiDragHorizontalVariant } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property } from "lit/decorators";
 import { fireEvent } from "../common/dom/fire_event";
-import { SubscribeMixin } from "../mixins/subscribe-mixin";
-import type { HomeAssistant } from "../types";
 import type { HaDevicePickerDeviceFilterFunc } from "./device/ha-device-picker";
 import "./ha-area-picker";
 import "./ha-sortable";
 
 @customElement("ha-areas-picker")
-export class HaAreasPicker extends SubscribeMixin(LitElement) {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
+export class HaAreasPicker extends LitElement {
   @property() public label?: string;
 
   @property({ type: Array }) public value?: string[];
@@ -52,7 +48,7 @@ export class HaAreasPicker extends SubscribeMixin(LitElement) {
   public deviceFilter?: HaDevicePickerDeviceFilterFunc;
 
   @property({ attribute: false })
-  public entityFilter?: (entity: HassEntity) => boolean;
+  public entityFilter?: (entity: HassEntityState) => boolean;
 
   @property({ attribute: "picked-area-label" })
   public pickedAreaLabel?: string;
@@ -67,10 +63,6 @@ export class HaAreasPicker extends SubscribeMixin(LitElement) {
   @property({ type: Boolean }) public reorder = false;
 
   protected render() {
-    if (!this.hass) {
-      return nothing;
-    }
-
     const currentAreas = this._currentAreas;
     return html`
       <ha-sortable
@@ -85,7 +77,6 @@ export class HaAreasPicker extends SubscribeMixin(LitElement) {
                 <ha-area-picker
                   .curValue=${area}
                   .noAdd=${this.noAdd}
-                  .hass=${this.hass}
                   .value=${area}
                   .label=${this.pickedAreaLabel}
                   .includeDomains=${this.includeDomains}
@@ -96,14 +87,16 @@ export class HaAreasPicker extends SubscribeMixin(LitElement) {
                   .disabled=${this.disabled}
                   @value-changed=${this._areaChanged}
                 ></ha-area-picker>
-                ${this.reorder
-                  ? html`
-                      <ha-svg-icon
-                        class="area-handle"
-                        .path=${mdiDragHorizontalVariant}
-                      ></ha-svg-icon>
-                    `
-                  : nothing}
+                ${
+                  this.reorder
+                    ? html`
+                        <ha-svg-icon
+                          class="area-handle"
+                          .path=${mdiDragHorizontalVariant}
+                        ></ha-svg-icon>
+                      `
+                    : nothing
+                }
               </div>
             `
           )}
@@ -112,7 +105,6 @@ export class HaAreasPicker extends SubscribeMixin(LitElement) {
       <div>
         <ha-area-picker
           .noAdd=${this.noAdd}
-          .hass=${this.hass}
           .label=${this.pickAreaLabel}
           .helper=${this.helper}
           .includeDomains=${this.includeDomains}

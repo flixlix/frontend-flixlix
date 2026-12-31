@@ -1,16 +1,20 @@
+import type { ContextType } from "@lit/context";
 import { dump } from "js-yaml";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { until } from "lit/directives/until";
 import memoizeOne from "memoize-one";
+import { DataTableSettingsController } from "../../../common/controllers/data-table-settings-controller";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import type { LocalizeFunc } from "../../../common/translations/localize";
-import "../../../components/data-table/ha-data-table";
 import type {
   DataTableColumnContainer,
   DataTableRowData,
   RowClickedEvent,
 } from "../../../components/data-table/ha-data-table";
+import { apiContext, configContext } from "../../../data/context";
 import { extractApiErrorMessage } from "../../../data/hassio/common";
 import type {
   HardwareDevice,
@@ -29,15 +33,30 @@ interface HardwareDeviceRow extends HardwareDevice {
 
 @customElement("ha-config-hardware-all")
 class HaConfigHardwareAll extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: false }) public route!: Route;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _hassConfig!: HomeAssistant["config"];
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
   @state() private _hardware?: HassioHardwareInfo;
 
   @state() private _error?: string;
+
+  @state() private _loading = true;
+
+  private _tableSettings = new DataTableSettingsController(this, {});
 
   private _columns = memoizeOne(
     (localize: LocalizeFunc): DataTableColumnContainer<HardwareDeviceRow> => ({
@@ -75,19 +94,14 @@ class HaConfigHardwareAll extends LitElement {
   );
 
   private _data = memoizeOne(
-    (showAdvanced: boolean, hardware: HassioHardwareInfo): DataTableRowData[] =>
-      hardware.devices
-        .filter(
-          (device) =>
-            showAdvanced || ["tty", "gpio", "input"].includes(device.subsystem)
-        )
-        .map((device) => ({
-          ...device,
-          id: device.dev_path,
-          attributes_string: Object.entries(device.attributes)
-            .map(([key, value]) => `${key}: ${value}`)
-            .join(" "),
-        }))
+    (hardware: HassioHardwareInfo): DataTableRowData[] =>
+      hardware.devices.map((device) => ({
+        ...device,
+        id: device.dev_path,
+        attributes_string: Object.entries(device.attributes)
+          .map(([key, value]) => `${key}: ${value}`)
+          .join(" "),
+      }))
   );
 
   protected firstUpdated(): void {
@@ -97,31 +111,33 @@ class HaConfigHardwareAll extends LitElement {
   protected render() {
     return html`
       <hass-tabs-subpage-data-table
-        .hass=${this.hass}
         .narrow=${this.narrow}
         back-path="/config/system"
         .route=${this.route}
-        .tabs=${hardwareTabs(this.hass)}
+        .tabs=${hardwareTabs(this._hassConfig)}
         clickable
-        .columns=${this._columns(this.hass.localize)}
-        .data=${this._hardware
-          ? this._data(
-              this.hass.userData?.showAdvanced || false,
-              this._hardware
-            )
-          : []}
-        .noDataText=${this._error ||
-        this.hass.localize("ui.panel.config.hardware.loading_system_data")}
+        .columns=${this._columns(this._localize)}
+        .loading=${this._loading}
+        .data=${this._hardware ? this._data(this._hardware) : []}
+        .noDataText=${
+          this._error ||
+          this._localize("ui.panel.config.hardware.loading_system_data")
+        }
+        .filter=${this._tableSettings.search}
+        @search-changed=${this._tableSettings.searchChanged}
         @row-click=${this._handleRowClicked}
+        sync-url
       ></hass-tabs-subpage-data-table>
     `;
   }
 
   private async _load() {
     try {
-      this._hardware = await fetchHassioHardwareInfo(this.hass);
+      this._hardware = await fetchHassioHardwareInfo(this._api.callWS);
     } catch (err: any) {
-      this._error = extractApiErrorMessage(err);
+      this._error = extractApiErrorMessage(err, this._localize);
+    } finally {
+      this._loading = false;
     }
   }
 
@@ -134,7 +150,7 @@ class HaConfigHardwareAll extends LitElement {
 
     showAlertDialog(this, {
       title: device.name,
-      subtitle: this.hass.localize(
+      subtitle: this._localize(
         "ui.panel.config.hardware.system_hardware.attributes"
       ),
       text: html`${until(this._renderHaCodeEditor(device))}`,
@@ -146,7 +162,6 @@ class HaConfigHardwareAll extends LitElement {
 
     return html`<ha-code-editor
       mode="yaml"
-      .hass=${this.hass}
       .value=${dump(device.attributes, { indent: 2 })}
       read-only
     ></ha-code-editor>`;

@@ -14,6 +14,7 @@ export interface IPv4ConfiguredAddress {
 
 export interface Adapter {
   name: string;
+  index: number | null;
   enabled: boolean;
   auto: boolean;
   default: boolean;
@@ -27,28 +28,28 @@ export interface NetworkConfig {
 }
 
 export interface NetworkUrls {
-  internal: string;
-  external: string;
-  cloud: string;
+  internal: string | null;
+  external: string | null;
+  cloud: string | null;
 }
 
-export const getNetworkConfig = (hass: HomeAssistant) =>
-  hass.callWS<NetworkConfig>({
+export const getNetworkConfig = (callWS: HomeAssistant["callWS"]) =>
+  callWS<NetworkConfig>({
     type: "network",
   });
 
 export const setNetworkConfig = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   configured_adapters: string[]
 ) =>
-  hass.callWS<string[]>({
+  callWS<{ configured_adapters: string[] }>({
     type: "network/configure",
     config: {
       configured_adapters: configured_adapters,
     },
   });
 
-export const getNetworkUrls = (hass: HomeAssistant) =>
-  hass.callWS<NetworkUrls>({
+export const getNetworkUrls = (callWS: HomeAssistant["callWS"]) =>
+  callWS<NetworkUrls>({
     type: "network/url",
   });

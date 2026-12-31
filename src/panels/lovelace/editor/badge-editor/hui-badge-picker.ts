@@ -2,18 +2,23 @@ import type { IFuseOptions } from "fuse.js";
 import Fuse from "fuse.js";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
 import { until } from "lit/directives/until";
 import memoizeOne from "memoize-one";
-import { storage } from "../../../../common/decorators/storage";
+import type { ContextType } from "@lit/context";
+import { consume } from "../../../../common/decorators/consume";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { stringCompare } from "../../../../common/string/compare";
 import "../../../../components/ha-spinner";
 import "../../../../components/input/ha-input-search";
 import type { HaInputSearch } from "../../../../components/input/ha-input-search";
-import { isUnavailableState } from "../../../../data/entity/entity";
+import {
+  internationalizationContext,
+  statesContext,
+} from "../../../../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../../../../data/entity/entity";
 import type { LovelaceBadgeConfig } from "../../../../data/lovelace/config/badge";
 import type { LovelaceConfig } from "../../../../data/lovelace/config/types";
 import type { CustomBadgeEntry } from "../../../../data/lovelace_custom_cards";
@@ -39,6 +44,17 @@ interface BadgeElement {
   element: TemplateResult;
 }
 
+/**
+ * @element hui-badge-picker
+ *
+ * @summary Searchable grid of badges to pick from.
+ *
+ * @slot - Footer below the scrolling badges, e.g. an action bar.
+ *
+ * @cssprop --ha-badge-picker-content-padding-bottom - Space at the end of the scrolling badges.
+ *
+ * @fires config-changed - Fired with the config of the picked badge.
+ */
 @customElement("hui-badge-picker")
 export class HuiBadgePicker extends LitElement {
   @property({ attribute: false }) public hass?: HomeAssistant;
@@ -46,13 +62,11 @@ export class HuiBadgePicker extends LitElement {
   @property({ attribute: false }) public suggestedBadges?: string[];
 
   @state()
-  @storage({
-    key: "dashboardBadgeClipboard",
-    state: true,
-    subscribe: true,
-    storage: "sessionStorage",
-  })
-  private _clipboard?: LovelaceBadgeConfig;
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: ContextType<typeof statesContext>;
 
   @state() private _badges: BadgeElement[] = [];
 
@@ -66,9 +80,18 @@ export class HuiBadgePicker extends LitElement {
 
   @state() private _height?: number;
 
+  @query("ha-input-search") private _searchInput?: HaInputSearch;
+
   private _unusedEntities?: string[];
 
   private _usedEntities?: string[];
+
+  public async focus(): Promise<void> {
+    await this.updateComplete;
+    // Wait for the input's inner wa-input to render so focus delegation works.
+    await this._searchInput?.updateComplete;
+    this._searchInput?.focus();
+  }
 
   private _filterBadges = memoizeOne(
     (badgeElements: BadgeElement[], filter?: string): BadgeElement[] => {
@@ -84,6 +107,7 @@ export class HuiBadgePicker extends LitElement {
         minMatchCharLength: Math.min(filter.length, 2),
         threshold: 0.2,
         ignoreDiacritics: true,
+        ignoreLocation: true,
       };
       const fuse = new Fuse(badges, options);
       badges = fuse.search(filter).map((result) => result.item);
@@ -117,12 +141,7 @@ export class HuiBadgePicker extends LitElement {
   );
 
   protected render() {
-    if (
-      !this.hass ||
-      !this.lovelace ||
-      !this._unusedEntities ||
-      !this._usedEntities
-    ) {
+    if (!this.lovelace || !this._unusedEntities || !this._usedEntities) {
       return nothing;
     }
 
@@ -145,49 +164,56 @@ export class HuiBadgePicker extends LitElement {
         })}
       >
         <div class="badges-container">
-          ${this._filter
-            ? this._filterBadges(this._badges, this._filter).map(
-                (badgeElement: BadgeElement) => badgeElement.element
-              )
-            : html`
-                ${suggestedBadges.length > 0
-                  ? html`
-                      <div class="badges-container-header">
-                        ${this.hass!.localize(
-                          `ui.panel.lovelace.editor.badge.generic.suggested_badges`
-                        )}
-                      </div>
-                    `
-                  : nothing}
-                ${this._renderClipboardBadge()}
-                ${suggestedBadges.map(
+          ${
+            this._filter
+              ? this._filterBadges(this._badges, this._filter).map(
                   (badgeElement: BadgeElement) => badgeElement.element
-                )}
-                ${suggestedBadges.length > 0
-                  ? html`
-                      <div class="badges-container-header">
-                        ${this.hass!.localize(
-                          `ui.panel.lovelace.editor.badge.generic.other_badges`
-                        )}
-                      </div>
-                    `
-                  : nothing}
-                ${otherBadges.map(
-                  (badgeElement: BadgeElement) => badgeElement.element
-                )}
-                ${customBadgesItems.length > 0
-                  ? html`
-                      <div class="badges-container-header">
-                        ${this.hass!.localize(
-                          `ui.panel.lovelace.editor.badge.generic.custom_badges`
-                        )}
-                      </div>
-                    `
-                  : nothing}
-                ${customBadgesItems.map(
-                  (badgeElement: BadgeElement) => badgeElement.element
-                )}
-              `}
+                )
+              : html`
+                  ${
+                    suggestedBadges.length > 0
+                      ? html`
+                          <div class="badges-container-header">
+                            ${this._i18n.localize(
+                              `ui.panel.lovelace.editor.badge.generic.suggested_badges`
+                            )}
+                          </div>
+                        `
+                      : nothing
+                  }
+                  ${suggestedBadges.map(
+                    (badgeElement: BadgeElement) => badgeElement.element
+                  )}
+                  ${
+                    suggestedBadges.length > 0
+                      ? html`
+                          <div class="badges-container-header">
+                            ${this._i18n.localize(
+                              `ui.panel.lovelace.editor.badge.generic.other_badges`
+                            )}
+                          </div>
+                        `
+                      : nothing
+                  }
+                  ${otherBadges.map(
+                    (badgeElement: BadgeElement) => badgeElement.element
+                  )}
+                  ${
+                    customBadgesItems.length > 0
+                      ? html`
+                          <div class="badges-container-header">
+                            ${this._i18n.localize(
+                              `ui.panel.lovelace.editor.badge.generic.custom_badges`
+                            )}
+                          </div>
+                        `
+                      : nothing
+                  }
+                  ${customBadgesItems.map(
+                    (badgeElement: BadgeElement) => badgeElement.element
+                  )}
+                `
+          }
         </div>
         <div class="badges-container">
           <div
@@ -196,62 +222,57 @@ export class HuiBadgePicker extends LitElement {
             .config=${{ type: "" }}
           >
             <div class="badge-header">
-              ${this.hass!.localize(
+              ${this._i18n.localize(
                 `ui.panel.lovelace.editor.badge.generic.manual`
               )}
             </div>
             <div class="preview description">
-              ${this.hass!.localize(
+              ${this._i18n.localize(
                 `ui.panel.lovelace.editor.badge.generic.manual_description`
               )}
             </div>
           </div>
         </div>
       </div>
+      <slot></slot>
     `;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
-    if (!oldHass) {
-      return true;
-    }
-
-    if (oldHass.locale !== this.hass!.locale) {
-      return true;
-    }
-
-    return false;
+  protected shouldUpdate(changedProps: PropertyValues<this>): boolean {
+    return (
+      changedProps.size > 1 ||
+      !changedProps.has("hass") ||
+      !changedProps.get("hass")
+    );
   }
 
   protected firstUpdated(): void {
-    if (!this.hass || !this.lovelace) {
+    if (!this.hass || !this.lovelace || !this._states) {
       return;
     }
 
+    const states = this._states;
     const usedEntities = computeUsedEntities(this.lovelace);
-    const unusedEntities = calcUnusedEntities(this.hass, usedEntities);
+    const unusedEntities = calcUnusedEntities(states, usedEntities);
 
-    this._usedEntities = [...usedEntities].filter(
-      (eid) =>
-        this.hass!.states[eid] &&
-        !isUnavailableState(this.hass!.states[eid].state)
-    );
-    this._unusedEntities = [...unusedEntities].filter(
-      (eid) =>
-        this.hass!.states[eid] &&
-        !isUnavailableState(this.hass!.states[eid].state)
-    );
+    const isAvailable = (eid: string) => {
+      const stateObj = states[eid];
+      return (
+        stateObj && stateObj.state !== UNAVAILABLE && stateObj.state !== UNKNOWN
+      );
+    };
+    this._usedEntities = [...usedEntities].filter(isAvailable);
+    this._unusedEntities = [...unusedEntities].filter(isAvailable);
 
     this._loadBages();
   }
 
   private _loadBages() {
     let badges = coreBadges.map<Badge>((badge) => ({
-      name: this.hass!.localize(
+      name: this._i18n.localize(
         `ui.panel.lovelace.editor.badge.${badge.type}.name`
       ),
-      description: this.hass!.localize(
+      description: this._i18n.localize(
         `ui.panel.lovelace.editor.badge.${badge.type}.description`
       ),
       isSuggested: this.suggestedBadges?.includes(badge.type) || false,
@@ -268,7 +289,7 @@ export class HuiBadgePicker extends LitElement {
       return stringCompare(
         a.name || a.type,
         b.name || b.type,
-        this.hass?.language
+        this._i18n.language
       );
     });
 
@@ -286,7 +307,7 @@ export class HuiBadgePicker extends LitElement {
             stringCompare(
               a.name || a.type,
               b.name || b.type,
-              this.hass?.language
+              this._i18n.language
             )
           )
       );
@@ -302,37 +323,6 @@ export class HuiBadgePicker extends LitElement {
         `
       )}`,
     }));
-  }
-
-  private _renderClipboardBadge() {
-    if (!this._clipboard) {
-      return nothing;
-    }
-
-    return html` ${until(
-      this._renderBadgeElement(
-        {
-          type: this._clipboard.type,
-          showElement: true,
-          isCustom: false,
-          name: this.hass!.localize(
-            "ui.panel.lovelace.editor.badge.generic.paste"
-          ),
-          description: `${this.hass!.localize(
-            "ui.panel.lovelace.editor.badge.generic.paste_description",
-            {
-              type: this._clipboard.type,
-            }
-          )}`,
-        },
-        this._clipboard
-      ),
-      html`
-        <div class="badge spinner">
-          <ha-spinner></ha-spinner>
-        </div>
-      `
-    )}`;
   }
 
   private _handleSearchChange(ev: InputEvent) {
@@ -442,25 +432,23 @@ export class HuiBadgePicker extends LitElement {
           .config=${badgeConfig}
         ></div>
         <div class="badge-header">
-          ${customBadge
-            ? `${this.hass!.localize(
-                "ui.panel.lovelace.editor.badge_picker.custom_badge"
-              )}: ${customBadge.name || customBadge.type}`
-            : name}
+          ${customBadge ? customBadge.name || customBadge.type : name}
         </div>
         <div
           class="preview ${classMap({
             description: !element || element.tagName === "HUI-ERROR-BADGE",
           })}"
         >
-          ${element && element.tagName !== "HUI-ERROR-BADGE"
-            ? element
-            : customBadge
-              ? customBadge.description ||
-                this.hass!.localize(
-                  `ui.panel.lovelace.editor.badge_picker.no_description`
-                )
-              : description}
+          ${
+            element && element.tagName !== "HUI-ERROR-BADGE"
+              ? element
+              : customBadge
+                ? customBadge.description ||
+                  this._i18n.localize(
+                    `ui.panel.lovelace.editor.badge_picker.no_description`
+                  )
+                : description
+          }
         </div>
       </div>
     `;
@@ -480,6 +468,7 @@ export class HuiBadgePicker extends LitElement {
           flex: 1;
           min-height: 0;
           overflow: auto;
+          padding-bottom: var(--ha-badge-picker-content-padding-bottom, 0px);
         }
 
         ha-input-search {

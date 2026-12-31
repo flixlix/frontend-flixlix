@@ -1,9 +1,9 @@
+import type { ContextType } from "@lit/context";
 import type { RenderItemFunction } from "@lit-labs/virtualizer/virtualize";
-import { consume } from "@lit/context";
 import { mdiPlus } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
-import type { TemplateResult } from "lit";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { LitElement, html, nothing } from "lit";
+import type { TemplateResult, PropertyValues } from "lit";
 import {
   customElement,
   property,
@@ -11,11 +11,17 @@ import {
   queryAssignedElements,
   state,
 } from "lit/decorators";
-import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
-import { computeCssColor } from "../common/color/compute-color";
+import { consume } from "../common/decorators/consume";
+import { renderColorBadge } from "../common/color/render-color-badge";
 import { fireEvent } from "../common/dom/fire_event";
-import { labelsContext } from "../data/context";
+import {
+  apiContext,
+  internationalizationContext,
+  labelsContext,
+  registriesContext,
+  statesContext,
+} from "../data/context";
 import {
   getLabels,
   labelComboBoxKeys,
@@ -27,7 +33,7 @@ import {
 } from "../data/label/label_registry";
 import { showAlertDialog } from "../dialogs/generic/show-dialog-box";
 import { showLabelDetailDialog } from "../panels/config/labels/show-dialog-label-detail";
-import type { HomeAssistant, ValueChangedEvent } from "../types";
+import type { ValueChangedEvent } from "../types";
 import type { HaDevicePickerDeviceFilterFunc } from "./device/ha-device-picker";
 import "./ha-generic-picker";
 import type { HaGenericPicker } from "./ha-generic-picker";
@@ -39,22 +45,8 @@ import "./ha-svg-icon";
 
 const ADD_NEW_ID = "___ADD_NEW___";
 
-export const renderLabelColorBadge = (color: string | undefined) =>
-  html`<div
-    style=${styleMap({
-      backgroundColor: color ? computeCssColor(color) : undefined,
-      borderRadius: "var(--ha-border-radius-md)",
-      border: "1px solid var(--outline-color)",
-      boxSizing: "border-box",
-      width: "var(--ha-space-5)",
-      height: "var(--ha-space-5)",
-    })}
-  ></div>`;
-
 @customElement("ha-label-picker")
 export class HaLabelPicker extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property() public label?: string;
 
   @property() public value?: string;
@@ -93,7 +85,7 @@ export class HaLabelPicker extends LitElement {
   /**
    * List of labels to be excluded.
    * @type {Array}
-   * @attr exclude-labels
+   * @attr exclude-label
    */
   @property({ type: Array, attribute: "exclude-label" })
   public excludeLabels?: string[];
@@ -102,7 +94,7 @@ export class HaLabelPicker extends LitElement {
   public deviceFilter?: HaDevicePickerDeviceFilterFunc;
 
   @property({ attribute: false })
-  public entityFilter?: (entity: HassEntity) => boolean;
+  public entityFilter?: (entity: HassEntityState) => boolean;
 
   @property({ type: Boolean }) public disabled = false;
 
@@ -112,10 +104,36 @@ export class HaLabelPicker extends LitElement {
   @state()
   private _labels?: LabelRegistryEntry[];
 
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
+
+  @consume({ context: statesContext, subscribe: true })
+  private _states?: ContextType<typeof statesContext>;
+
+  @consume({ context: registriesContext, subscribe: true })
+  private _registries?: ContextType<typeof registriesContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
+
   @queryAssignedElements({ flatten: true })
   private _slotNodes?: NodeListOf<HTMLElement>;
 
   @query("ha-generic-picker") private _picker?: HaGenericPicker;
+
+  @state() private _pendingLabelId?: string;
+
+  protected willUpdate(changedProperties: PropertyValues) {
+    if (
+      this._pendingLabelId &&
+      changedProperties.has("_labels") &&
+      this._labels?.some((l) => l.label_id === this._pendingLabelId)
+    ) {
+      this._setValue(this._pendingLabelId);
+      this._pendingLabelId = undefined;
+    }
+  }
 
   public async open() {
     await this.updateComplete;
@@ -123,23 +141,29 @@ export class HaLabelPicker extends LitElement {
   }
 
   private _rowRenderer: RenderItemFunction<LabelComboBoxItem> = (item) =>
-    html`<ha-combo-box-item type="button" compact>
+    html`<ha-combo-box-item>
       ${DEFAULT_ROW_RENDERER_CONTENT(item)}
-      ${item.id !== ADD_NEW_ID
-        ? html`<div slot="trailing-supporting-text">
-            ${renderLabelColorBadge(item.color)}
-          </div>`
-        : nothing}
+      ${
+        item.id !== ADD_NEW_ID
+          ? html`<div slot="trailing-supporting-text">
+              ${renderColorBadge(item.color)}
+            </div>`
+          : nothing
+      }
     </ha-combo-box-item>`;
 
   private _getLabelsMemoized = memoizeOne(getLabels);
 
-  private _getItems = () =>
-    this._getLabelsMemoized(
-      this.hass.states,
-      this.hass.areas,
-      this.hass.devices,
-      this.hass.entities,
+  private _getItems = () => {
+    const { areas, devices, entities } = this._registries ?? {};
+    if (!this._states || !areas || !devices || !entities) {
+      return [];
+    }
+    return this._getLabelsMemoized(
+      this._states,
+      areas,
+      devices,
+      entities,
       this._labels,
       this.includeDomains,
       this.excludeDomains,
@@ -148,6 +172,7 @@ export class HaLabelPicker extends LitElement {
       this.entityFilter,
       this.excludeLabels
     );
+  };
 
   private _allLabelNames = memoizeOne((labels?: LabelRegistryEntry[]) => {
     if (!labels) {
@@ -175,7 +200,7 @@ export class HaLabelPicker extends LitElement {
       return [
         {
           id: ADD_NEW_ID + searchString,
-          primary: this.hass.localize(
+          primary: this._i18n.localize(
             "ui.components.label-picker.add_new_suggestion",
             {
               name: searchString,
@@ -189,7 +214,7 @@ export class HaLabelPicker extends LitElement {
     return [
       {
         id: ADD_NEW_ID,
-        primary: this.hass.localize("ui.components.label-picker.add_new"),
+        primary: this._i18n.localize("ui.components.label-picker.add_new"),
         icon_path: mdiPlus,
       },
     ];
@@ -198,20 +223,19 @@ export class HaLabelPicker extends LitElement {
   protected render(): TemplateResult {
     const placeholder =
       this.placeholder ??
-      this.hass.localize("ui.components.label-picker.label");
+      this._i18n.localize("ui.components.label-picker.label");
 
     return html`
       <ha-generic-picker
         .disabled=${this.disabled}
-        .hass=${this.hass}
         .autofocus=${this.autofocus}
         .label=${this.label}
         .helper=${this.helper}
         .notFoundLabel=${this._notFoundLabel}
-        .emptyLabel=${this.hass.localize(
+        .emptyLabel=${this._i18n.localize(
           "ui.components.label-picker.no_labels"
         )}
-        .addButtonLabel=${this.hass.localize("ui.components.label-picker.add")}
+        .addButtonLabel=${this._i18n.localize("ui.components.label-picker.add")}
         .placeholder=${placeholder}
         .value=${this.value}
         .getItems=${this._getItems}
@@ -239,7 +263,7 @@ export class HaLabelPicker extends LitElement {
     }
 
     if (value.startsWith(ADD_NEW_ID)) {
-      this.hass.loadFragmentTranslation("config");
+      this._i18n.loadFragmentTranslation("config");
 
       const suggestedName = value.substring(ADD_NEW_ID.length);
 
@@ -247,11 +271,18 @@ export class HaLabelPicker extends LitElement {
         suggestedName: suggestedName,
         createEntry: async (values) => {
           try {
-            const label = await createLabelRegistryEntry(this.hass, values);
-            this._setValue(label.label_id);
+            const label = await createLabelRegistryEntry(
+              this._api.callWS,
+              values
+            );
+            if (this._labels?.some((l) => l.label_id === label.label_id)) {
+              this._setValue(label.label_id);
+            } else {
+              this._pendingLabelId = label.label_id;
+            }
           } catch (err: any) {
             showAlertDialog(this, {
-              title: this.hass.localize(
+              title: this._i18n.localize(
                 "ui.components.label-picker.failed_create_label"
               ),
               text: err.message,
@@ -274,7 +305,7 @@ export class HaLabelPicker extends LitElement {
   }
 
   private _notFoundLabel = (search: string) =>
-    this.hass.localize("ui.components.label-picker.no_match", {
+    this._i18n.localize("ui.components.label-picker.no_match", {
       term: html`<b>‘${search}’</b>`,
     });
 

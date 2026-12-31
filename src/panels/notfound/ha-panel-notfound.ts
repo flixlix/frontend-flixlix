@@ -1,22 +1,47 @@
 import type { PropertyValues } from "lit";
 import { LitElement, html, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
+import { internationalizationContext } from "../../data/context";
 import type { LovelaceConfig } from "../../data/lovelace/config/types";
 import { NOT_FOUND_PANEL } from "../../data/panel";
-import type { HomeAssistant, PanelInfo, Route } from "../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+  PanelInfo,
+  Route,
+} from "../../types";
 import type { EmptyStateCardConfig } from "../lovelace/cards/types";
 import "../lovelace/hui-root";
 import type { Lovelace } from "../lovelace/types";
 
 @customElement("ha-panel-notfound")
 class HaPanelNotFound extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass!: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant) {
+    this._hass = hass;
+    if (this._root) {
+      this._root.hass = hass;
+    }
+  }
+
+  @query("hui-root") private _root?: HTMLElementTagNameMap["hui-root"];
 
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: false }) public route?: Route;
 
   @property({ attribute: false }) public panel?: PanelInfo;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
   @state() private _lovelace?: Lovelace;
 
@@ -26,16 +51,17 @@ class HaPanelNotFound extends LitElement {
       return;
     }
 
-    if (changedProps.has("hass")) {
-      const oldHass = changedProps.get("hass") as this["hass"];
-      if (oldHass && oldHass.localize !== this.hass.localize) {
+    if (changedProps.has("_i18n")) {
+      const oldI18n = changedProps.get("_i18n") as
+        HomeAssistantInternationalization | undefined;
+      if (oldI18n && oldI18n.localize !== this._i18n.localize) {
         this._setLovelace();
       }
     }
   }
 
   private async _setup() {
-    await this.hass.loadFragmentTranslation("lovelace");
+    await this._i18n.loadFragmentTranslation("lovelace");
     this._setLovelace();
   }
 
@@ -46,7 +72,7 @@ class HaPanelNotFound extends LitElement {
 
     return html`
       <hui-root
-        .hass=${this.hass}
+        .hass=${this._hass}
         .narrow=${this.narrow}
         .lovelace=${this._lovelace}
         .route=${this.route}
@@ -66,18 +92,18 @@ class HaPanelNotFound extends LitElement {
               type: "empty-state",
               content_only: true,
               icon: "mdi:lock",
-              title: this.hass.localize("ui.panel.notfound.no_access_title"),
-              content: this.hass.localize(
+              title: this._i18n.localize("ui.panel.notfound.no_access_title"),
+              content: this._i18n.localize(
                 "ui.panel.notfound.no_access_content"
               ),
               buttons: [
                 {
-                  text: this.hass.localize(
+                  text: this._i18n.localize(
                     "ui.panel.notfound.no_access_go_to_profile"
                   ),
                   tap_action: {
                     action: "navigate",
-                    navigation_path: "/profile/general",
+                    navigation_path: "/profile/dashboard",
                   },
                 },
               ],
@@ -93,7 +119,7 @@ class HaPanelNotFound extends LitElement {
       editMode: false,
       urlPath: NOT_FOUND_PANEL,
       mode: "generated",
-      locale: this.hass.locale,
+      locale: this._i18n.locale,
       enableFullEditMode: () => undefined,
       saveConfig: async () => undefined,
       deleteConfig: async () => undefined,

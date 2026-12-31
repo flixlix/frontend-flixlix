@@ -2,12 +2,15 @@ import type { Connection } from "home-assistant-js-websocket";
 import type { HomeAssistant } from "../../../types";
 import type { LovelaceResource } from "../resource";
 import type { LovelaceStrategyConfig } from "./strategy";
-import type { LovelaceViewRawConfig } from "./view";
+import type {
+  LovelaceDashboardBackgroundConfig,
+  LovelaceViewRawConfig,
+} from "./view";
 
 export interface LovelaceDashboardBaseConfig {}
 
 export interface LovelaceConfig extends LovelaceDashboardBaseConfig {
-  background?: string;
+  background?: LovelaceDashboardBackgroundConfig;
   views: LovelaceViewRawConfig[];
 }
 
@@ -20,8 +23,7 @@ export interface LegacyLovelaceConfig extends LovelaceConfig {
 }
 
 export type LovelaceRawConfig =
-  | LovelaceConfig
-  | LovelaceDashboardStrategyConfig;
+  LovelaceConfig | LovelaceDashboardStrategyConfig;
 
 export function isStrategyDashboard(
   config: LovelaceRawConfig
@@ -41,21 +43,12 @@ export const fetchConfig = (
   });
 
 export const saveConfig = (
-  hass: HomeAssistant,
+  callWS: HomeAssistant["callWS"],
   urlPath: string | null,
   config: LovelaceRawConfig
 ): Promise<void> =>
-  hass.callWS({
+  callWS({
     type: "lovelace/config/save",
     url_path: urlPath,
     config,
-  });
-
-export const deleteConfig = (
-  hass: HomeAssistant,
-  urlPath: string | null
-): Promise<void> =>
-  hass.callWS({
-    type: "lovelace/config/delete",
-    url_path: urlPath,
   });

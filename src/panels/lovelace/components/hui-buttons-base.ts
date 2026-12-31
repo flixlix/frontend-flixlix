@@ -1,14 +1,22 @@
-import type { CSSResultGroup, TemplateResult } from "lit";
-import { css, html, LitElement } from "lit";
-import { customElement, state, property } from "lit/decorators";
-import { computeStateName } from "../../../common/entity/compute_state_name";
+import type { HassEntityState } from "home-assistant-js-websocket";
+import type { CSSResultGroup } from "lit";
+import { css, html, LitElement, nothing } from "lit";
+import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityStates,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
+import type { HASSDomCurrentTargetEvent } from "../../../common/dom/fire_event";
+import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/entity/state-badge";
+import { formattersContext } from "../../../data/context";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantFormatters } from "../../../types";
 import type { EntitiesCardEntityConfig } from "../cards/types";
 import { computeTooltip } from "../common/compute-tooltip";
 import { actionHandler } from "../common/directives/action-handler-directive";
-import { handleAction } from "../common/handle-action";
 import { hasAction } from "../common/has-action";
 import "../../../components/chips/ha-assist-chip";
 import "../../../components/chips/ha-chip-set";
@@ -16,21 +24,50 @@ import { haStyleScrollbar } from "../../../resources/styles";
 
 @customElement("hui-buttons-base")
 export class HuiButtonsBase extends LitElement {
-  @state() public hass!: HomeAssistant;
-
   @property({ attribute: false })
   public configEntities?: EntitiesCardEntityConfig[];
 
-  protected render(): TemplateResult {
+  @state()
+  @consumeEntityStates({ entityIdPath: ["_entityIds"] })
+  private _entityStates?: Record<string, HassEntityState> | null;
+
+  @state()
+  @consumeLocalize()
+  private _localize?: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName?: HomeAssistantFormatters["formatEntityName"];
+
+  // Read by @consumeEntityStates
+  protected get _entityIds(): string[] | undefined {
+    return this.configEntities?.map((entityConf) => entityConf.entity);
+  }
+
+  protected render() {
+    if (!this._localize || !this._formatEntityName) {
+      return nothing;
+    }
+    const localize = this._localize;
+    const formatEntityName = this._formatEntityName;
+
     return html`
       <ha-chip-set class="ha-scrollbar">
         ${(this.configEntities || []).map((entityConf) => {
-          const stateObj = this.hass.states[entityConf.entity];
+          const stateObj = this._entityStates?.[entityConf.entity];
 
           const name =
             (entityConf.show_name && stateObj) ||
             (entityConf.name && entityConf.show_name !== false)
-              ? entityConf.name || computeStateName(stateObj)
+              ? stateObj
+                ? formatEntityName(stateObj, entityConf.name)
+                : typeof entityConf.name === "string"
+                  ? entityConf.name
+                  : ""
               : "";
 
           return html`
@@ -45,19 +82,25 @@ export class HuiButtonsBase extends LitElement {
               tabindex="0"
               .label=${name}
             >
-              ${entityConf.show_icon !== false
-                ? html`
-                    <state-badge
-                      title=${computeTooltip(this.hass, entityConf)}
-                      .hass=${this.hass}
-                      .stateObj=${stateObj}
-                      .overrideIcon=${entityConf.icon}
-                      .overrideImage=${entityConf.image}
-                      .stateColor=${true}
-                      slot="icon"
-                    ></state-badge>
-                  `
-                : ""}
+              ${
+                entityConf.show_icon !== false
+                  ? html`
+                      <state-badge
+                        title=${computeTooltip(
+                          localize,
+                          formatEntityName,
+                          entityConf,
+                          stateObj
+                        )}
+                        .stateObj=${stateObj}
+                        .overrideIcon=${entityConf.icon}
+                        .overrideImage=${entityConf.image}
+                        .stateColor=${true}
+                        slot="icon"
+                      ></state-badge>
+                    `
+                  : ""
+              }
             </ha-assist-chip>
           `;
         })}
@@ -65,9 +108,16 @@ export class HuiButtonsBase extends LitElement {
     `;
   }
 
-  private _handleAction(ev: ActionHandlerEvent) {
-    const config = (ev.currentTarget as any).config as EntitiesCardEntityConfig;
-    handleAction(this, this.hass, config, ev.detail.action!);
+  private _handleAction(
+    ev: HASSDomCurrentTargetEvent<
+      HTMLElement & { config: EntitiesCardEntityConfig }
+    > &
+      ActionHandlerEvent
+  ) {
+    fireEvent(this, "hass-action", {
+      config: ev.currentTarget.config,
+      action: ev.detail.action,
+    });
   }
 
   static get styles(): CSSResultGroup {

@@ -1,42 +1,39 @@
 import { mdiInformationOutline } from "@mdi/js";
-import type { UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../../common/decorators/consume";
 import { formatNumber } from "../../../../common/number/format_number";
 import "../../../../components/ha-card";
 import "../../../../components/ha-gauge";
 import type { LevelDefinition } from "../../../../components/ha-gauge";
 import "../../../../components/ha-svg-icon";
 import "../../../../components/ha-tooltip";
+import { internationalizationContext } from "../../../../data/context";
 import type { EnergyData } from "../../../../data/energy";
 import {
-  getEnergyDataCollection,
   getSummedData,
   validateEnergyCollectionKey,
 } from "../../../../data/energy";
-import { SubscribeMixin } from "../../../../mixins/subscribe-mixin";
-import type { HomeAssistant } from "../../../../types";
+import { EnergyCollectionController } from "../../../../data/energy-collection-controller";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+} from "../../../../types";
 import type { LovelaceCard } from "../../types";
 import type { EnergyGridNeutralityGaugeCardConfig } from "../types";
-import { hasConfigChanged } from "../../common/has-changed";
+import { renderEnergyGaugeLoading } from "./common/gauge-loading";
 
 const LEVELS: LevelDefinition[] = [
-  { level: -1, stroke: "var(--energy-grid-consumption-color)" },
-  { level: 0, stroke: "var(--energy-grid-return-color)" },
+  { level: -1, stroke: "var(--energy-grid-return-color)" },
+  { level: 0, stroke: "var(--energy-grid-consumption-color)" },
 ];
 
 @customElement("hui-energy-grid-neutrality-gauge-card")
-class HuiEnergyGridGaugeCard
-  extends SubscribeMixin(LitElement)
-  implements LovelaceCard
-{
+class HuiEnergyGridGaugeCard extends LitElement implements LovelaceCard {
   public static async getConfigElement() {
     await import("../../editor/config-elements/hui-energy-graph-card-editor");
     return document.createElement("hui-energy-graph-card-editor");
   }
-
-  @property({ attribute: false }) public hass!: HomeAssistant;
 
   @state() private _config?: EnergyGridNeutralityGaugeCardConfig;
 
@@ -52,16 +49,18 @@ class HuiEnergyGridGaugeCard
 
   @state() private _data?: EnergyData;
 
-  protected hassSubscribeRequiredHostProps = ["_config"];
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
 
-  public hassSubscribe(): UnsubscribeFunc[] {
-    return [
-      getEnergyDataCollection(this.hass!, {
-        key: this._config?.collection_key,
-      }).subscribe((data) => {
+  constructor() {
+    super();
+    new EnergyCollectionController(this, {
+      config: () => this._config,
+      onData: (data) => {
         this._data = data;
-      }),
-    ];
+      },
+    });
   }
 
   public getCardSize(): number {
@@ -75,23 +74,22 @@ class HuiEnergyGridGaugeCard
     this._config = config;
   }
 
-  protected shouldUpdate(changedProps: PropertyValues): boolean {
-    return (
-      hasConfigChanged(this, changedProps) ||
-      changedProps.size > 1 ||
-      !changedProps.has("hass")
-    );
-  }
-
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
 
     if (!this._data) {
-      return html`${this.hass.localize(
-        "ui.panel.lovelace.cards.energy.loading"
-      )}`;
+      return html`<ha-card>
+        ${renderEnergyGaugeLoading(
+          this._i18n.locale,
+          // Which caption shows depends on the data, so the usual one holds
+          // its place
+          this._i18n.localize(
+            "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.net_consumed_grid"
+          )
+        )}
+      </ha-card>`;
     }
     const { summedData, compareSummedData: _ } = getSummedData(this._data);
 
@@ -107,9 +105,9 @@ class HuiEnergyGridGaugeCard
 
     if (consumedFromGrid !== null && returnedToGrid !== null) {
       if (returnedToGrid > consumedFromGrid) {
-        value = 1 - consumedFromGrid / returnedToGrid;
+        value = (1 - consumedFromGrid / returnedToGrid) * -1;
       } else if (returnedToGrid < consumedFromGrid) {
-        value = (1 - returnedToGrid / consumedFromGrid) * -1;
+        value = 1 - returnedToGrid / consumedFromGrid;
       } else {
         value = 0;
       }
@@ -117,48 +115,56 @@ class HuiEnergyGridGaugeCard
 
     return html`
       <ha-card>
-        ${value !== undefined
-          ? html`
-              <ha-gauge
-                min="-1"
-                max="1"
-                .value=${value}
-                .valueText=${formatNumber(
-                  Math.abs(returnedToGrid! - consumedFromGrid!),
-                  this.hass.locale,
-                  { maximumFractionDigits: 2 }
-                )}
-                .locale=${this.hass!.locale}
-                .levels=${LEVELS}
-                label="kWh"
-                needle
-              ></ha-gauge>
-              <ha-svg-icon
-                id="info"
-                .path=${mdiInformationOutline}
-              ></ha-svg-icon>
-              <ha-tooltip for="info" placement="left">
-                ${this.hass.localize(
-                  "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.energy_dependency"
-                )}
-                <br /><br />
-                ${this.hass.localize(
-                  "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.color_explain"
-                )}
-              </ha-tooltip>
-              <div class="name">
-                ${returnedToGrid! >= consumedFromGrid!
-                  ? this.hass.localize(
-                      "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.net_returned_grid"
-                    )
-                  : this.hass.localize(
-                      "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.net_consumed_grid"
-                    )}
-              </div>
-            `
-          : this.hass.localize(
-              "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.grid_neutrality_not_calculated"
-            )}
+        ${
+          value !== undefined
+            ? html`
+                <ha-gauge
+                  min="-1"
+                  max="1"
+                  .value=${value}
+                  .valueText=${formatNumber(
+                    Math.abs(returnedToGrid! - consumedFromGrid!),
+                    this._i18n.locale,
+                    { maximumFractionDigits: 2 }
+                  )}
+                  .locale=${this._i18n.locale}
+                  .levels=${LEVELS}
+                  label="kWh"
+                  needle
+                ></ha-gauge>
+                <ha-svg-icon
+                  id="info"
+                  .path=${mdiInformationOutline}
+                ></ha-svg-icon>
+                <ha-tooltip
+                  trigger="hover focus click"
+                  for="info"
+                  placement="left"
+                >
+                  ${this._i18n.localize(
+                    "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.energy_dependency"
+                  )}
+                  <br /><br />
+                  ${this._i18n.localize(
+                    "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.color_explain"
+                  )}
+                </ha-tooltip>
+                <div class="name">
+                  ${
+                    returnedToGrid! >= consumedFromGrid!
+                      ? this._i18n.localize(
+                          "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.net_returned_grid"
+                        )
+                      : this._i18n.localize(
+                          "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.net_consumed_grid"
+                        )
+                  }
+                </div>
+              `
+            : this._i18n.localize(
+                "ui.panel.lovelace.cards.energy.grid_neutrality_gauge.grid_neutrality_not_calculated"
+              )
+        }
       </ha-card>
     `;
   }
@@ -199,7 +205,7 @@ class HuiEnergyGridGaugeCard
       color: var(--secondary-text-color);
     }
 
-    ha-tooltip::part(base__popup) {
+    ha-tooltip::part(tooltip__popup) {
       margin-top: 4px;
     }
   `;

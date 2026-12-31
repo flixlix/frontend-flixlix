@@ -1,56 +1,109 @@
-import type { HassEntity } from "home-assistant-js-websocket";
+import type {
+  HassConfig,
+  HassEntityState,
+  HassEntityStates,
+} from "home-assistant-js-websocket";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, queryAll, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { ifDefined } from "lit/directives/if-defined";
 import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
 import { computeCssColor } from "../../../common/color/compute-color";
 import { hsv2rgb, rgb2hex, rgb2hsv } from "../../../common/color/convert-color";
-import { DOMAINS_TOGGLE } from "../../../common/const";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+  consumeStates,
+} from "../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
+import {
+  entityContentToEntityName,
+  isEmptyEntityContent,
+} from "../../../common/entity/entity_content";
 import { stateActive } from "../../../common/entity/state_active";
 import { stateColorCss } from "../../../common/entity/state_color";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import "../../../components/entity/ha-entity-content";
 import "../../../components/ha-card";
 import "../../../components/ha-state-icon";
 import "../../../components/tile/ha-tile-badge";
 import "../../../components/tile/ha-tile-container";
 import "../../../components/tile/ha-tile-icon";
 import "../../../components/tile/ha-tile-info";
-import { cameraUrlWithWidthHeight } from "../../../data/camera";
+import {
+  brandsAccessTokenContext,
+  configContext,
+  connectionContext,
+  formattersContext,
+} from "../../../data/context";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import "../../../state-display/state-display";
-import type { HomeAssistant } from "../../../types";
+import { timerJustFinished } from "../../../data/timer";
+import type {
+  HomeAssistant,
+  HomeAssistantConnection,
+  HomeAssistantFormatters,
+} from "../../../types";
 import "../card-features/hui-card-features";
+import type { HuiCardFeatures } from "../card-features/hui-card-features";
+import {
+  computeCardFeatureLayout,
+  computeCardFeatureRows,
+} from "../card-features/common/feature-layout";
 import type { LovelaceCardFeatureContext } from "../card-features/types";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
 import { findEntities } from "../common/find-entities";
-import { handleAction } from "../common/handle-action";
 import { hasAction } from "../common/has-action";
 import { createEntityNotFoundWarning } from "../components/hui-warning";
 import type {
   LovelaceCard,
   LovelaceCardEditor,
+  LovelaceConfigEditor,
   LovelaceGridOptions,
 } from "../types";
 import { renderTileBadge } from "./tile/badges/tile-badge";
+import {
+  getTileActionDefaults,
+  getTileIconActionConfig,
+  getTileImageUrl,
+  hasTileCardAction,
+  hasTileIconAction,
+  migrateTileCardConfig,
+} from "./tile/tile-card-helpers";
 import { tileCardStyle } from "./tile/tile-card-style";
 import type { TileCardConfig } from "./types";
+import { LovelaceConfigError } from "../common/lovelace-config-error";
 
-export const getEntityDefaultTileIconAction = (entityId: string) => {
-  const domain = computeDomain(entityId);
-  const supportsIconAction =
-    DOMAINS_TOGGLE.has(domain) ||
-    ["button", "input_button", "scene"].includes(domain);
-
-  return supportsIconAction ? "toggle" : "none";
+const needsZoneStates = (
+  entityId: string | undefined,
+  stateObj: HassEntityState | null | undefined
+) => {
+  const domain = entityId ? computeDomain(entityId) : undefined;
+  return (
+    (domain === "person" || domain === "device_tracker") &&
+    !!stateObj &&
+    stateObj.state !== "home" &&
+    stateObj.state !== "not_home"
+  );
 };
 
 @customElement("hui-tile-card")
 export class HuiTileCard extends LitElement implements LovelaceCard {
+  public static async getConfigEditor(): Promise<LovelaceConfigEditor> {
+    const editor =
+      await import("../editor/config-elements/hui-tile-card-editor");
+    return new editor.TileCardEditor();
+  }
+
+  // Custom cards call this to load the form components their editor uses
   public static async getConfigElement(): Promise<LovelaceCardEditor> {
-    await import("../editor/config-elements/hui-tile-card-editor");
-    return document.createElement("hui-tile-card-editor");
+    await Promise.all([
+      import("../editor/hui-config-editor"),
+      import("../editor/config-elements/hui-card-features-editor"),
+    ]);
+    return document.createElement("hui-config-editor");
   }
 
   public static getStubConfig(
@@ -74,25 +127,116 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  public static getDefaultConfig(): Partial<TileCardConfig> {
+    return {
+      features_position: "bottom",
+    };
+  }
+
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    this._hass = hass;
+    this._cardFeatures?.forEach((features) => {
+      features.hass = hass!;
+    });
+  }
+
+  @property({ attribute: false }) public layout?: string;
 
   @state() private _config?: TileCardConfig;
 
   @state() private _featureContext: LovelaceCardFeatureContext = {};
 
+  @state() private _timerFinished = false;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consumeStates({
+    filter: (entityId) => entityId.startsWith("zone."),
+    when: (host: HuiTileCard) =>
+      needsZoneStates(host._config?.entity, host._stateObj),
+    watch: ["_config", "_stateObj"],
+  })
+  private _zoneStates: HassEntityStates = {};
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ config }) => config,
+  })
+  private _hassConfig!: HassConfig;
+
+  @state()
+  @consume({ context: formattersContext, subscribe: true })
+  private _formatters!: HomeAssistantFormatters;
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ hassUrl }) => hassUrl,
+  })
+  private _hassUrl!: HomeAssistantConnection["hassUrl"];
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
+  @queryAll("hui-card-features")
+  private _cardFeatures?: NodeListOf<HuiCardFeatures>;
+
+  protected willUpdate(changedProps: PropertyValues): void {
+    super.willUpdate(changedProps);
+    if (
+      !changedProps.has("_stateObj") ||
+      !this._config?.entity ||
+      computeDomain(this._config.entity) !== "timer"
+    ) {
+      return;
+    }
+    const oldStateObj = changedProps.get("_stateObj") as
+      HassEntityState | null | undefined;
+    if (
+      this._stateObj &&
+      oldStateObj?.entity_id === this._stateObj.entity_id &&
+      timerJustFinished(oldStateObj, this._stateObj)
+    ) {
+      this._timerFinished = true;
+    }
+  }
+
+  private _timerFinishedAnimationEnded(ev: AnimationEvent): void {
+    if (ev.animationName === "timer-finished-pulse") {
+      this._timerFinished = false;
+    }
+  }
+
   public setConfig(config: TileCardConfig): void {
     if (!config.entity) {
-      throw new Error("Specify an entity");
+      throw new LovelaceConfigError(
+        "Specify an entity",
+        "ui.errors.config.entity_required"
+      );
     }
 
     this._config = {
-      tap_action: {
-        action: "more-info",
-      },
-      icon_tap_action: {
-        action: getEntityDefaultTileIconAction(config.entity),
-      },
-      ...config,
+      ...getTileActionDefaults(config.entity),
+      ...migrateTileCardConfig(config),
     };
     this._featureContext = {
       entity_id: config.entity,
@@ -100,14 +244,8 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
   }
 
   public getCardSize(): number {
-    const featuresPosition =
-      this._config && this._featurePosition(this._config);
-    const featuresCount = this._config?.features?.length || 0;
-    return (
-      1 +
-      (this._config?.vertical ? 1 : 0) +
-      (featuresPosition === "inline" ? 0 : featuresCount)
-    );
+    const featureRows = this._config ? this._featureRows(this._config) : 0;
+    return 1 + (this._config?.vertical ? 1 : 0) + featureRows;
   }
 
   public getGridOptions(): LovelaceGridOptions {
@@ -116,12 +254,11 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
     let rows = 1;
     const featurePosition = this._config && this._featurePosition(this._config);
     const featuresCount = this._config?.features?.length || 0;
-    if (featuresCount) {
+    if (this._config && featuresCount) {
       if (featurePosition === "inline") {
         min_columns = 12;
-      } else {
-        rows += featuresCount;
       }
+      rows += this._featureRows(this._config);
     }
 
     if (this._config?.vertical) {
@@ -136,38 +273,46 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
     };
   }
 
+  private _computeIconLabel(name: string, domain: string) {
+    if (this._config?.icon_tap_action?.action !== "toggle") {
+      return name;
+    }
+    const key = ["button", "input_button"].includes(domain)
+      ? "icon_press"
+      : domain === "scene"
+        ? "icon_activate"
+        : "icon_toggle";
+    return this._localize(`ui.card.tile.${key}`, { name });
+  }
+
   private _handleAction(ev: ActionHandlerEvent) {
-    handleAction(this, this.hass!, this._config!, ev.detail.action!);
+    fireEvent(this, "hass-action", {
+      config: this._config!,
+      action: ev.detail.action,
+    });
   }
 
-  private _handleIconAction(ev: CustomEvent) {
+  private _handleIconAction(ev: ActionHandlerEvent) {
     ev.stopPropagation();
-    const config = {
-      entity: this._config!.entity,
-      tap_action: this._config!.icon_tap_action,
-      hold_action: this._config!.icon_hold_action,
-      double_tap_action: this._config!.icon_double_tap_action,
-    };
-    handleAction(this, this.hass!, config, ev.detail.action!);
-  }
 
-  private _getImageUrl(entity: HassEntity): string | undefined {
-    const entityPicture =
-      entity.attributes.entity_picture_local ||
-      entity.attributes.entity_picture;
+    // The icon only has a hold or double tap action, so a tap belongs to the card
+    if (
+      ev.detail.action === "tap" &&
+      !hasAction(this._config?.icon_tap_action)
+    ) {
+      this._handleAction(ev);
 
-    if (!entityPicture) return undefined;
-
-    let imageUrl = this.hass!.hassUrl(entityPicture);
-    if (computeDomain(entity.entity_id) === "camera") {
-      imageUrl = cameraUrlWithWidthHeight(imageUrl, 80, 80);
+      return;
     }
 
-    return imageUrl;
+    fireEvent(this, "hass-action", {
+      config: getTileIconActionConfig(this._config!.entity, this._config!),
+      action: ev.detail.action,
+    });
   }
 
   private _computeStateColor = memoizeOne(
-    (entity: HassEntity, color?: string) => {
+    (entity: HassEntityState, color?: string) => {
       // Use custom color if active
       if (color) {
         return stateActive(entity) ? computeCssColor(color) : undefined;
@@ -205,21 +350,6 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
     }
   );
 
-  private get _hasCardAction() {
-    return (
-      !this._config?.tap_action ||
-      hasAction(this._config?.tap_action) ||
-      hasAction(this._config?.hold_action) ||
-      hasAction(this._config?.double_tap_action)
-    );
-  }
-
-  private get _hasIconAction() {
-    return (
-      !this._config?.icon_tap_action || hasAction(this._config?.icon_tap_action)
-    );
-  }
-
   private _featurePosition = memoizeOne((config: TileCardConfig) => {
     if (config.vertical) {
       return "bottom";
@@ -227,71 +357,66 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
     return config.features_position || "bottom";
   });
 
-  private _displayedFeatures = memoizeOne((config: TileCardConfig) => {
-    const features = config.features || [];
-    const featurePosition = this._featurePosition(config);
+  private _featureLayout = memoizeOne((config: TileCardConfig) =>
+    computeCardFeatureLayout(config.features, this._featurePosition(config))
+  );
 
-    if (featurePosition === "inline") {
-      return features.slice(0, 1);
-    }
-    return features;
-  });
+  private _featureRows = memoizeOne((config: TileCardConfig) =>
+    computeCardFeatureRows(config.features, this._featurePosition(config))
+  );
 
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
-    const entityId = this._config.entity;
-    const stateObj = entityId ? this.hass.states[entityId] : undefined;
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
-        <hui-warning .hass=${this.hass}>
-          ${createEntityNotFoundWarning(this.hass, this._config.entity)}
+        <hui-warning>
+          ${createEntityNotFoundWarning(this._localize, this._hassConfig)}
         </hui-warning>
       `;
     }
 
-    const name = computeLovelaceEntityName(
-      this.hass,
-      stateObj,
-      this._config.name
-    );
+    const { primary, secondary } = this._config;
+
+    const entityName = entityContentToEntityName(primary);
+    const name = this._formatters.formatEntityName(stateObj, entityName);
 
     const active = stateActive(stateObj);
     const color = this._computeStateColor(stateObj, this._config.color);
     const domain = computeDomain(stateObj.entity_id);
-
-    const stateDisplay = this._config.hide_state
-      ? nothing
-      : html`
-          <state-display
-            .stateObj=${stateObj}
-            .hass=${this.hass}
-            .content=${this._config.state_content}
-          >
-          </state-display>
-        `;
 
     const style = {
       "--tile-color": color,
     };
 
     const imageUrl = this._config.show_entity_picture
-      ? this._getImageUrl(stateObj)
+      ? getTileImageUrl(this._hassUrl, stateObj)
       : undefined;
 
     const featurePosition = this._featurePosition(this._config);
-    const features = this._displayedFeatures(this._config);
+    const features = this._featureLayout(this._config);
 
     const hasImage = Boolean(imageUrl);
+    const hasFeatures = features.inline.length > 0 || features.below.length > 0;
+
+    const fixedInfoHeight =
+      this.layout === "grid" && this._config.grid_options?.rows !== "auto";
 
     return html`
-      <ha-card style=${styleMap(style)} class=${classMap({ active })}>
+      <ha-card
+        style=${styleMap(style)}
+        class=${classMap({ active })}
+        role=${ifDefined(hasFeatures ? "group" : undefined)}
+        aria-label=${ifDefined(hasFeatures ? name : undefined)}
+      >
         <ha-tile-container
           .featurePosition=${featurePosition}
           .vertical=${Boolean(this._config.vertical)}
-          .interactive=${this._hasCardAction}
+          .fixedInfoHeight=${fixedInfoHeight}
+          .interactive=${hasTileCardAction(this._config)}
           .actionHandlerOptions=${{
             hasHold: hasAction(this._config!.hold_action),
             hasDoubleClick: hasAction(this._config!.double_tap_action),
@@ -305,41 +430,84 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
               hasHold: hasAction(this._config!.icon_hold_action),
               hasDoubleClick: hasAction(this._config!.icon_double_tap_action),
             }}
-            .interactive=${this._hasIconAction}
+            .interactive=${hasTileIconAction(this._config)}
+            .accessibleLabel=${this._computeIconLabel(name, domain)}
             .imageUrl=${imageUrl}
             data-domain=${ifDefined(domain)}
             data-state=${ifDefined(stateObj?.state)}
-            class=${classMap({ image: hasImage })}
+            class=${classMap({
+              image: hasImage,
+              "timer-finished": this._timerFinished,
+            })}
+            @animationend=${this._timerFinishedAnimationEnded}
           >
-            ${hasImage
-              ? nothing
-              : html`
-                  <ha-state-icon
-                    slot="icon"
-                    .icon=${this._config.icon}
-                    .stateObj=${stateObj}
-                    .hass=${this.hass}
-                  ></ha-state-icon>
-                `}
-            ${renderTileBadge(stateObj, this.hass)}
+            ${
+              hasImage
+                ? nothing
+                : html`
+                    <ha-state-icon
+                      slot="icon"
+                      .icon=${this._config.icon}
+                      .stateObj=${stateObj}
+                    ></ha-state-icon>
+                  `
+            }
+            ${renderTileBadge(
+              stateObj,
+              this._zoneStates,
+              this._formatters.formatEntityAttributeValue
+            )}
           </ha-tile-icon>
           <ha-tile-info slot="info">
-            <span slot="primary" class="primary">${name}</span>
-            ${stateDisplay
-              ? html`<span slot="secondary">${stateDisplay}</span>`
-              : nothing}
+            <ha-entity-content
+              slot="primary"
+              class="primary"
+              default-content="name"
+              .stateObj=${stateObj}
+              .content=${primary}
+              .timeFormat=${this._config.time_format}
+            ></ha-entity-content>
+            ${
+              isEmptyEntityContent(secondary)
+                ? nothing
+                : html`
+                    <ha-entity-content
+                      slot="secondary"
+                      default-content="state"
+                      .stateObj=${stateObj}
+                      .content=${secondary}
+                      .timeFormat=${this._config.time_format}
+                    ></ha-entity-content>
+                  `
+            }
           </ha-tile-info>
-          ${features.length > 0
-            ? html`
-                <hui-card-features
-                  slot="features"
-                  .hass=${this.hass}
-                  .context=${this._featureContext}
-                  .color=${this._config.color}
-                  .features=${features}
-                ></hui-card-features>
-              `
-            : nothing}
+          ${
+            features.inline.length > 0
+              ? html`
+                  <hui-card-features
+                    slot="features-inline"
+                    .hass=${this._hass}
+                    .context=${this._featureContext}
+                    .color=${this._config.color}
+                    .features=${features.inline}
+                  ></hui-card-features>
+                `
+              : nothing
+          }
+          ${
+            features.below.length > 0
+              ? html`
+                  <hui-card-features
+                    slot="features"
+                    .columns=${features.columns}
+                    .hass=${this._hass}
+                    .context=${this._featureContext}
+                    .color=${this._config.color}
+                    .features=${features.below}
+                  ></hui-card-features>
+                `
+              : nothing
+          }
         </ha-tile-container>
       </ha-card>
     `;
@@ -372,6 +540,35 @@ export class HuiTileCard extends LitElement implements LovelaceCard {
         animation: pulse 1s infinite;
       }
 
+      ha-tile-icon.timer-finished {
+        animation: timer-finished-pulse 0.5s ease-in-out 2;
+      }
+
+      @keyframes timer-finished-pulse {
+        50% {
+          --tile-icon-color: var(--error-color);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        ha-tile-icon[data-domain="alarm_control_panel"][data-state="pending"],
+        ha-tile-icon[data-domain="alarm_control_panel"][data-state="arming"],
+        ha-tile-icon[data-domain="alarm_control_panel"][data-state="triggered"],
+        ha-tile-icon[data-domain="lock"][data-state="jammed"] {
+          animation: none;
+        }
+        ha-tile-icon.timer-finished {
+          animation-duration: var(--ha-animation-duration-none);
+        }
+      }
+
+      /* Pictures are rounded squares, matching avatars elsewhere */
+      ha-tile-icon.image {
+        --tile-icon-border-radius: var(
+          --ha-tile-icon-border-radius,
+          var(--ha-picture-border-radius)
+        );
+      }
       /* Make sure we display the whole image */
       ha-tile-icon.image[data-domain="update"] {
         --tile-icon-border-radius: var(--ha-border-radius-square);

@@ -5,10 +5,16 @@ import {
   mdiPencil,
   mdiPlus,
 } from "@mdi/js";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { LitElement, css, html, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { repeat } from "lit/directives/repeat";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-button";
 import "../../../../components/ha-dropdown";
 import type { HaDropdownSelectEvent } from "../../../../components/ha-dropdown";
@@ -42,6 +48,8 @@ import { supportsCoverTiltFavoriteCardFeature } from "../../card-features/hui-co
 import { supportsCoverTiltPositionCardFeature } from "../../card-features/hui-cover-tilt-position-card-feature";
 import { supportsDateSetCardFeature } from "../../card-features/hui-date-set-card-feature";
 import { supportsFanDirectionCardFeature } from "../../card-features/hui-fan-direction-card-feature";
+import { supportsPrecipitationForecastCardFeature } from "../../card-features/hui-precipitation-forecast-card-feature";
+import { supportsTemperatureForecastCardFeature } from "../../card-features/hui-temperature-forecast-card-feature";
 import { supportsFanOscilatteCardFeature } from "../../card-features/hui-fan-oscillate-card-feature";
 import { supportsFanPresetModesCardFeature } from "../../card-features/hui-fan-preset-modes-card-feature";
 import { supportsFanSpeedCardFeature } from "../../card-features/hui-fan-speed-card-feature";
@@ -49,20 +57,29 @@ import { supportsHumidifierModesCardFeature } from "../../card-features/hui-humi
 import { supportsHumidifierToggleCardFeature } from "../../card-features/hui-humidifier-toggle-card-feature";
 import { supportsLawnMowerCommandCardFeature } from "../../card-features/hui-lawn-mower-commands-card-feature";
 import { supportsLightBrightnessCardFeature } from "../../card-features/hui-light-brightness-card-feature";
+import { supportsLightColorCardFeature } from "../../card-features/hui-light-color-card-feature";
 import { supportsLightColorTempCardFeature } from "../../card-features/hui-light-color-temp-card-feature";
+import { supportsLightEffectCardFeature } from "../../card-features/hui-light-effect-card-feature";
 import { supportsLockCommandsCardFeature } from "../../card-features/hui-lock-commands-card-feature";
 import { supportsLockOpenDoorCardFeature } from "../../card-features/hui-lock-open-door-card-feature";
 import { supportsMediaPlayerPlaybackCardFeature } from "../../card-features/hui-media-player-playback-card-feature";
+import { supportsMediaPlayerSoundModeCardFeature } from "../../card-features/hui-media-player-sound-mode-card-feature";
+import { supportsMediaPlayerSourceCardFeature } from "../../card-features/hui-media-player-source-card-feature";
 import { supportsMediaPlayerVolumeButtonsCardFeature } from "../../card-features/hui-media-player-volume-buttons-card-feature";
 import { supportsMediaPlayerVolumeSliderCardFeature } from "../../card-features/hui-media-player-volume-slider-card-feature";
 import { supportsNumericInputCardFeature } from "../../card-features/hui-numeric-input-card-feature";
 import { supportsSelectOptionsCardFeature } from "../../card-features/hui-select-options-card-feature";
 import { supportsTargetHumidityCardFeature } from "../../card-features/hui-target-humidity-card-feature";
 import { supportsTargetTemperatureCardFeature } from "../../card-features/hui-target-temperature-card-feature";
+import { supportsTimeSetCardFeature } from "../../card-features/hui-time-set-card-feature";
+import { supportsTimerActionsCardFeature } from "../../card-features/hui-timer-actions-card-feature";
+import { supportsTimerPresetsCardFeature } from "../../card-features/hui-timer-presets-card-feature";
+import { supportsTimerProgressCardFeature } from "../../card-features/hui-timer-progress-card-feature";
 import { supportsToggleCardFeature } from "../../card-features/hui-toggle-card-feature";
 import { supportsTrendGraphCardFeature } from "../../card-features/hui-trend-graph-card-feature";
 import { supportsUpdateActionsCardFeature } from "../../card-features/hui-update-actions-card-feature";
 import { supportsVacuumCommandsCardFeature } from "../../card-features/hui-vacuum-commands-card-feature";
+import { supportsVacuumFanSpeedCardFeature } from "../../card-features/hui-vacuum-fan-speed-card-feature";
 import { supportsValveOpenCloseCardFeature } from "../../card-features/hui-valve-open-close-card-feature";
 import { supportsValvePositionFavoriteCardFeature } from "../../card-features/hui-valve-position-favorite-card-feature";
 import { supportsValvePositionCardFeature } from "../../card-features/hui-valve-position-card-feature";
@@ -107,21 +124,32 @@ const UI_FEATURE_TYPES = [
   "humidifier-toggle",
   "lawn-mower-commands",
   "light-brightness",
+  "light-color",
   "light-color-temp",
   "light-color-favorites",
+  "light-effect",
   "lock-commands",
   "lock-open-door",
   "media-player-playback",
+  "media-player-sound-mode",
+  "media-player-source",
   "media-player-volume-buttons",
   "media-player-volume-slider",
   "numeric-input",
+  "precipitation-forecast",
   "select-options",
   "trend-graph",
   "target-humidity",
   "target-temperature",
+  "temperature-forecast",
+  "time-set",
+  "timer-actions",
+  "timer-presets",
+  "timer-progress",
   "toggle",
   "update-actions",
   "vacuum-commands",
+  "vacuum-fan-speed",
   "valve-open-close",
   "valve-position-favorite",
   "valve-position",
@@ -144,14 +172,30 @@ const EDITABLES_FEATURE_TYPES = new Set<UiFeatureTypes>([
   "cover-position-favorite",
   "cover-tilt-favorite",
   "fan-preset-modes",
+  "fan-speed",
   "humidifier-modes",
+  "precipitation-forecast",
+  "temperature-forecast",
   "lawn-mower-commands",
+  "media-player-playback",
+  "light-color",
+  "light-color-favorites",
+  "light-effect",
+  "media-player-sound-mode",
+  "media-player-source",
   "media-player-volume-buttons",
+  "media-player-volume-slider",
   "numeric-input",
   "select-options",
+  "target-humidity",
+  "target-temperature",
+  "time-set",
+  "timer-actions",
+  "timer-presets",
   "trend-graph",
   "update-actions",
   "vacuum-commands",
+  "vacuum-fan-speed",
   "valve-position-favorite",
   "water-heater-operation-modes",
 ]);
@@ -186,21 +230,32 @@ const SUPPORTS_FEATURE_TYPES: Record<
   "humidifier-toggle": supportsHumidifierToggleCardFeature,
   "lawn-mower-commands": supportsLawnMowerCommandCardFeature,
   "light-brightness": supportsLightBrightnessCardFeature,
+  "light-color": supportsLightColorCardFeature,
   "light-color-temp": supportsLightColorTempCardFeature,
   "light-color-favorites": supportsLightColorFavoritesCardFeature,
+  "light-effect": supportsLightEffectCardFeature,
   "lock-commands": supportsLockCommandsCardFeature,
   "lock-open-door": supportsLockOpenDoorCardFeature,
   "media-player-playback": supportsMediaPlayerPlaybackCardFeature,
+  "media-player-sound-mode": supportsMediaPlayerSoundModeCardFeature,
+  "media-player-source": supportsMediaPlayerSourceCardFeature,
   "media-player-volume-buttons": supportsMediaPlayerVolumeButtonsCardFeature,
   "media-player-volume-slider": supportsMediaPlayerVolumeSliderCardFeature,
   "numeric-input": supportsNumericInputCardFeature,
+  "precipitation-forecast": supportsPrecipitationForecastCardFeature,
   "select-options": supportsSelectOptionsCardFeature,
   "trend-graph": supportsTrendGraphCardFeature,
   "target-humidity": supportsTargetHumidityCardFeature,
   "target-temperature": supportsTargetTemperatureCardFeature,
+  "temperature-forecast": supportsTemperatureForecastCardFeature,
+  "time-set": supportsTimeSetCardFeature,
+  "timer-actions": supportsTimerActionsCardFeature,
+  "timer-presets": supportsTimerPresetsCardFeature,
+  "timer-progress": supportsTimerProgressCardFeature,
   toggle: supportsToggleCardFeature,
   "update-actions": supportsUpdateActionsCardFeature,
   "vacuum-commands": supportsVacuumCommandsCardFeature,
+  "vacuum-fan-speed": supportsVacuumFanSpeedCardFeature,
   "valve-open-close": supportsValveOpenCloseCardFeature,
   "valve-position-favorite": supportsValvePositionFavoriteCardFeature,
   "valve-position": supportsValvePositionCardFeature,
@@ -278,7 +333,24 @@ declare global {
 
 @customElement("hui-card-features-editor")
 export class HuiCardFeaturesEditor extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  private _hass?: HomeAssistant;
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant | undefined {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant | undefined) {
+    const prev = this._hass;
+    this._hass = hass;
+    const areaId = this.context?.area_id;
+    if (
+      (!prev && hass) ||
+      (areaId && prev?.areas?.[areaId] !== hass?.areas?.[areaId])
+    ) {
+      this.requestUpdate();
+    }
+  }
 
   @property({ attribute: false }) public context?: LovelaceCardFeatureContext;
 
@@ -290,6 +362,13 @@ export class HuiCardFeaturesEditor extends LitElement {
 
   @property()
   public label?: string;
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  // Rerenders on entity changes, as the supported feature types depend on it
+  @state()
+  @consumeEntityState({ entityIdPath: ["context", "entity_id"] })
+  protected _stateObj?: HassEntityState | null;
 
   private _featuresKeys = new WeakMap<LovelaceCardFeatureConfig, string>();
 
@@ -324,9 +403,8 @@ export class HuiCardFeaturesEditor extends LitElement {
       return customFeatureEntry?.name || type;
     }
     return (
-      this.hass!.localize(
-        `ui.panel.lovelace.editor.features.types.${type}.label`
-      ) || type
+      this._localize(`ui.panel.lovelace.editor.features.types.${type}.label`) ||
+      type
     );
   }
 
@@ -351,15 +429,17 @@ export class HuiCardFeaturesEditor extends LitElement {
     );
 
     return html`
-      ${supportedFeaturesType.length === 0 && this.features.length === 0
-        ? html`
-            <ha-alert type="info">
-              ${this.hass!.localize(
-                "ui.panel.lovelace.editor.features.no_compatible_available"
-              )}
-            </ha-alert>
-          `
-        : nothing}
+      ${
+        supportedFeaturesType.length === 0 && this.features.length === 0
+          ? html`
+              <ha-alert type="info">
+                ${this._localize(
+                  "ui.panel.lovelace.editor.features.no_compatible_available"
+                )}
+              </ha-alert>
+            `
+          : nothing
+      }
       <ha-sortable handle-selector=".handle" @item-moved=${this._featureMoved}>
         <div class="features">
           ${repeat(
@@ -379,33 +459,37 @@ export class HuiCardFeaturesEditor extends LitElement {
                   <div class="feature-content">
                     <div>
                       <span> ${this._getFeatureTypeLabel(type)} </span>
-                      ${this.context && !supported
-                        ? html`
-                            <span class="secondary">
-                              ${this.hass!.localize(
-                                "ui.panel.lovelace.editor.features.not_compatible"
-                              )}
-                            </span>
-                          `
-                        : nothing}
+                      ${
+                        this.context && !supported
+                          ? html`
+                              <span class="secondary">
+                                ${this._localize(
+                                  "ui.panel.lovelace.editor.features.not_compatible"
+                                )}
+                              </span>
+                            `
+                          : nothing
+                      }
                     </div>
                   </div>
-                  ${editable
-                    ? html`
-                        <ha-icon-button
-                          .label=${this.hass!.localize(
-                            `ui.panel.lovelace.editor.features.edit`
-                          )}
-                          .path=${mdiPencil}
-                          class="edit-icon"
-                          .index=${index}
-                          @click=${this._editFeature}
-                          .disabled=${!supported}
-                        ></ha-icon-button>
-                      `
-                    : nothing}
+                  ${
+                    editable
+                      ? html`
+                          <ha-icon-button
+                            .label=${this._localize(
+                              `ui.panel.lovelace.editor.features.edit`
+                            )}
+                            .path=${mdiPencil}
+                            class="edit-icon"
+                            .index=${index}
+                            @click=${this._editFeature}
+                            .disabled=${!supported}
+                          ></ha-icon-button>
+                        `
+                      : nothing
+                  }
                   <ha-icon-button
-                    .label=${this.hass!.localize(
+                    .label=${this._localize(
                       `ui.panel.lovelace.editor.features.remove`
                     )}
                     .path=${mdiDelete}
@@ -419,33 +503,37 @@ export class HuiCardFeaturesEditor extends LitElement {
           )}
         </div>
       </ha-sortable>
-      ${supportedFeaturesType.length > 0
-        ? html`
-            <ha-dropdown @wa-select=${this._addFeature}>
-              <ha-button slot="trigger" appearance="filled" size="small">
-                <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
-                ${this.hass!.localize(`ui.panel.lovelace.editor.features.add`)}
-              </ha-button>
-              ${types.map(
-                (type) => html`
-                  <ha-dropdown-item .value=${type}>
-                    ${this._getFeatureTypeLabel(type)}
-                  </ha-dropdown-item>
-                `
-              )}
-              ${types.length > 0 && customTypes.length > 0
-                ? html`<wa-divider></wa-divider>`
-                : nothing}
-              ${customTypes.map(
-                (type) => html`
-                  <ha-dropdown-item .value=${type}>
-                    ${this._getFeatureTypeLabel(type)}
-                  </ha-dropdown-item>
-                `
-              )}
-            </ha-dropdown>
-          `
-        : nothing}
+      ${
+        supportedFeaturesType.length > 0
+          ? html`
+              <ha-dropdown @wa-select=${this._addFeature}>
+                <ha-button slot="trigger" appearance="filled" size="s">
+                  <ha-svg-icon .path=${mdiPlus} slot="start"></ha-svg-icon>
+                  ${this._localize(`ui.panel.lovelace.editor.features.add`)}
+                </ha-button>
+                ${types.map(
+                  (type) => html`
+                    <ha-dropdown-item .value=${type}>
+                      ${this._getFeatureTypeLabel(type)}
+                    </ha-dropdown-item>
+                  `
+                )}
+                ${
+                  types.length > 0 && customTypes.length > 0
+                    ? html`<wa-divider></wa-divider>`
+                    : nothing
+                }
+                ${customTypes.map(
+                  (type) => html`
+                    <ha-dropdown-item .value=${type}>
+                      ${this._getFeatureTypeLabel(type)}
+                    </ha-dropdown-item>
+                  `
+                )}
+              </ha-dropdown>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -515,9 +603,19 @@ export class HuiCardFeaturesEditor extends LitElement {
       align-self: flex-start;
       margin-top: var(--ha-space-2);
     }
+    .features {
+      display: flex;
+      flex-direction: column;
+      gap: var(--ha-space-2);
+    }
     .feature {
       display: flex;
       align-items: center;
+      padding-inline-start: var(--ha-space-3);
+      padding-inline-end: var(--ha-space-1);
+      border: 1px solid var(--outline-color);
+      border-radius: var(--ha-border-radius-lg);
+      background-color: var(--card-background-color);
     }
     .feature .handle {
       cursor: move; /* fallback if grab cursor is unsupported */
@@ -532,8 +630,10 @@ export class HuiCardFeaturesEditor extends LitElement {
     }
 
     .feature-content {
-      height: var(--ha-space-15);
-      font-size: var(--ha-font-size-l);
+      min-height: var(--ha-space-12);
+      padding-block: var(--ha-space-1);
+      box-sizing: border-box;
+      font-size: var(--ha-font-size-m);
       display: flex;
       align-items: center;
       justify-content: space-between;

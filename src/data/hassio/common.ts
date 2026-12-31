@@ -1,5 +1,9 @@
-import { atLeastVersion } from "../../common/config/version";
-import type { HomeAssistant } from "../../types";
+import type { LocalizeFunc } from "../../common/translations/localize";
+import { resolveHassUrl } from "../../common/url/hass-url";
+import type { CallWS } from "../../types";
+
+export const supervisorUrl = (path: string): string =>
+  resolveHassUrl(`/api/hassio/${path}`);
 
 export interface HassioResponse<T> {
   data: T;
@@ -10,23 +14,32 @@ export interface HassioResponse<T> {
 export interface HassioStats {
   blk_read: number;
   blk_write: number;
-  cpu_percent: number;
+  cpu_percent: number | null;
+  cpu_system_usage: number;
+  cpu_usage: number;
   memory_limit: number;
   memory_percent: number;
   memory_usage: number;
   network_rx: number;
   network_tx: number;
+  online_cpus: number;
 }
 
-export const hassioApiResultExtractor = <T>(response: HassioResponse<T>) =>
-  response.data;
+export const extractApiErrorMessage = (
+  error: any,
+  localize: LocalizeFunc
+): string => {
+  const message =
+    typeof error === "string"
+      ? error
+      : error?.body && typeof error.body === "object"
+        ? error.body.message
+        : error?.body || error?.message;
 
-export const extractApiErrorMessage = (error: any): string =>
-  typeof error === "object"
-    ? typeof error.body === "object"
-      ? error.body.message || "Unknown error, see supervisor logs"
-      : error.body || error.message || "Unknown error, see supervisor logs"
-    : error;
+  return typeof message === "string" && message
+    ? message
+    : localize("ui.errors.supervisor.unknown_error");
+};
 
 const ignoredStatusCodes = new Set([502, 503, 504]);
 
@@ -46,21 +59,12 @@ export const ignoreSupervisorError = (error): boolean => {
 };
 
 export const fetchHassioStats = async (
-  hass: HomeAssistant,
+  callWS: CallWS,
   container: string
 ): Promise<HassioStats> => {
-  if (atLeastVersion(hass.config.version, 2021, 2, 4)) {
-    return hass.callWS({
-      type: "supervisor/api",
-      endpoint: `/${container}/stats`,
-      method: "get",
-    });
-  }
-
-  return hassioApiResultExtractor(
-    await hass.callApi<HassioResponse<HassioStats>>(
-      "GET",
-      `hassio/${container}/stats`
-    )
-  );
+  return callWS({
+    type: "supervisor/api",
+    endpoint: `/${container}/stats`,
+    method: "get",
+  });
 };

@@ -1,14 +1,13 @@
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
 import { ifDefined } from "lit/directives/if-defined";
 import { computeCssColor } from "../../../common/color/compute-color";
+import { fireEvent } from "../../../common/dom/fire_event";
 import "../../../components/ha-card";
 import "../../../components/ha-button";
 import "../../../components/ha-icon";
-import type { HomeAssistant } from "../../../types";
-import { handleAction } from "../common/handle-action";
 import type { LovelaceCard, LovelaceCardEditor } from "../types";
 import type { EmptyStateCardConfig } from "./types";
 
@@ -27,8 +26,6 @@ export class HuiEmptyStateCard extends LitElement implements LovelaceCard {
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @state() private _config?: EmptyStateCardConfig;
 
   public getCardSize(): number {
@@ -40,7 +37,7 @@ export class HuiEmptyStateCard extends LitElement implements LovelaceCard {
   }
 
   protected render() {
-    if (!this.hass || !this._config) {
+    if (!this._config) {
       return nothing;
     }
 
@@ -48,50 +45,59 @@ export class HuiEmptyStateCard extends LitElement implements LovelaceCard {
       <ha-card
         class=${classMap({
           "content-only": this._config.content_only ?? false,
+          placeholder: this._config.placeholder ?? false,
         })}
       >
         <div class="container">
-          ${this._config.icon
-            ? html`
-                <ha-icon
-                  class="card-icon"
-                  .icon=${this._config.icon}
-                  style=${styleMap({
-                    color: this._config.icon_color
-                      ? computeCssColor(this._config.icon_color)
-                      : undefined,
-                  })}
-                ></ha-icon>
-              `
-            : nothing}
+          ${
+            this._config.icon
+              ? html`
+                  <ha-icon
+                    class="card-icon"
+                    .icon=${this._config.icon}
+                    style=${styleMap({
+                      color: this._config.icon_color
+                        ? computeCssColor(this._config.icon_color)
+                        : undefined,
+                    })}
+                  ></ha-icon>
+                `
+              : nothing
+          }
           ${this._config.title ? html`<h1>${this._config.title}</h1>` : nothing}
-          ${this._config.content
-            ? html`<p>${this._config.content}</p>`
-            : nothing}
-          ${this._config.buttons?.length
-            ? html`
-                <div class="buttons">
-                  ${this._config.buttons.map(
-                    (button, index) => html`
-                      <ha-button
-                        .index=${index}
-                        @click=${this._handleButtonAction}
-                        appearance=${ifDefined(button.appearance)}
-                        variant=${ifDefined(button.variant)}
-                      >
-                        ${button.icon
-                          ? html`<ha-icon
-                              slot="start"
-                              .icon=${button.icon}
-                            ></ha-icon>`
-                          : nothing}
-                        ${button.text}
-                      </ha-button>
-                    `
-                  )}
-                </div>
-              `
-            : nothing}
+          ${
+            this._config.content
+              ? html`<p>${this._config.content}</p>`
+              : nothing
+          }
+          ${
+            this._config.buttons?.length
+              ? html`
+                  <div class="buttons">
+                    ${this._config.buttons.map(
+                      (button, index) => html`
+                        <ha-button
+                          .index=${index}
+                          @click=${this._handleButtonAction}
+                          appearance=${ifDefined(button.appearance)}
+                          variant=${ifDefined(button.variant)}
+                        >
+                          ${
+                            button.icon
+                              ? html`<ha-icon
+                                  slot="start"
+                                  .icon=${button.icon}
+                                ></ha-icon>`
+                              : nothing
+                          }
+                          ${button.text}
+                        </ha-button>
+                      `
+                    )}
+                  </div>
+                `
+              : nothing
+          }
         </div>
       </ha-card>
     `;
@@ -100,8 +106,11 @@ export class HuiEmptyStateCard extends LitElement implements LovelaceCard {
   private _handleButtonAction(ev: Event): void {
     const index = (ev.currentTarget as any).index;
     const button = this._config?.buttons?.[index];
-    if (this.hass && button) {
-      handleAction(this, this.hass, { tap_action: button.tap_action }, "tap");
+    if (button) {
+      fireEvent(this, "hass-action", {
+        config: { tap_action: button.tap_action },
+        action: "tap",
+      });
     }
   }
 
@@ -149,6 +158,14 @@ export class HuiEmptyStateCard extends LitElement implements LovelaceCard {
       background: none;
       box-shadow: none;
       border: none;
+    }
+    .placeholder {
+      background: none;
+      box-shadow: none;
+      border: 2px dashed var(--divider-color);
+    }
+    .placeholder .container {
+      padding: var(--ha-space-6) var(--ha-space-4);
     }
   `;
 }

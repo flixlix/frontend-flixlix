@@ -14,11 +14,7 @@ export interface MatterLockInfo {
 }
 
 export type MatterLockCredentialType =
-  | "pin"
-  | "rfid"
-  | "fingerprint"
-  | "finger_vein"
-  | "face";
+  "pin" | "rfid" | "fingerprint" | "finger_vein" | "face";
 
 export type MatterLockUserType =
   | "unrestricted_user"
@@ -33,9 +29,7 @@ export type MatterLockUserType =
   | "remote_only_user";
 
 export type MatterLockUserStatus =
-  | "available"
-  | "occupied_enabled"
-  | "occupied_disabled";
+  "available" | "occupied_enabled" | "occupied_disabled";
 
 export type MatterLockCredentialRule = "single" | "dual" | "tri";
 
@@ -48,9 +42,9 @@ export interface MatterLockUser {
   user_index: number | null;
   user_name: string | null;
   user_unique_id: number | null;
-  user_status: MatterLockUserStatus;
+  user_status: MatterLockUserStatus | "unknown";
   user_type: MatterLockUserType;
-  credential_rule: MatterLockCredentialRule;
+  credential_rule: MatterLockCredentialRule | "unknown";
   credentials: MatterLockCredentialRef[];
   next_user_index: number | null;
 }
@@ -70,9 +64,9 @@ export interface SetMatterLockUserParams {
 export interface SetMatterLockCredentialParams {
   credential_type: MatterLockCredentialType;
   credential_data: string;
-  credential_index?: number | null;
-  user_index?: number | null;
-  user_status?: MatterLockUserStatus;
+  credential_index?: number;
+  user_index?: number;
+  user_status?: "occupied_enabled" | "occupied_disabled";
   user_type?: MatterLockUserType;
 }
 
@@ -83,10 +77,10 @@ export interface SetMatterLockCredentialResult {
 }
 
 export const getMatterLockInfo = async (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string
 ): Promise<MatterLockInfo> => {
-  const result = await hass.callService<Record<string, MatterLockInfo>>(
+  const result = await callService<Record<string, MatterLockInfo>>(
     "matter",
     "get_lock_info",
     {},
@@ -98,34 +92,38 @@ export const getMatterLockInfo = async (
 };
 
 export const getMatterLockUsers = async (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string
 ): Promise<MatterLockUsersResponse> => {
-  const result = await hass.callService<
-    Record<string, MatterLockUsersResponse>
-  >("matter", "get_lock_users", {}, { entity_id }, true, true);
+  const result = await callService<Record<string, MatterLockUsersResponse>>(
+    "matter",
+    "get_lock_users",
+    {},
+    { entity_id },
+    true,
+    true
+  );
   return result.response![entity_id];
 };
 
 export const setMatterLockUser = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   params: SetMatterLockUserParams
-) => hass.callService("matter", "set_lock_user", params, { entity_id });
+) => callService("matter", "set_lock_user", params, { entity_id });
 
 export const clearMatterLockUser = (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   user_index: number
-) =>
-  hass.callService("matter", "clear_lock_user", { user_index }, { entity_id });
+) => callService("matter", "clear_lock_user", { user_index }, { entity_id });
 
 export const setMatterLockCredential = async (
-  hass: HomeAssistant,
+  callService: HomeAssistant["callService"],
   entity_id: string,
   params: SetMatterLockCredentialParams
 ): Promise<SetMatterLockCredentialResult> => {
-  const result = await hass.callService<
+  const result = await callService<
     Record<string, SetMatterLockCredentialResult>
   >("matter", "set_lock_credential", params, { entity_id }, true, true);
   return result.response![entity_id];

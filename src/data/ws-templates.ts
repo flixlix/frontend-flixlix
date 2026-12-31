@@ -1,5 +1,4 @@
 import type { Connection, UnsubscribeFunc } from "home-assistant-js-websocket";
-import type { HomeAssistant } from "../types";
 
 export interface RenderTemplateResult {
   result: string;
@@ -24,6 +23,7 @@ interface TemplatePreviewState {
   state: string;
   attributes: Record<string, any>;
   listeners: TemplateListeners;
+  domain: string;
 }
 
 interface TemplatePreviewError {
@@ -51,13 +51,13 @@ export const subscribeRenderTemplate = (
   );
 
 export const subscribePreviewTemplate = (
-  hass: HomeAssistant,
+  connection: Connection,
   flow_id: string,
   flow_type: "config_flow" | "options_flow",
   user_input: Record<string, any>,
   callback: (preview: TemplatePreview) => void
 ): Promise<UnsubscribeFunc> =>
-  hass.connection.subscribeMessage(callback, {
+  connection.subscribeMessage(callback, {
     type: "template/start_preview",
     flow_id,
     flow_type,

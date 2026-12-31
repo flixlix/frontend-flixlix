@@ -1,32 +1,36 @@
 import { mdiHelpCircleOutline } from "@mdi/js";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import memoizeOne from "memoize-one";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
+import type { HASSDomTargetEvent } from "../../../common/dom/fire_event";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { isEmptyEntityDomainFilter } from "../../../common/entity/entity_domain_filter";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
-import "../../../components/ha-card";
 import "../../../components/ha-button";
-import "../../../components/ha-md-list-item";
+import "../../../components/ha-card";
 import "../../../components/ha-switch";
 import type { HaSwitch } from "../../../components/ha-switch";
-import "../../../components/ha-textfield";
-import type { HaTextField } from "../../../components/ha-textfield";
+import "../../../components/input/ha-input";
+import type { HaInput } from "../../../components/input/ha-input";
+import "../../../components/item/ha-list-item-switch";
+import "../../../components/item/ha-row-item";
+import type { HaListItemSwitch } from "../../../components/item/ha-list-item-switch";
+import "../../../components/voice-assistant-brand-icon";
 import type { CloudStatusLoggedIn } from "../../../data/cloud";
 import { updateCloudPref } from "../../../data/cloud";
+import { apiContext, statesContext } from "../../../data/context";
 import type { ExposeEntitySettings } from "../../../data/expose";
 import {
   getExposeNewEntities,
   setExposeNewEntities,
 } from "../../../data/expose";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantApi } from "../../../types";
 import { showSaveSuccessToast } from "../../../util/toast-saved-success";
-import "../../../components/voice-assistant-brand-icon";
 
 @customElement("cloud-google-pref")
 export class CloudGooglePref extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public exposedEntities?: Record<
     string,
     ExposeEntitySettings
@@ -36,23 +40,37 @@ export class CloudGooglePref extends LitElement {
 
   @state() private _exposeNew?: boolean;
 
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: CloudGooglePref, states) {
+      if (!this.exposedEntities || !states) {
+        return 0;
+      }
+      return Object.entries(this.exposedEntities).filter(
+        ([entityId, expose]) =>
+          expose["cloud.google_assistant"] && entityId in states
+      ).length;
+    },
+    watch: ["exposedEntities"],
+  })
+  private _exposedEntitiesCount = 0;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
   protected willUpdate() {
     if (!this.hasUpdated) {
-      getExposeNewEntities(this.hass, "cloud.google_assistant").then(
+      getExposeNewEntities(this._api.callWS, "cloud.google_assistant").then(
         (value) => {
           this._exposeNew = value.expose_new;
         }
       );
     }
   }
-
-  private _exposedEntitiesCount = memoizeOne(
-    (exposedEntities: Record<string, ExposeEntitySettings>) =>
-      Object.entries(exposedEntities).filter(
-        ([entityId, expose]) =>
-          expose["cloud.google_assistant"] && entityId in this.hass.states
-      ).length
-  );
 
   protected render() {
     if (!this.cloudStatus) {
@@ -72,14 +90,13 @@ export class CloudGooglePref extends LitElement {
         <h1 class="card-header">
           <voice-assistant-brand-icon
             .voiceAssistantId=${"cloud.google_assistant"}
-            .hass=${this.hass}
           >
           </voice-assistant-brand-icon
-          >${this.hass.localize("ui.panel.config.cloud.account.google.title")}
+          >${this._localize("ui.panel.config.cloud.account.google.title")}
         </h1>
         <div class="header-actions">
           <ha-icon-button
-            .label=${this.hass.localize(
+            .label=${this._localize(
               "ui.panel.config.cloud.account.google.link_learn_how_it_works"
             )}
             .path=${mdiHelpCircleOutline}
@@ -89,174 +106,188 @@ export class CloudGooglePref extends LitElement {
             class="icon-link"
           ></ha-icon-button>
           <ha-switch
+            .accessibleLabel=${this._localize(
+              "ui.panel.config.cloud.account.google.title"
+            )}
             .checked=${google_enabled}
             @change=${this._enabledToggleChanged}
           ></ha-switch>
         </div>
         <div class="card-content">
-          <p>
-            ${this.hass.localize("ui.panel.config.cloud.account.google.info")}
-          </p>
-          ${manualConfig
-            ? html`<ha-alert alert-type="warning">
-                ${this.hass.localize(
-                  "ui.panel.config.cloud.account.google.manual_config"
-                )}
-              </ha-alert>`
-            : nothing}
-          ${!google_enabled
-            ? nothing
-            : html`
-                ${!google_registered
-                  ? html`
-                      <ha-alert
-                        .title=${this.hass.localize(
-                          "ui.panel.config.cloud.account.google.not_configured_title"
-                        )}
-                      >
-                        ${this.hass.localize(
-                          "ui.panel.config.cloud.account.google.not_configured_text"
-                        )}
+          <p>${this._localize("ui.panel.config.cloud.account.google.info")}</p>
+          ${
+            manualConfig
+              ? html`<ha-alert alert-type="warning">
+                  ${this._localize(
+                    "ui.panel.config.cloud.account.google.manual_config"
+                  )}
+                </ha-alert>`
+              : nothing
+          }
+          ${
+            !google_enabled
+              ? nothing
+              : html`
+                  ${
+                    !google_registered
+                      ? html`
+                          <ha-alert
+                            .title=${this._localize(
+                              "ui.panel.config.cloud.account.google.not_configured_title"
+                            )}
+                          >
+                            ${this._localize(
+                              "ui.panel.config.cloud.account.google.not_configured_text"
+                            )}
 
-                        <ul>
-                          <li>
-                            <a
-                              href="https://www.nabucasa.com/config/google_assistant/"
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              ${this.hass.localize(
-                                "ui.panel.config.cloud.account.google.config_documentation"
-                              )}
-                            </a>
-                          </li>
-                        </ul>
-                      </ha-alert>
-                    `
-                  : nothing}
-                <ha-md-list-item>
-                  <span slot="headline"
-                    >${this.hass!.localize(
-                      "ui.panel.config.cloud.account.google.expose_new_entities"
-                    )}</span
-                  >
-                  <span slot="supporting-text"
-                    >${this.hass!.localize(
-                      "ui.panel.config.cloud.account.google.expose_new_entities_info"
-                    )}</span
-                  >
-                  <ha-switch
-                    slot="end"
+                            <ul>
+                              <li>
+                                <a
+                                  href="https://www.nabucasa.com/config/google_assistant/"
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  ${this._localize(
+                                    "ui.panel.config.cloud.account.google.config_documentation"
+                                  )}
+                                </a>
+                              </li>
+                            </ul>
+                          </ha-alert>
+                        `
+                      : nothing
+                  }
+                  <ha-list-item-switch
+                    wrap-headline
+                    wrap-supporting-text
                     .checked=${this._exposeNew}
                     .disabled=${this._exposeNew === undefined}
                     @change=${this._exposeNewToggleChanged}
-                  ></ha-switch>
-                </ha-md-list-item>
-                ${google_registered
-                  ? html`
-                      ${this.cloudStatus.http_use_ssl
-                        ? html`
-                            <ha-alert
-                              alert-type="warning"
-                              .title=${this.hass.localize(
-                                "ui.panel.config.cloud.account.google.http_use_ssl_warning_title"
-                              )}
+                  >
+                    <span slot="headline"
+                      >${this._localize(
+                        "ui.panel.config.cloud.account.google.expose_new_entities"
+                      )}</span
+                    >
+                    <span slot="supporting-text"
+                      >${this._localize(
+                        "ui.panel.config.cloud.account.google.expose_new_entities_info"
+                      )}</span
+                    >
+                  </ha-list-item-switch>
+                  ${
+                    google_registered
+                      ? html`
+                          ${
+                            this.cloudStatus.http_use_ssl
+                              ? html`
+                                  <ha-alert
+                                    alert-type="warning"
+                                    .title=${this._localize(
+                                      "ui.panel.config.cloud.account.google.http_use_ssl_warning_title"
+                                    )}
+                                  >
+                                    ${this._localize(
+                                      "ui.panel.config.cloud.account.google.http_use_ssl_warning_text"
+                                    )}
+                                    <a
+                                      href="https://www.nabucasa.com/config/google_assistant/#local-communication"
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      >${this._localize(
+                                        "ui.panel.config.common.learn_more"
+                                      )}</a
+                                    >
+                                  </ha-alert>
+                                `
+                              : nothing
+                          }
+                          <ha-list-item-switch
+                            wrap-headline
+                            wrap-supporting-text
+                            .checked=${google_report_state}
+                            @change=${this._reportToggleChanged}
+                          >
+                            <span slot="headline"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.google.enable_state_reporting"
+                              )}</span
                             >
-                              ${this.hass.localize(
-                                "ui.panel.config.cloud.account.google.http_use_ssl_warning_text"
-                              )}
-                              <a
-                                href="https://www.nabucasa.com/config/google_assistant/#local-communication"
-                                target="_blank"
-                                rel="noreferrer"
-                                >${this.hass.localize(
-                                  "ui.panel.config.common.learn_more"
-                                )}</a
-                              >
-                            </ha-alert>
-                          `
-                        : nothing}
-                      <ha-md-list-item>
-                        <span slot="headline"
-                          >${this.hass!.localize(
-                            "ui.panel.config.cloud.account.google.enable_state_reporting"
-                          )}</span
-                        >
-                        <span slot="supporting-text"
-                          >${this.hass!.localize(
-                            "ui.panel.config.cloud.account.google.info_state_reporting"
-                          )}</span
-                        >
-                        <ha-switch
-                          slot="end"
-                          .checked=${google_report_state}
-                          @change=${this._reportToggleChanged}
-                        ></ha-switch>
-                      </ha-md-list-item>
+                            <span slot="supporting-text"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.google.info_state_reporting"
+                              )}</span
+                            >
+                          </ha-list-item-switch>
 
-                      <ha-md-list-item>
-                        <span slot="headline"
-                          >${this.hass.localize(
-                            "ui.panel.config.cloud.account.google.security_devices"
-                          )}</span
-                        >
-                        <span slot="supporting-text"
-                          >${this.hass.localize(
-                            "ui.panel.config.cloud.account.google.enter_pin_info"
-                          )}</span
-                        >
-                        <ha-switch slot="end"></ha-switch>
-                      </ha-md-list-item>
+                          <ha-row-item wrap-headline wrap-supporting-text>
+                            <span slot="headline"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.google.security_devices"
+                              )}</span
+                            >
+                            <span slot="supporting-text"
+                              >${this._localize(
+                                "ui.panel.config.cloud.account.google.enter_pin_info"
+                              )}</span
+                            >
+                          </ha-row-item>
 
-                      <ha-textfield
-                        id="google_secure_devices_pin"
-                        .label=${this.hass.localize(
-                          "ui.panel.config.cloud.account.google.devices_pin"
-                        )}
-                        .placeholder=${this.hass.localize(
-                          "ui.panel.config.cloud.account.google.enter_pin_hint"
-                        )}
-                        .value=${google_secure_devices_pin || ""}
-                        @change=${this._pinChanged}
-                      ></ha-textfield>
-                    `
-                  : nothing}
-              `}
+                          <ha-input
+                            id="google_secure_devices_pin"
+                            .label=${this._localize(
+                              "ui.panel.config.cloud.account.google.devices_pin"
+                            )}
+                            .placeholder=${this._localize(
+                              "ui.panel.config.cloud.account.google.enter_pin_hint"
+                            )}
+                            .value=${google_secure_devices_pin || ""}
+                            @change=${this._pinChanged}
+                          ></ha-input>
+                        `
+                      : nothing
+                  }
+                `
+          }
         </div>
-        ${google_enabled
-          ? html`<div class="card-actions">
-              <ha-button
-                appearance="plain"
-                size="small"
-                href="/config/voice-assistants/expose?assistants=cloud.google_assistant&historyBack"
-              >
-                ${manualConfig
-                  ? this.hass!.localize(
-                      "ui.panel.config.cloud.account.google.show_entities"
-                    )
-                  : this.hass.localize(
-                      "ui.panel.config.cloud.account.google.exposed_entities",
-                      {
-                        number: this.exposedEntities
-                          ? this._exposedEntitiesCount(this.exposedEntities)
-                          : 0,
-                      }
-                    )}
-              </ha-button>
-            </div>`
-          : nothing}
+        ${
+          google_enabled
+            ? html`<div class="card-actions">
+                <ha-button
+                  appearance="plain"
+                  size="s"
+                  href="/config/voice-assistants/expose?assistants=cloud.google_assistant&historyBack"
+                >
+                  ${
+                    manualConfig
+                      ? this._localize(
+                          "ui.panel.config.cloud.account.google.show_entities"
+                        )
+                      : this._localize(
+                          "ui.panel.config.cloud.account.google.exposed_entities",
+                          {
+                            number: this._exposedEntitiesCount,
+                          }
+                        )
+                  }
+                </ha-button>
+              </div>`
+            : nothing
+        }
       </ha-card>
     `;
   }
 
-  private async _exposeNewToggleChanged(ev) {
-    const toggle = ev.target as HaSwitch;
+  private async _exposeNewToggleChanged(
+    ev: HASSDomTargetEvent<HaListItemSwitch>
+  ) {
+    const toggle = ev.target;
     if (this._exposeNew === undefined || this._exposeNew === toggle.checked) {
       return;
     }
     try {
       await setExposeNewEntities(
-        this.hass,
+        this._api.callWS,
         "cloud.google_assistant",
         toggle.checked
       );
@@ -268,17 +299,19 @@ export class CloudGooglePref extends LitElement {
   private async _enabledToggleChanged(ev) {
     const toggle = ev.target as HaSwitch;
     try {
-      await updateCloudPref(this.hass, { google_enabled: toggle.checked! });
+      await updateCloudPref(this._api.callWS, {
+        google_enabled: toggle.checked!,
+      });
       fireEvent(this, "ha-refresh-cloud-status");
     } catch (_err: any) {
       toggle.checked = !toggle.checked;
     }
   }
 
-  private async _reportToggleChanged(ev) {
-    const toggle = ev.target as HaSwitch;
+  private async _reportToggleChanged(ev: HASSDomTargetEvent<HaListItemSwitch>) {
+    const toggle = ev.target;
     try {
-      await updateCloudPref(this.hass, {
+      await updateCloudPref(this._api.callWS, {
         google_report_state: toggle.checked!,
       });
       fireEvent(this, "ha-refresh-cloud-status");
@@ -292,17 +325,17 @@ export class CloudGooglePref extends LitElement {
     }
   }
 
-  private async _pinChanged(ev) {
-    const input = ev.target as HaTextField;
+  private async _pinChanged(ev: InputEvent) {
+    const input = ev.target as HaInput;
     try {
-      await updateCloudPref(this.hass, {
+      await updateCloudPref(this._api.callWS, {
         [input.id]: input.value || null,
       });
-      showSaveSuccessToast(this, this.hass);
+      showSaveSuccessToast(this, this._localize);
       fireEvent(this, "ha-refresh-cloud-status");
     } catch (err: any) {
       alert(
-        `${this.hass.localize(
+        `${this._localize(
           "ui.panel.config.cloud.account.google.enter_pin_error"
         )} ${err.message}`
       );
@@ -331,14 +364,12 @@ export class CloudGooglePref extends LitElement {
       direction: var(--direction);
       color: var(--secondary-text-color);
     }
-    ha-md-list-item {
-      --md-list-item-leading-space: 0;
-      --md-list-item-trailing-space: 0;
-      --md-item-overflow: visible;
+    ha-row-item,
+    ha-list-item-switch {
+      --ha-row-item-padding-inline: 0;
     }
-    ha-textfield {
+    ha-input {
       width: 250px;
-      display: block;
       margin-top: 8px;
     }
     .card-actions {

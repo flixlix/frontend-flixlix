@@ -1,10 +1,19 @@
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property } from "lit/decorators";
-import { relativeTime } from "../../../common/datetime/relative_time";
-import { capitalizeFirstLetter } from "../../../common/string/capitalize-first-letter";
+import { customElement, property, state } from "lit/decorators";
 import { STRINGS_SEPARATOR_DOT } from "../../../common/const";
-import "../../../components/ha-md-list";
-import "../../../components/ha-md-list-item";
+import { relativeTime } from "../../../common/datetime/relative_time";
+import { consume } from "../../../common/decorators/consume";
+import { capitalizeFirstLetter } from "../../../common/string/capitalize-first-letter";
+import "../../../components/item/ha-list-item-button";
+import "../../../components/list/ha-list-base";
+import {
+  apiContext,
+  brandsAccessTokenContext,
+  configContext,
+  connectionContext,
+  internationalizationContext,
+  uiContext,
+} from "../../../data/context";
 import { domainToName } from "../../../data/integration";
 import type { StatisticsValidationResult } from "../../../data/recorder";
 import {
@@ -16,24 +25,68 @@ import {
   type RepairsIssue,
 } from "../../../data/repairs";
 import { showConfigFlowDialog } from "../../../dialogs/config-flow/show-dialog-config-flow";
-import type { HomeAssistant } from "../../../types";
+import type {
+  HomeAssistantApi,
+  HomeAssistantConnection,
+  HomeAssistantInternationalization,
+} from "../../../types";
 import { brandsUrl } from "../../../util/brands-url";
-import { fixStatisticsIssue } from "../developer-tools/statistics/fix-statistics";
-import { showRepairsFlowDialog } from "./show-dialog-repair-flow";
-import { showRepairsIssueDialog } from "./show-repair-issue-dialog";
+import { fixStatisticsIssue } from "../tools/statistics/fix-statistics";
 import { showVacuumSegmentMappingDialog } from "../entities/dialogs/show-dialog-vacuum-segment-mapping";
+import { showRepairsFlowDialog } from "../../../dialogs/repairs-flow/show-dialog-repair-flow";
+import { showRepairsIssueDialog } from "./show-repair-issue-dialog";
 
 @customElement("ha-config-repairs")
 class HaConfigRepairs extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public narrow = false;
 
   @property({ attribute: false })
   public repairsIssues?: RepairsIssue[];
 
-  @property({ type: Number })
-  public total?: number;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ auth }) => auth?.data.hassUrl,
+  })
+  private _hassUrl?: string;
+
+  @state()
+  @consume({
+    context: uiContext,
+    subscribe: true,
+    transform: ({ themes }) => themes?.darkMode,
+  })
+  private _darkMode?: boolean;
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
+
+  @consume({ context: connectionContext, subscribe: true })
+  private _connection!: HomeAssistantConnection;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
+
+  private _interval?: number;
+
+  public connectedCallback(): void {
+    super.connectedCallback();
+    window.clearInterval(this._interval);
+    this._interval = window.setInterval(() => this.requestUpdate(), 60000);
+  }
+
+  public disconnectedCallback(): void {
+    super.disconnectedCallback();
+    window.clearInterval(this._interval);
+    this._interval = undefined;
+  }
 
   protected render() {
     if (!this.repairsIssues?.length) {
@@ -43,32 +96,28 @@ class HaConfigRepairs extends LitElement {
     const issues = this.repairsIssues;
 
     return html`
-      <div class="title" role="heading" aria-level="2">
-        ${this.hass.localize("ui.panel.config.repairs.title", {
-          count: this.total || this.repairsIssues.length,
-        })}
-      </div>
-      <ha-md-list>
+      <ha-list-base
+        aria-label=${this._i18n.localize("ui.panel.config.repairs.caption")}
+      >
         ${issues.map((issue) => {
-          const domainName = domainToName(this.hass.localize, issue.domain);
+          const domainName = domainToName(this._i18n.localize, issue.domain);
 
           const createdBy =
             issue.created && domainName
-              ? this.hass.localize("ui.panel.config.repairs.created_at_by", {
+              ? this._i18n.localize("ui.panel.config.repairs.created_at_by", {
                   date: capitalizeFirstLetter(
-                    relativeTime(new Date(issue.created), this.hass.locale)
+                    relativeTime(new Date(issue.created), this._i18n.locale)
                   ),
                   integration: domainName,
                 })
               : "";
 
           return html`
-            <ha-md-list-item
+            <ha-list-item-button
               .hasMeta=${!this.narrow}
               .issue=${issue}
               class=${issue.ignored ? "ignored" : ""}
               @click=${this._openShowMoreDialog}
-              type="button"
             >
               <img
                 slot="start"
@@ -78,51 +127,63 @@ class HaConfigRepairs extends LitElement {
                   {
                     domain: issue.issue_domain || issue.domain,
                     type: "icon",
-                    darkOptimized: this.hass.themes?.darkMode,
+                    darkOptimized: this._darkMode,
                   },
-                  this.hass.auth.data.hassUrl
+                  this._hassUrl
                 )}
                 .title=${domainName}
                 crossorigin="anonymous"
                 referrerpolicy="no-referrer"
               />
               <span slot="headline">
-                ${this.hass.localize(
-                  `component.${issue.domain}.issues.${issue.translation_key || issue.issue_id}.title`,
-                  issue.translation_placeholders || {}
-                ) ||
-                `${issue.domain}: ${issue.translation_key || issue.issue_id}`}
+                ${
+                  this._i18n.localize(
+                    `component.${issue.domain}.issues.${issue.translation_key || issue.issue_id}.title`,
+                    issue.translation_placeholders || {}
+                  ) ||
+                  `${issue.domain}: ${issue.translation_key || issue.issue_id}`
+                }
               </span>
               <span slot="supporting-text">
-                ${issue.severity === "critical" || issue.severity === "error"
-                  ? html`<span class="error"
-                      >${this.hass.localize(
-                        `ui.panel.config.repairs.${issue.severity}`
-                      )}</span
-                    >`
-                  : ""}
-                ${(issue.severity === "critical" ||
-                  issue.severity === "error") &&
-                issue.created
-                  ? STRINGS_SEPARATOR_DOT
-                  : ""}
-                ${createdBy
-                  ? html`<span .title=${createdBy}>${createdBy}</span>`
-                  : nothing}
-                ${issue.ignored
-                  ? ` · ${this.hass.localize(
-                      "ui.panel.config.repairs.dialog.ignored_in_version_short",
-                      { version: issue.dismissed_version }
-                    )}`
-                  : ""}
+                ${
+                  issue.severity === "critical" || issue.severity === "error"
+                    ? html`<span class="error"
+                        >${this._i18n.localize(
+                          `ui.panel.config.repairs.${issue.severity}`
+                        )}</span
+                      >`
+                    : nothing
+                }
+                ${
+                  (issue.severity === "critical" ||
+                    issue.severity === "error") &&
+                  issue.created
+                    ? STRINGS_SEPARATOR_DOT
+                    : nothing
+                }
+                ${
+                  createdBy
+                    ? html`<span .title=${createdBy}>${createdBy}</span>`
+                    : nothing
+                }
+                ${
+                  issue.ignored
+                    ? ` · ${this._i18n.localize(
+                        "ui.panel.config.repairs.dialog.ignored_in_version_short",
+                        { version: issue.dismissed_version }
+                      )}`
+                    : nothing
+                }
               </span>
-              ${!this.narrow
-                ? html`<ha-icon-next slot="end"></ha-icon-next>`
-                : ""}
-            </ha-md-list-item>
+              ${
+                !this.narrow
+                  ? html`<ha-icon-next slot="end"></ha-icon-next>`
+                  : nothing
+              }
+            </ha-list-item-button>
           `;
         })}
-      </ha-md-list>
+      </ha-list-base>
     `;
   }
 
@@ -135,11 +196,11 @@ class HaConfigRepairs extends LitElement {
       issue.translation_key === "config_entry_reauth"
     ) {
       const data = await fetchRepairsIssueData(
-        this.hass.connection,
+        this._connection.connection,
         issue.domain,
         issue.issue_id
       );
-      if ("flow_id" in data.issue_data) {
+      if (data.issue_data && "flow_id" in data.issue_data) {
         showConfigFlowDialog(this, {
           continueFlowId: data.issue_data.flow_id as string,
         });
@@ -149,11 +210,12 @@ class HaConfigRepairs extends LitElement {
       issue.translation_key === "segments_changed"
     ) {
       const data = await fetchRepairsIssueData(
-        this.hass.connection,
+        this._connection.connection,
         issue.domain,
         issue.issue_id
       );
       if (
+        data.issue_data &&
         "entity_id" in data.issue_data &&
         typeof data.issue_data.entity_id === "string"
       ) {
@@ -166,19 +228,19 @@ class HaConfigRepairs extends LitElement {
       issue.translation_key &&
       STATISTIC_TYPES.includes(issue.translation_key as any)
     ) {
-      this.hass.loadFragmentTranslation("developer-tools");
+      this._i18n.loadFragmentTranslation("config");
       const data = await fetchRepairsIssueData(
-        this.hass.connection,
+        this._connection.connection,
         issue.domain,
         issue.issue_id
       );
-      if ("issue_type" in data.issue_data) {
+      if (data.issue_data && "issue_type" in data.issue_data) {
         await fixStatisticsIssue(this, {
           type: data.issue_data
             .issue_type as StatisticsValidationResult["type"],
           data: data.issue_data as any,
         });
-        updateStatisticsIssues(this.hass);
+        updateStatisticsIssues(this._api.callWS);
       }
     } else {
       showRepairsIssueDialog(this, {
@@ -188,14 +250,6 @@ class HaConfigRepairs extends LitElement {
   }
 
   static styles = css`
-    :host {
-      --mdc-list-vertical-padding: 0;
-    }
-    .title {
-      font-size: var(--ha-font-size-l);
-      padding: 16px;
-      padding-bottom: 0;
-    }
     .ignored {
       opacity: var(--light-secondary-opacity);
     }
@@ -215,11 +269,14 @@ class HaConfigRepairs extends LitElement {
       outline: none;
       text-decoration: underline;
     }
-    ha-md-list-item img[slot="start"] {
+    ha-list-item-button img[slot="start"] {
       width: 40px;
       height: 40px;
     }
-    ha-md-list-item span[slot="supporting-text"] {
+    ha-list-item-button ha-icon-next[slot="end"] {
+      color: var(--secondary-text-color);
+    }
+    ha-list-item-button span[slot="supporting-text"] {
       white-space: nowrap;
     }
     .error {

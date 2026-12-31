@@ -1,10 +1,10 @@
-import type { DurationFormatConstructor } from "@formatjs/intl-durationformat/src/types";
+import type { DurationFormat as FormatJSDurationFormat } from "@formatjs/intl-durationformat";
 import type {
   Auth,
   Connection,
   HassConfig,
-  HassEntities,
-  HassEntity,
+  HassEntityStates,
+  HassEntityState,
   HassServices,
   HassServiceTarget,
   MessageBase,
@@ -36,22 +36,21 @@ declare global {
   var __BUILD__: "modern" | "legacy";
   var __VERSION__: string;
   var __STATIC_PATH__: string;
+  var __MAPLIBRE_WORKER_URL__: string;
   var __BACKWARDS_COMPAT__: boolean;
   var __HASS_URL__: string;
+  // Read by intl-polyfill before a polyfill replaces Intl.DateTimeFormat
+  var __haNativeTimeZone: string | undefined;
+  // Shared by every legacy entry bundle so the Intl polyfills load once
+  var __haIntlPolyfill: Promise<void> | undefined;
+  // Handshake between the app entry and the extra modules in index.html
+  var __haScopedRegistryReady: boolean | undefined;
+  var __haLoadExtraModules: (() => void) | undefined;
   /* eslint-enable @typescript-eslint/naming-convention */
 
   interface Window {
     // Custom panel entry point url
     customPanelJS: string;
-    ShadyCSS: {
-      nativeCss: boolean;
-      nativeShadow: boolean;
-      prepareTemplate(templateElement, elementName, elementExtension);
-      styleElement(element);
-      styleSubtree(element, overrideProperties);
-      styleDocument(overrideProperties);
-      getComputedStyleValue(element, propertyName);
-    };
   }
 
   // for fire event
@@ -77,7 +76,7 @@ declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Intl {
     // eslint-disable-next-line @typescript-eslint/naming-convention
-    const DurationFormat: DurationFormatConstructor;
+    const DurationFormat: typeof FormatJSDurationFormat;
   }
 }
 
@@ -154,10 +153,7 @@ export interface CalendarViewChanged {
 }
 
 export type FullCalendarView =
-  | "dayGridMonth"
-  | "dayGridWeek"
-  | "dayGridDay"
-  | "listWeek";
+  "dayGridMonth" | "dayGridWeek" | "dayGridDay" | "listWeek";
 
 export const THEME_MODES = ["auto", "light", "dark"] as const;
 export type ThemeMode = (typeof THEME_MODES)[number];
@@ -225,21 +221,14 @@ export interface ServiceCallRequest {
   target?: HassServiceTarget;
 }
 
-export interface HomeAssistant {
-  auth: Auth & { external?: ExternalMessaging };
-  connection: Connection;
-  connected: boolean;
-  states: HassEntities;
+export interface HomeAssistantRegistries {
   entities: Record<string, EntityRegistryDisplayEntry>;
   devices: Record<string, DeviceRegistryEntry>;
   areas: Record<string, AreaRegistryEntry>;
   floors: Record<string, FloorRegistryEntry>;
-  services: HassServices;
-  config: HassConfig;
-  themes: Themes;
-  selectedTheme: ThemeSettings | null;
-  panels: Panels;
-  panelUrl: string;
+}
+
+export interface HomeAssistantInternationalization {
   // i18n
   // current effective language in that order:
   //   - backend saved user selected language
@@ -250,20 +239,19 @@ export interface HomeAssistant {
   // local stored language, keep that name for backward compatibility
   selectedLanguage: string | null;
   locale: FrontendLocaleData;
-  resources: Resources;
   localize: LocalizeFunc;
   translationMetadata: TranslationMetadata;
-  suspendWhenHidden: boolean;
-  enableShortcuts: boolean;
-  vibrate: boolean;
-  debugConnection: boolean;
-  kioskMode: boolean;
-  dockedSidebar: "docked" | "always_hidden" | "auto";
-  moreInfoEntityId: string | null;
-  user?: CurrentUser;
-  userData?: CoreFrontendUserData;
-  systemData?: CoreFrontendSystemData;
-  hassUrl(path?): string;
+  loadBackendTranslation(
+    category: Parameters<typeof getHassTranslations>[2],
+    integrations?: Parameters<typeof getHassTranslations>[3],
+    configFlow?: Parameters<typeof getHassTranslations>[4]
+  ): Promise<LocalizeFunc>;
+  loadFragmentTranslation(fragment: string): Promise<LocalizeFunc | undefined>;
+}
+
+export type CallWS = <T>(msg: MessageBase) => Promise<T>;
+
+export interface HomeAssistantApi {
   callService<T = any>(
     domain: ServiceCallRequest["domain"],
     service: ServiceCallRequest["service"],
@@ -278,7 +266,7 @@ export interface HomeAssistant {
     parameters?: Record<string, any>,
     headers?: Record<string, string>
   ): Promise<T>;
-  callApiRaw( // introduced in 2024.11
+  callApiRaw(
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     parameters?: Record<string, any>,
@@ -287,31 +275,80 @@ export interface HomeAssistant {
   ): Promise<Response>;
   fetchWithAuth(path: string, init?: Record<string, any>): Promise<Response>;
   sendWS(msg: MessageBase): void;
-  callWS<T>(msg: MessageBase): Promise<T>;
-  loadBackendTranslation(
-    category: Parameters<typeof getHassTranslations>[2],
-    integrations?: Parameters<typeof getHassTranslations>[3],
-    configFlow?: Parameters<typeof getHassTranslations>[4]
-  ): Promise<LocalizeFunc>;
-  loadFragmentTranslation(fragment: string): Promise<LocalizeFunc | undefined>;
-  formatEntityState(stateObj: HassEntity, state?: string): string;
-  formatEntityStateToParts(stateObj: HassEntity, state?: string): ValuePart[];
+  callWS: CallWS;
+}
+
+export interface HomeAssistantFormatters {
+  formatEntityState(stateObj: HassEntityState, state?: string): string;
+  formatEntityStateToParts(
+    stateObj: HassEntityState,
+    state?: string
+  ): ValuePart[];
   formatEntityAttributeValue(
-    stateObj: HassEntity,
+    stateObj: HassEntityState,
     attribute: string,
     value?: any
   ): string;
   formatEntityAttributeValueToParts(
-    stateObj: HassEntity,
+    stateObj: HassEntityState,
     attribute: string,
     value?: any
   ): ValuePart[];
-  formatEntityAttributeName(stateObj: HassEntity, attribute: string): string;
-  formatEntityName(
-    stateObj: HassEntity,
-    type: EntityNameItem | EntityNameItem[],
-    separator?: EntityNameOptions
+  formatEntityAttributeName(
+    stateObj: HassEntityState,
+    attribute: string
   ): string;
+  formatEntityName(
+    stateObj: HassEntityState,
+    name?: string | EntityNameItem | EntityNameItem[],
+    options?: EntityNameOptions
+  ): string;
+}
+
+export interface HomeAssistantConnection {
+  connection: Connection;
+  connected: boolean;
+  debugConnection: boolean;
+  hassUrl(path?): string;
+}
+
+export interface HomeAssistantUI {
+  themes: Themes;
+  selectedTheme: ThemeSettings | null;
+  panels: Panels;
+  panelUrl: string;
+  dockedSidebar: "docked" | "always_hidden" | "auto";
+  kioskMode: boolean;
+  enableShortcuts: boolean;
+  vibrate: boolean;
+  suspendWhenHidden: boolean;
+}
+
+export type LogFileDisabledReason = "environment";
+
+export interface HassLoggingConfig {
+  log_file_disabled_reason: LogFileDisabledReason | null;
+}
+
+export interface HomeAssistantConfig {
+  auth: Auth & { external?: ExternalMessaging };
+  config: HassConfig & { logging?: HassLoggingConfig };
+  user?: CurrentUser;
+  userData?: CoreFrontendUserData;
+  systemData?: CoreFrontendSystemData;
+}
+
+export interface HomeAssistant
+  extends
+    HomeAssistantRegistries,
+    HomeAssistantInternationalization,
+    HomeAssistantApi,
+    HomeAssistantFormatters,
+    HomeAssistantConnection,
+    HomeAssistantUI,
+    HomeAssistantConfig {
+  states: HassEntityStates;
+  services: HassServices;
 }
 
 export interface Route {

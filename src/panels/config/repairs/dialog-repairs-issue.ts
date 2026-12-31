@@ -1,25 +1,36 @@
 import { mdiOpenInNew } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
 import { isNavigationClick } from "../../../common/dom/is-navigation-click";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import {
+  isHomeAssistantUrl,
+  sanitizeLinkUrl,
+} from "../../../common/url/sanitize-http-url";
 import "../../../components/ha-alert";
-import "../../../components/ha-dialog";
 import "../../../components/ha-button";
-import "../../../components/ha-svg-icon";
+import "../../../components/ha-dialog";
 import "../../../components/ha-dialog-footer";
-import "./dialog-repairs-issue-subtitle";
 import "../../../components/ha-markdown";
+import "../../../components/ha-svg-icon";
+import { apiContext } from "../../../data/context";
 import type { RepairsIssue } from "../../../data/repairs";
 import { ignoreRepairsIssue } from "../../../data/repairs";
+import "../../../dialogs/repairs-flow/dialog-repairs-issue-subtitle";
 import { haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type { HomeAssistantApi } from "../../../types";
 import type { RepairsIssueDialogParams } from "./show-repair-issue-dialog";
 
 @customElement("dialog-repairs-issue")
 class DialogRepairsIssue extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _issue?: RepairsIssue;
 
@@ -52,62 +63,73 @@ class DialogRepairsIssue extends LitElement {
       return nothing;
     }
 
-    const learnMoreUrlIsHomeAssistant =
-      this._issue.learn_more_url?.startsWith("homeassistant://") || false;
+    const learnMoreUrlIsHomeAssistant = isHomeAssistantUrl(
+      this._issue.learn_more_url
+    );
+    const learnMoreUrl = sanitizeLinkUrl(this._issue.learn_more_url);
 
-    const dialogTitle =
-      this.hass.localize(
-        `component.${this._issue.domain}.issues.${this._issue.translation_key || this._issue.issue_id}.title`,
-        this._issue.translation_placeholders || {}
-      ) || this.hass!.localize("ui.panel.config.repairs.dialog.title");
+    const issueTitle = this._localize(
+      `component.${this._issue.domain}.issues.${this._issue.translation_key || this._issue.issue_id}.title`,
+      this._issue.translation_placeholders || {}
+    );
+
+    const shortIssueTitle = this._localize(
+      `component.${this._issue.domain}.issues.${this._issue.translation_key || this._issue.issue_id}.short_title`,
+      this._issue.translation_placeholders || {}
+    );
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${dialogTitle}
+        header-title=${shortIssueTitle || this._localize("ui.panel.config.repairs.dialog.title")}
         aria-describedby="dialog-repairs-issue-description"
         @closed=${this._dialogClosed}
       >
         <dialog-repairs-issue-subtitle
           slot="headerSubtitle"
-          .hass=${this.hass}
           .issue=${this._issue}
         ></dialog-repairs-issue-subtitle>
         <div class="dialog-content">
-          ${this._issue.breaks_in_ha_version
-            ? html`
-                <ha-alert alert-type="warning">
-                  ${this.hass.localize(
-                    "ui.panel.config.repairs.dialog.breaks_in_version",
-                    { version: this._issue.breaks_in_ha_version }
-                  )}
-                </ha-alert>
-              `
-            : ""}
+          ${!shortIssueTitle ? html`<h2 class="issue-title">${issueTitle}</h2>` : nothing}
+          ${
+            this._issue.breaks_in_ha_version
+              ? html`
+                  <ha-alert alert-type="warning">
+                    ${this._localize(
+                      "ui.panel.config.repairs.dialog.breaks_in_version",
+                      { version: this._issue.breaks_in_ha_version }
+                    )}
+                  </ha-alert>
+                `
+              : ""
+          }
           <ha-markdown
             id="dialog-repairs-issue-description"
             allow-svg
             breaks
             @click=${this._clickHandler}
-            .content=${this.hass.localize(
-              `component.${this._issue.domain}.issues.${
-                this._issue.translation_key || this._issue.issue_id
-              }.description`,
-              this._issue.translation_placeholders
-            ) ||
-            `${this._issue.domain}: ${this._issue.translation_key || this._issue.issue_id}`}
+            .content=${
+              this._localize(
+                `component.${this._issue.domain}.issues.${
+                  this._issue.translation_key || this._issue.issue_id
+                }.description`,
+                this._issue.translation_placeholders ?? undefined
+              ) ||
+              `${this._issue.domain}: ${this._issue.translation_key || this._issue.issue_id}`
+            }
           ></ha-markdown>
-          ${this._issue.dismissed_version
-            ? html`
-                <br /><span class="dismissed">
-                  ${this.hass.localize(
-                    "ui.panel.config.repairs.dialog.ignored_in_version",
-                    { version: this._issue.dismissed_version }
-                  )}</span
-                >
-              `
-            : ""}
+          ${
+            this._issue.dismissed_version
+              ? html`
+                  <br /><span class="dismissed">
+                    ${this._localize(
+                      "ui.panel.config.repairs.dialog.ignored_in_version",
+                      { version: this._issue.dismissed_version }
+                    )}</span
+                  >
+                `
+              : ""
+          }
         </div>
         <ha-dialog-footer slot="footer">
           <ha-button
@@ -115,39 +137,45 @@ class DialogRepairsIssue extends LitElement {
             appearance="plain"
             @click=${this._ignoreIssue}
           >
-            ${this._issue!.ignored
-              ? this.hass!.localize("ui.panel.config.repairs.dialog.unignore")
-              : this.hass!.localize("ui.panel.config.repairs.dialog.ignore")}
+            ${
+              this._issue!.ignored
+                ? this._localize("ui.panel.config.repairs.dialog.unignore")
+                : this._localize("ui.panel.config.repairs.dialog.ignore")
+            }
           </ha-button>
-          ${this._issue.learn_more_url
-            ? html`
-                <ha-button
-                  slot="primaryAction"
-                  appearance="filled"
-                  rel="noopener noreferrer"
-                  href=${learnMoreUrlIsHomeAssistant
-                    ? this._issue.learn_more_url.replace(
-                        "homeassistant://",
-                        "/"
-                      )
-                    : this._issue.learn_more_url}
-                  .target=${learnMoreUrlIsHomeAssistant ? "" : "_blank"}
-                  @click=${learnMoreUrlIsHomeAssistant
-                    ? this.closeDialog
-                    : undefined}
-                >
-                  ${this.hass!.localize("ui.panel.config.repairs.dialog.learn")}
-                  <ha-svg-icon slot="end" .path=${mdiOpenInNew}></ha-svg-icon>
-                </ha-button>
-              `
-            : ""}
+          ${
+            learnMoreUrl
+              ? html`
+                  <ha-button
+                    slot="primaryAction"
+                    appearance="filled"
+                    rel="noopener noreferrer"
+                    href=${learnMoreUrl}
+                    .target=${learnMoreUrlIsHomeAssistant ? "" : "_blank"}
+                    @click=${
+                      learnMoreUrlIsHomeAssistant ? this.closeDialog : undefined
+                    }
+                  >
+                    ${this._localize("ui.panel.config.repairs.dialog.learn")}
+                    ${
+                      learnMoreUrlIsHomeAssistant
+                        ? nothing
+                        : html`<ha-svg-icon
+                            slot="end"
+                            .path=${mdiOpenInNew}
+                          ></ha-svg-icon>`
+                    }
+                  </ha-button>
+                `
+              : ""
+          }
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
   private _ignoreIssue() {
-    ignoreRepairsIssue(this.hass, this._issue!, !this._issue!.ignored);
+    ignoreRepairsIssue(this._api.callWS, this._issue!, !this._issue!.ignored);
     this.closeDialog();
   }
 
@@ -162,6 +190,13 @@ class DialogRepairsIssue extends LitElement {
     css`
       .dialog-content {
         padding-top: 0;
+      }
+      .issue-title {
+        margin: 0 0 var(--ha-space-4);
+        font-size: var(--ha-font-size-xl);
+        font-weight: var(--ha-font-weight-medium);
+        line-height: var(--ha-line-height-condensed);
+        overflow-wrap: anywhere;
       }
       ha-alert {
         margin-bottom: var(--ha-space-4);

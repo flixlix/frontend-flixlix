@@ -1,19 +1,24 @@
 import { mdiPencil } from "@mdi/js";
 import type { CSSResultGroup } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consume } from "../../../common/decorators/consume";
+import { consumeLocalize } from "../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../common/dom/fire_event";
+import type { LocalizeFunc } from "../../../common/translations/localize";
 import "../../../components/ha-alert";
 import "../../../components/ha-button";
+import "../../../components/ha-dialog";
 import "../../../components/ha-dialog-footer";
 import "../../../components/ha-icon-button";
 import "../../../components/ha-label";
-import "../../../components/ha-md-list-item";
 import "../../../components/ha-svg-icon";
-import "../../../components/ha-switch";
-import "../../../components/ha-textfield";
-import "../../../components/ha-dialog";
+import "../../../components/input/ha-input";
+import type { HaInput } from "../../../components/input/ha-input";
+import "../../../components/item/ha-list-item-switch";
+import "../../../components/item/ha-row-item";
 import { adminChangeUsername } from "../../../data/auth";
+import { apiContext, configContext } from "../../../data/context";
 import {
   computeUserBadges,
   SYSTEM_GROUP_ID_ADMIN,
@@ -23,14 +28,35 @@ import {
   showAlertDialog,
   showPromptDialog,
 } from "../../../dialogs/generic/show-dialog-box";
+import { DirtyStateProviderMixin } from "../../../mixins/dirty-state-provider-mixin";
 import { haStyleDialog } from "../../../resources/styles";
-import type { HomeAssistant } from "../../../types";
+import type { CurrentUser, HomeAssistantApi } from "../../../types";
 import { showAdminChangePasswordDialog } from "./show-dialog-admin-change-password";
 import type { UserDetailDialogParams } from "./show-dialog-user-detail";
 
+interface UserDetailFormState {
+  name: string;
+  isAdmin?: boolean;
+  localOnly?: boolean;
+  isActive?: boolean;
+}
+
 @customElement("dialog-user-detail")
-class DialogUserDetail extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+class DialogUserDetail extends DirtyStateProviderMixin<UserDetailFormState>()(
+  LitElement
+) {
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.user,
+  })
+  private _currentUser?: CurrentUser;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _name!: string;
 
@@ -56,6 +82,15 @@ class DialogUserDetail extends LitElement {
     this._localOnly = params.entry.local_only;
     this._isActive = params.entry.is_active;
     this._open = true;
+    this._initDirtyTracking(
+      { type: "shallow" },
+      {
+        name: this._name,
+        isAdmin: this._isAdmin,
+        localOnly: this._localOnly,
+        isActive: this._isActive,
+      }
+    );
     await this.updateComplete;
   }
 
@@ -64,12 +99,11 @@ class DialogUserDetail extends LitElement {
       return nothing;
     }
     const user = this._params.entry;
-    const badges = computeUserBadges(this.hass, user, true);
+    const badges = computeUserBadges(this._localize, user, true);
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        prevent-scrim-close
+        .preventScrimClose=${this.isDirtyState}
         header-title=${user.name}
         @closed=${this._dialogClosed}
       >
@@ -80,8 +114,7 @@ class DialogUserDetail extends LitElement {
               : nothing
           }
           <div class="secondary">
-            ${this.hass.localize("ui.panel.config.users.editor.id")}:
-            ${user.id}<br />
+            ${this._localize("ui.panel.config.users.editor.id")}: ${user.id}<br />
           </div>
           ${
             badges.length === 0
@@ -103,125 +136,118 @@ class DialogUserDetail extends LitElement {
             ${
               !user.system_generated
                 ? html`
-                    <ha-textfield
+                    <ha-input
                       autofocus
                       .value=${this._name}
                       @input=${this._nameChanged}
-                      .label=${this.hass!.localize(
+                      .label=${this._localize(
                         "ui.panel.config.users.editor.name"
                       )}
-                    ></ha-textfield>
-                    <ha-md-list-item>
+                    ></ha-input>
+                    <ha-row-item>
                       <span slot="headline"
-                        >${this.hass.localize(
+                        >${this._localize(
                           "ui.panel.config.users.editor.username"
                         )}</span
                       >
                       <span slot="supporting-text">${user.username}</span>
-                      ${this.hass.user?.is_owner
-                        ? html`
-                            <ha-icon-button
-                              slot="end"
-                              .path=${mdiPencil}
-                              @click=${this._changeUsername}
-                              .label=${this.hass.localize(
-                                "ui.panel.config.users.editor.change_username"
-                              )}
-                            >
-                            </ha-icon-button>
-                          `
-                        : nothing}
-                    </ha-md-list-item>
+                      ${
+                        this._currentUser?.is_owner
+                          ? html`
+                              <ha-icon-button
+                                slot="end"
+                                .path=${mdiPencil}
+                                @click=${this._changeUsername}
+                                .label=${this._localize(
+                                  "ui.panel.config.users.editor.change_username"
+                                )}
+                              >
+                              </ha-icon-button>
+                            `
+                          : nothing
+                      }
+                    </ha-row-item>
                   `
                 : nothing
             }
             ${
-              !user.system_generated && this.hass.user?.is_owner
+              !user.system_generated && this._currentUser?.is_owner
                 ? html`
-                    <ha-md-list-item>
+                    <ha-row-item>
                       <span slot="headline"
-                        >${this.hass.localize(
+                        >${this._localize(
                           "ui.panel.config.users.editor.password"
                         )}</span
                       >
                       <span slot="supporting-text">************</span>
-                      ${this.hass.user?.is_owner
-                        ? html`
-                            <ha-icon-button
-                              slot="end"
-                              .path=${mdiPencil}
-                              @click=${this._changePassword}
-                              .label=${this.hass.localize(
-                                "ui.panel.config.users.editor.change_password"
-                              )}
-                            >
-                            </ha-icon-button>
-                          `
-                        : nothing}
-                    </ha-md-list-item>
+                      ${
+                        this._currentUser?.is_owner
+                          ? html`
+                              <ha-icon-button
+                                slot="end"
+                                .path=${mdiPencil}
+                                @click=${this._changePassword}
+                                .label=${this._localize(
+                                  "ui.panel.config.users.editor.change_password"
+                                )}
+                              >
+                              </ha-icon-button>
+                            `
+                          : nothing
+                      }
+                    </ha-row-item>
                   `
                 : nothing
             }
-              <ha-md-list-item>
-                <span slot="headline"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.active"
-                  )}</span
-                >
-                <span slot="supporting-text"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.active_description"
-                  )}</span
-                >
-                <ha-switch
-                  slot="end"
-                  .disabled=${user.system_generated || user.is_owner}
-                  .checked=${this._isActive}
-                  @change=${this._activeChanged}
-                ></ha-switch>
-              </ha-md-list-item>
-              <ha-md-list-item>
-                <span slot="headline"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.local_access_only"
-                  )}</span
-                >
-                <span slot="supporting-text"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.local_access_only_description"
-                  )}</span
-                >
-                <ha-switch
-                  slot="end"
-                  .disabled=${user.system_generated}
-                  .checked=${this._localOnly}
-                  @change=${this._localOnlyChanged}
-                ></ha-switch>
-              </ha-md-list-item>
-              <ha-md-list-item>
-                <span slot="headline"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.admin"
-                  )}</span
-                >
-                <span slot="supporting-text"
-                  >${this.hass.localize(
-                    "ui.panel.config.users.editor.admin_description"
-                  )}</span
-                >
-                <ha-switch
-                  slot="end"
-                  .disabled=${user.system_generated || user.is_owner}
-                  .checked=${this._isAdmin}
-                  @change=${this._adminChanged}
-                ></ha-switch>
-                </ha-switch>
-              </ha-md-list-item>
+            <ha-list-item-switch
+              .disabled=${user.system_generated || user.is_owner}
+              .checked=${this._isActive}
+              @change=${this._activeChanged}
+            >
+              <span slot="headline"
+                >${this._localize("ui.panel.config.users.editor.active")}</span
+              >
+              <span slot="supporting-text"
+                >${this._localize(
+                  "ui.panel.config.users.editor.active_description"
+                )}</span
+              >
+            </ha-list-item-switch>
+            <ha-list-item-switch
+              .disabled=${user.system_generated}
+              .checked=${this._localOnly}
+              @change=${this._localOnlyChanged}
+            >
+              <span slot="headline"
+                >${this._localize(
+                  "ui.panel.config.users.editor.local_access_only"
+                )}</span
+              >
+              <span slot="supporting-text"
+                >${this._localize(
+                  "ui.panel.config.users.editor.local_access_only_description"
+                )}</span
+              >
+            </ha-list-item-switch>
+            <ha-list-item-switch
+              .disabled=${user.system_generated || user.is_owner}
+              .checked=${this._isAdmin}
+              @change=${this._adminChanged}
+            >
+              <span slot="headline"
+                >${this._localize("ui.panel.config.users.editor.admin")}</span
+              >
+              <span slot="supporting-text"
+                >${this._localize(
+                  "ui.panel.config.users.editor.admin_description"
+                )}</span
+              >
+            </ha-list-item-switch>
             ${
               !this._isAdmin && !user.system_generated
                 ? html`
                     <ha-alert alert-type="info">
-                      ${this.hass.localize(
+                      ${this._localize(
                         "ui.panel.config.users.users_privileges_note"
                       )}
                     </ha-alert>
@@ -233,7 +259,7 @@ class DialogUserDetail extends LitElement {
             user.system_generated
               ? html`
                   <ha-alert alert-type="info">
-                    ${this.hass.localize(
+                    ${this._localize(
                       "ui.panel.config.users.editor.system_generated_read_only_users"
                     )}
                   </ha-alert>
@@ -248,41 +274,57 @@ class DialogUserDetail extends LitElement {
             variant="danger"
             appearance="plain"
             @click=${this._deleteEntry}
-              .disabled=${
-                this._submitting || user.system_generated || user.is_owner
-              }
+            .disabled=${
+              this._submitting || user.system_generated || user.is_owner
+            }
           >
-            ${this.hass!.localize("ui.panel.config.users.editor.delete_user")}
+            ${this._localize("ui.panel.config.users.editor.delete_user")}
           </ha-button>
           <ha-button
             slot="primaryAction"
             @click=${this._updateEntry}
-              .disabled=${
-                !this._name || this._submitting || user.system_generated
-              }
+            .disabled=${
+              !this._name ||
+              this._submitting ||
+              user.system_generated ||
+              !this.isDirtyState
+            }
           >
-            ${this.hass!.localize("ui.common.save")}
+            ${this._localize("ui.common.save")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>
     `;
   }
 
-  private _nameChanged(ev) {
+  private _nameChanged(ev: InputEvent) {
     this._error = undefined;
-    this._name = ev.target.value;
+    this._name = (ev.target as HaInput).value ?? "";
+    this._publishDirtyState();
   }
 
   private _adminChanged(ev): void {
     this._isAdmin = ev.target.checked;
+    this._publishDirtyState();
   }
 
   private _localOnlyChanged(ev): void {
     this._localOnly = ev.target.checked;
+    this._publishDirtyState();
   }
 
   private _activeChanged(ev): void {
     this._isActive = ev.target.checked;
+    this._publishDirtyState();
+  }
+
+  private _publishDirtyState(): void {
+    this._updateDirtyState({
+      name: this._name,
+      isAdmin: this._isAdmin,
+      localOnly: this._localOnly,
+      isActive: this._isActive,
+    });
   }
 
   private async _updateEntry() {
@@ -296,6 +338,7 @@ class DialogUserDetail extends LitElement {
         ],
         local_only: this._localOnly,
       });
+      this._markDirtyStateClean();
       this._close();
     } catch (err: any) {
       this._error = err?.message || "Unknown error";
@@ -308,6 +351,7 @@ class DialogUserDetail extends LitElement {
     this._submitting = true;
     try {
       if (await this._params!.removeEntry()) {
+        this._markDirtyStateClean();
         this._close();
       }
     } finally {
@@ -326,21 +370,19 @@ class DialogUserDetail extends LitElement {
       return;
     }
     const newUsername = await showPromptDialog(this, {
-      inputLabel: this.hass.localize(
+      inputLabel: this._localize(
         "ui.panel.config.users.change_username.new_username"
       ),
-      confirmText: this.hass.localize(
+      confirmText: this._localize(
         "ui.panel.config.users.change_username.change"
       ),
-      title: this.hass.localize(
-        "ui.panel.config.users.change_username.caption"
-      ),
+      title: this._localize("ui.panel.config.users.change_username.caption"),
       defaultValue: this._params!.entry.username!,
     });
     if (newUsername) {
       try {
         await adminChangeUsername(
-          this.hass,
+          this._api.callWS,
           this._params!.entry.id,
           newUsername
         );
@@ -350,15 +392,13 @@ class DialogUserDetail extends LitElement {
         };
         this._params.replaceEntry(this._params.entry);
         showAlertDialog(this, {
-          text: this.hass.localize(
+          text: this._localize(
             "ui.panel.config.users.change_username.username_changed"
           ),
         });
       } catch (err: any) {
         showAlertDialog(this, {
-          title: this.hass.localize(
-            "ui.panel.config.users.change_username.failed"
-          ),
+          title: this._localize("ui.panel.config.users.change_username.failed"),
           text: err.message,
         });
       }
@@ -398,13 +438,9 @@ class DialogUserDetail extends LitElement {
         .secondary {
           color: var(--secondary-text-color);
         }
-        ha-textfield {
-          display: block;
-        }
-        ha-md-list-item {
-          --md-list-item-leading-space: 0;
-          --md-list-item-trailing-space: 0;
-          --md-item-overflow: visible;
+        ha-row-item,
+        ha-list-item-switch {
+          --ha-row-item-padding-inline: 0;
         }
         .badge-container {
           margin-top: 4px;

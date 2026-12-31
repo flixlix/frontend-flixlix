@@ -3,8 +3,10 @@ import {
   mdiAirFilter,
   mdiAlert,
   mdiAppleSafari,
+  mdiBattery,
   mdiBell,
   mdiBookmark,
+  mdiBrightness6,
   mdiBullhorn,
   mdiButtonPointer,
   mdiCalendar,
@@ -16,13 +18,18 @@ import {
   mdiCog,
   mdiCommentAlert,
   mdiCounter,
+  mdiDoorOpen,
   mdiEye,
+  mdiFlash,
   mdiFlower,
   mdiFormatListBulleted,
   mdiFormTextbox,
   mdiForumOutline,
+  mdiGarageOpen,
+  mdiGate,
   mdiGoogleAssistant,
   mdiGoogleCirclesCommunities,
+  mdiHomeAccount,
   mdiHomeAutomation,
   mdiImage,
   mdiImageFilterFrames,
@@ -30,7 +37,9 @@ import {
   mdiLightbulb,
   mdiMapMarkerRadius,
   mdiMicrophoneMessage,
+  mdiMotionSensor,
   mdiPalette,
+  mdiRadioTower,
   mdiRayVertex,
   mdiRemote,
   mdiRobot,
@@ -40,13 +49,17 @@ import {
   mdiScriptText,
   mdiSpeakerMessage,
   mdiStarFourPoints,
+  mdiThermometer,
   mdiThermostat,
   mdiTimerOutline,
   mdiToggleSwitch,
+  mdiWater,
+  mdiWaterPercent,
   mdiWeatherPartlyCloudy,
   mdiWhiteBalanceSunny,
+  mdiWindowClosed,
 } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { Connection, HassEntityState } from "home-assistant-js-websocket";
 import { isComponentLoaded } from "../common/config/is_component_loaded";
 import { atLeastVersion } from "../common/config/version";
 import { computeDomain } from "../common/entity/compute_domain";
@@ -60,7 +73,9 @@ import type {
 } from "./entity/entity_registry";
 
 import { mdiHomeAssistant } from "../resources/home-assistant-logo-svg";
+import { callWS } from "../util/websocket";
 import { getConditionDomain, getConditionObjectId } from "./condition";
+import { computeGroupMemberEntries } from "./group";
 import { getTriggerDomain, getTriggerObjectId } from "./trigger";
 
 /** Icon to use when no icon specified for service. */
@@ -75,6 +90,7 @@ export const FALLBACK_DOMAIN_ICONS = {
   air_quality: mdiAirFilter,
   alert: mdiAlert,
   automation: mdiRobot,
+  battery: mdiBattery,
   calendar: mdiCalendar,
   climate: mdiThermostat,
   configurator: mdiCog,
@@ -84,10 +100,15 @@ export const FALLBACK_DOMAIN_ICONS = {
   datetime: mdiCalendarClock,
   demo: mdiHomeAssistant,
   device_tracker: mdiAccount,
+  door: mdiDoorOpen,
+  garage_door: mdiGarageOpen,
+  gate: mdiGate,
   google_assistant: mdiGoogleAssistant,
   group: mdiGoogleCirclesCommunities,
   homeassistant: mdiHomeAssistant,
   homekit: mdiHomeAutomation,
+  humidity: mdiWaterPercent,
+  illuminance: mdiBrightness6,
   image_processing: mdiImageFilterFrames,
   image: mdiImage,
   infrared: mdiLedOn,
@@ -99,12 +120,17 @@ export const FALLBACK_DOMAIN_ICONS = {
   input_text: mdiFormTextbox,
   lawn_mower: mdiRobotMower,
   light: mdiLightbulb,
+  moisture: mdiWater,
+  motion: mdiMotionSensor,
   notify: mdiCommentAlert,
   number: mdiRayVertex,
+  occupancy: mdiHomeAccount,
   persistent_notification: mdiBell,
   person: mdiAccount,
   plant: mdiFlower,
+  power: mdiFlash,
   proximity: mdiAppleSafari,
+  radio_frequency: mdiRadioTower,
   remote: mdiRemote,
   scene: mdiPalette,
   schedule: mdiCalendarClock,
@@ -115,6 +141,7 @@ export const FALLBACK_DOMAIN_ICONS = {
   siren: mdiBullhorn,
   stt: mdiMicrophoneMessage,
   sun: mdiWhiteBalanceSunny,
+  temperature: mdiThermometer,
   text: mdiFormTextbox,
   time: mdiClock,
   timer: mdiTimerOutline,
@@ -124,6 +151,7 @@ export const FALLBACK_DOMAIN_ICONS = {
   vacuum: mdiRobotVacuum,
   wake_word: mdiChatSleep,
   weather: mdiWeatherPartlyCloudy,
+  window: mdiWindowClosed,
   zone: mdiMapMarkerRadius,
 };
 
@@ -166,19 +194,22 @@ interface IconResources<
 
 type PlatformIcons = Record<
   string,
-  {
-    state: Record<string, string>;
-    range?: Record<string, string>;
-    state_attributes: Record<
-      string,
-      {
-        state: Record<string, string>;
-        range?: Record<string, string>;
-        default: string;
-      }
-    >;
-    default: string;
-  }
+  Record<
+    string,
+    {
+      state?: Record<string, string>;
+      range?: Record<string, string>;
+      state_attributes?: Record<
+        string,
+        {
+          state?: Record<string, string>;
+          range?: Record<string, string>;
+          default?: string;
+        }
+      >;
+      default?: string;
+    }
+  >
 >;
 
 export type ComponentIcons = Record<
@@ -189,7 +220,7 @@ export type ComponentIcons = Record<
     state_attributes?: Record<
       string,
       {
-        state: Record<string, string>;
+        state?: Record<string, string>;
         range?: Record<string, string>;
         default: string;
       }
@@ -218,7 +249,16 @@ export type IconCategory =
   | "entity_component"
   | "services"
   | "triggers"
-  | "conditions";
+  | "conditions"
+  | "integration_category"
+  | "integration_connectivity";
+
+export type IntegrationCategoryIcons = Record<
+  string,
+  { default: string; subcategory?: Record<string, { default: string }> }
+>;
+
+export type IntegrationConnectivityIcons = Record<string, { default: string }>;
 
 interface CategoryType {
   entity: PlatformIcons;
@@ -226,21 +266,24 @@ interface CategoryType {
   services: ServiceIcons;
   triggers: TriggerIcons;
   conditions: ConditionIcons;
+  integration_category: IntegrationCategoryIcons;
+  integration_connectivity: IntegrationConnectivityIcons;
 }
 
 export const getHassIcons = async <T extends IconCategory>(
-  hass: HomeAssistant,
+  connection: Connection,
   category: T,
   integration?: string
 ) =>
-  hass.callWS<IconResources<CategoryType[T]>>({
+  callWS<IconResources<CategoryType[T]>>(connection, {
     type: "frontend/get_icons",
     category,
     integration,
   });
 
 export const getPlatformIcons = async (
-  hass: HomeAssistant,
+  hassConfig: HomeAssistant["config"],
+  connection: Connection,
   integration: string,
   force = false
 ): Promise<PlatformIcons | undefined> => {
@@ -248,12 +291,14 @@ export const getPlatformIcons = async (
     return resources.entity[integration];
   }
   if (
-    !isComponentLoaded(hass, integration) ||
-    !atLeastVersion(hass.connection.haVersion, 2024, 2)
+    !isComponentLoaded(hassConfig, integration) ||
+    // Only the Cast receiver can meet a Core before 2024.2, which has no
+    // frontend/get_icons
+    (__BACKWARDS_COMPAT__ && !atLeastVersion(connection.haVersion, 2024, 2))
   ) {
     return undefined;
   }
-  const result = getHassIcons(hass, "entity", integration).then(
+  const result = getHassIcons(connection, "entity", integration).then(
     (res) => res?.resources[integration]
   );
   resources.entity[integration] = result;
@@ -261,15 +306,14 @@ export const getPlatformIcons = async (
 };
 
 export const getComponentIcons = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   domain: string,
   force = false
 ): Promise<ComponentIcons | undefined> => {
-  // For Cast, old instances can connect to it.
-  if (
-    __BACKWARDS_COMPAT__ &&
-    !atLeastVersion(hass.connection.haVersion, 2024, 2)
-  ) {
+  // Only the Cast receiver can meet a Core before 2024.2, which has no
+  // frontend/get_icons, so it uses the icons bundled with the frontend
+  if (__BACKWARDS_COMPAT__ && !atLeastVersion(connection.haVersion, 2024, 2)) {
     return import("../fake_data/entity_component_icons")
       .then((mod) => mod.ENTITY_COMPONENT_ICONS)
       .then((res) => res[domain]);
@@ -283,76 +327,85 @@ export const getComponentIcons = async (
     return resources.entity_component.resources.then((res) => res[domain]);
   }
 
-  if (!isComponentLoaded(hass, domain)) {
+  if (!isComponentLoaded(hassConfig, domain)) {
     return undefined;
   }
-  resources.entity_component.domains = [...hass.config.components];
+  resources.entity_component.domains = [...hassConfig.components];
   resources.entity_component.resources = getHassIcons(
-    hass,
+    connection,
     "entity_component"
   ).then((result) => result.resources);
   return resources.entity_component.resources.then((res) => res[domain]);
 };
 
 export const getCategoryIcons = async <
-  T extends Exclude<IconCategory, "entity" | "entity_component">,
+  T extends Exclude<
+    IconCategory,
+    | "entity"
+    | "entity_component"
+    | "integration_category"
+    | "integration_connectivity"
+  >,
 >(
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   category: T,
   domain?: string,
   force = false
 ): Promise<CategoryType[T] | Record<string, CategoryType[T]> | undefined> => {
+  const categoryResources = resources[category];
   if (!domain) {
-    if (!force && resources[category].all) {
-      return resources[category].all as Promise<
-        Record<string, CategoryType[T]>
-      >;
+    if (!force && categoryResources.all) {
+      return categoryResources.all as Promise<Record<string, CategoryType[T]>>;
     }
-    resources[category].all = getHassIcons(hass, category).then((res) => {
-      resources[category].domains = res.resources as any;
+    categoryResources.all = getHassIcons(connection, category).then((res) => {
+      categoryResources.domains = res.resources as any;
       return res?.resources as Record<string, CategoryType[T]>;
     }) as any;
-    return resources[category].all as Promise<Record<string, CategoryType[T]>>;
+    return categoryResources.all as Promise<Record<string, CategoryType[T]>>;
   }
-  if (!force && domain in resources[category].domains) {
-    return resources[category].domains[domain] as Promise<CategoryType[T]>;
+  if (!force && domain in categoryResources.domains) {
+    return categoryResources.domains[domain] as Promise<CategoryType[T]>;
   }
-  if (resources[category].all && !force) {
-    await resources[category].all;
-    if (domain in resources[category].domains) {
-      return resources[category].domains[domain] as Promise<CategoryType[T]>;
+  if (categoryResources.all && !force) {
+    await categoryResources.all;
+    if (domain in categoryResources.domains) {
+      return categoryResources.domains[domain] as Promise<CategoryType[T]>;
     }
   }
-  if (!isComponentLoaded(hass, domain)) {
+  if (!isComponentLoaded(hassConfig, domain)) {
     return undefined;
   }
-  const result = getHassIcons(hass, category, domain);
-  resources[category].domains[domain] = result.then(
+  const result = getHassIcons(connection, category, domain);
+  categoryResources.domains[domain] = result.then(
     (res) => res?.resources[domain]
   ) as any;
-  return resources[category].domains[domain] as Promise<CategoryType[T]>;
+  return categoryResources.domains[domain] as Promise<CategoryType[T]>;
 };
 
 export const getServiceIcons = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   domain?: string,
   force = false
 ): Promise<ServiceIcons | Record<string, ServiceIcons> | undefined> =>
-  getCategoryIcons(hass, "services", domain, force);
+  getCategoryIcons(connection, hassConfig, "services", domain, force);
 
 export const getTriggerIcons = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   domain?: string,
   force = false
 ): Promise<TriggerIcons | Record<string, TriggerIcons> | undefined> =>
-  getCategoryIcons(hass, "triggers", domain, force);
+  getCategoryIcons(connection, hassConfig, "triggers", domain, force);
 
 export const getConditionIcons = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   domain?: string,
   force = false
 ): Promise<ConditionIcons | Record<string, ConditionIcons> | undefined> =>
-  getCategoryIcons(hass, "conditions", domain, force);
+  getCategoryIcons(connection, hassConfig, "conditions", domain, force);
 
 // Cache for sorted range keys
 const sortedRangeCache = new WeakMap<Record<string, string>, number[]>();
@@ -426,37 +479,54 @@ const getIconFromTranslations = (
 };
 
 export const entityIcon = async (
-  hass: HomeAssistant,
-  stateObj: HassEntity,
+  entities: HomeAssistant["entities"],
+  hassConfig: HomeAssistant["config"],
+  hassConnection: Connection,
+  stateObj: HassEntityState,
   state?: string
 ) => {
-  const entry = hass.entities?.[stateObj.entity_id] as
-    | EntityRegistryDisplayEntry
-    | undefined;
+  const entry = entities?.[stateObj.entity_id] as
+    EntityRegistryDisplayEntry | undefined;
   if (entry?.icon) {
     return entry.icon;
   }
   const domain = computeStateDomain(stateObj);
 
-  return getEntityIcon(hass, domain, stateObj, state, entry);
+  return getEntityIcon(
+    hassConfig,
+    hassConnection,
+    domain,
+    stateObj,
+    state,
+    entry
+  );
 };
 
 export const entryIcon = async (
-  hass: HomeAssistant,
-  entry: EntityRegistryEntry | EntityRegistryDisplayEntry
+  hassConfig: HomeAssistant["config"],
+  hassConnection: Connection,
+  entry: EntityRegistryEntry | EntityRegistryDisplayEntry,
+  stateObj?: HassEntityState
 ) => {
   if (entry.icon) {
     return entry.icon;
   }
-  const stateObj = hass.states[entry.entity_id] as HassEntity | undefined;
   const domain = computeDomain(entry.entity_id);
-  return getEntityIcon(hass, domain, stateObj, undefined, entry);
+  return getEntityIcon(
+    hassConfig,
+    hassConnection,
+    domain,
+    stateObj,
+    undefined,
+    entry
+  );
 };
 
 const getEntityIcon = async (
-  hass: HomeAssistant,
+  hassConfig: HomeAssistant["config"],
+  hassConnection: Connection,
   domain: string,
-  stateObj?: HassEntity,
+  stateObj?: HassEntityState,
   stateValue?: string,
   entry?: EntityRegistryEntry | EntityRegistryDisplayEntry
 ) => {
@@ -467,7 +537,11 @@ const getEntityIcon = async (
 
   let icon: string | undefined;
   if (translation_key && platform) {
-    const platformIcons = await getPlatformIcons(hass, platform);
+    const platformIcons = await getPlatformIcons(
+      hassConfig,
+      hassConnection,
+      platform
+    );
     if (platformIcons) {
       const translations = platformIcons[domain]?.[translation_key];
 
@@ -480,7 +554,11 @@ const getEntityIcon = async (
   }
 
   if (!icon) {
-    const entityComponentIcons = await getComponentIcons(hass, domain);
+    const entityComponentIcons = await getComponentIcons(
+      hassConnection,
+      hassConfig,
+      domain
+    );
     if (entityComponentIcons) {
       const translations =
         (device_class && entityComponentIcons[device_class]) ||
@@ -493,17 +571,18 @@ const getEntityIcon = async (
 };
 
 export const attributeIcon = async (
-  hass: HomeAssistant,
-  state: HassEntity,
+  hassConfig: HomeAssistant["config"],
+  hassConnection: HomeAssistant["connection"],
+  entities: HomeAssistant["entities"],
+  state: HassEntityState,
   attribute: string,
   attributeValue?: string
 ) => {
   let icon: string | undefined;
   const domain = computeStateDomain(state);
   const deviceClass = state.attributes.device_class;
-  const entity = hass.entities?.[state.entity_id] as
-    | EntityRegistryDisplayEntry
-    | undefined;
+  const entity = entities[state.entity_id] as
+    EntityRegistryDisplayEntry | undefined;
   const platform = entity?.platform;
   const translation_key = entity?.translation_key;
   const value =
@@ -511,7 +590,11 @@ export const attributeIcon = async (
     (state.attributes[attribute] as string | number | undefined);
 
   if (translation_key && platform) {
-    const platformIcons = await getPlatformIcons(hass, platform);
+    const platformIcons = await getPlatformIcons(
+      hassConfig,
+      hassConnection,
+      platform
+    );
     if (platformIcons) {
       icon = getIconFromTranslations(
         value,
@@ -519,8 +602,44 @@ export const attributeIcon = async (
       );
     }
   }
+  // A group has no icons for the values of its members, for example the
+  // effects of a light group, so use the icon of a member for that value.
+  if (!icon && value !== undefined) {
+    for (const member of computeGroupMemberEntries(state, entities)) {
+      let memberIcons: PlatformIcons | undefined;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        memberIcons = await getPlatformIcons(
+          hassConfig,
+          hassConnection,
+          member.platform
+        );
+      } catch {
+        // The icons of a member are optional, so try the other fallbacks
+        continue;
+      }
+      const memberTranslations =
+        memberIcons?.[domain]?.[member.translation_key]?.state_attributes?.[
+          attribute
+        ];
+      // The default icon of a member is not an icon for this value
+      icon =
+        memberTranslations &&
+        getIconFromTranslations(value, {
+          ...memberTranslations,
+          default: undefined,
+        });
+      if (icon) {
+        break;
+      }
+    }
+  }
   if (!icon) {
-    const entityComponentIcons = await getComponentIcons(hass, domain);
+    const entityComponentIcons = await getComponentIcons(
+      hassConnection,
+      hassConfig,
+      domain
+    );
     if (entityComponentIcons) {
       const translations =
         (deviceClass &&
@@ -534,7 +653,8 @@ export const attributeIcon = async (
 };
 
 export const triggerIcon = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   trigger: string
 ): Promise<string | undefined> => {
   let icon: string | undefined;
@@ -542,62 +662,69 @@ export const triggerIcon = async (
   const domain = getTriggerDomain(trigger);
   const triggerName = getTriggerObjectId(trigger);
 
-  const triggerIcons = await getTriggerIcons(hass, domain);
+  const triggerIcons = await getTriggerIcons(connection, hassConfig, domain);
   if (triggerIcons) {
     const trgrIcon = triggerIcons[triggerName] as TriggerIcons[string];
     icon = trgrIcon?.trigger;
   }
   if (!icon) {
-    icon = await domainIcon(hass, domain);
+    icon = await domainIcon(connection, hassConfig, domain);
   }
   return icon;
 };
 
 export const conditionIcon = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   condition: string
 ): Promise<string | undefined> => {
   let icon: string | undefined;
 
   const domain = getConditionDomain(condition);
-  const conditionIcons = await getConditionIcons(hass, domain);
+  const conditionIcons = await getConditionIcons(
+    connection,
+    hassConfig,
+    domain
+  );
   if (conditionIcons) {
     const conditionName = getConditionObjectId(condition);
     const condIcon = conditionIcons[conditionName] as ConditionIcons[string];
     icon = condIcon?.condition;
   }
   if (!icon) {
-    icon = await domainIcon(hass, domain);
+    icon = await domainIcon(connection, hassConfig, domain);
   }
   return icon;
 };
 
 export const serviceIcon = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   service: string
 ): Promise<string | undefined> => {
   let icon: string | undefined;
   const domain = computeDomain(service);
   const serviceName = computeObjectId(service);
-  const serviceIcons = await getServiceIcons(hass, domain);
+  const serviceIcons = await getServiceIcons(connection, hassConfig, domain);
   if (serviceIcons) {
     const srvceIcon = serviceIcons[serviceName] as ServiceIcons[string];
     icon = srvceIcon?.service;
   }
   if (!icon) {
-    icon = await domainIcon(hass, domain);
+    icon = await domainIcon(connection, hassConfig, domain);
   }
   return icon;
 };
 
 export const serviceSectionIcon = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   service: string,
   section: string
 ): Promise<string | undefined> => {
   const domain = computeDomain(service);
   const serviceName = computeObjectId(service);
-  const serviceIcons = await getServiceIcons(hass, domain);
+  const serviceIcons = await getServiceIcons(connection, hassConfig, domain);
   if (serviceIcons) {
     const srvceIcon = serviceIcons[serviceName] as ServiceIcons[string];
     return srvceIcon?.sections?.[section];
@@ -606,12 +733,17 @@ export const serviceSectionIcon = async (
 };
 
 export const domainIcon = async (
-  hass: HomeAssistant,
+  connection: Connection,
+  hassConfig: HomeAssistant["config"],
   domain: string,
   deviceClass?: string,
   state?: string
 ): Promise<string | undefined> => {
-  const entityComponentIcons = await getComponentIcons(hass, domain);
+  const entityComponentIcons = await getComponentIcons(
+    connection,
+    hassConfig,
+    domain
+  );
   if (entityComponentIcons) {
     const translations =
       (deviceClass && entityComponentIcons[deviceClass]) ||
@@ -632,4 +764,46 @@ export const domainIcon = async (
   }
 
   return undefined;
+};
+
+let integrationCategoryIcons:
+  ReturnType<typeof getHassIcons<"integration_category">> | undefined;
+
+export const getIntegrationCategoryIcons = async (
+  connection: Connection
+): Promise<IntegrationCategoryIcons | undefined> => {
+  // Cache the request itself, so callers while it loads share it
+  integrationCategoryIcons ??= getHassIcons(
+    connection,
+    "integration_category",
+    "homeassistant"
+  );
+  try {
+    const result = await integrationCategoryIcons;
+    return result.resources.homeassistant;
+  } catch (_err) {
+    integrationCategoryIcons = undefined;
+    return undefined;
+  }
+};
+
+let integrationConnectivityIcons:
+  ReturnType<typeof getHassIcons<"integration_connectivity">> | undefined;
+
+export const getIntegrationConnectivityIcons = async (
+  connection: Connection
+): Promise<IntegrationConnectivityIcons | undefined> => {
+  // Cache the request itself, so callers while it loads share it
+  integrationConnectivityIcons ??= getHassIcons(
+    connection,
+    "integration_connectivity",
+    "homeassistant"
+  );
+  try {
+    const result = await integrationConnectivityIcons;
+    return result.resources.homeassistant;
+  } catch (_err) {
+    integrationConnectivityIcons = undefined;
+    return undefined;
+  }
 };

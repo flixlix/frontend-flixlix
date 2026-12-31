@@ -1,7 +1,8 @@
 import "@home-assistant/webawesome/dist/components/dialog/dialog";
 import type WaDialog from "@home-assistant/webawesome/dist/components/dialog/dialog";
-import { consume, type ContextType } from "@lit/context";
+import type { ContextType } from "@lit/context";
 import { mdiClose } from "@mdi/js";
+import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import {
   customElement,
@@ -11,12 +12,16 @@ import {
   state,
 } from "lit/decorators";
 import { ifDefined } from "lit/directives/if-defined";
+import { consume } from "../common/decorators/consume";
+import { findAutofocusElement } from "../common/dom/find-autofocus-element";
 import type { HASSDomEvent } from "../common/dom/fire_event";
 import { fireEvent } from "../common/dom/fire_event";
+import { setModalOpen } from "../common/dom/open-modals";
 import { withViewTransition } from "../common/util/view-transition";
-import { localizeContext } from "../data/context";
+import { configContext, internationalizationContext } from "../data/context";
 import { ScrollableFadeMixin } from "../mixins/scrollable-fade-mixin";
 import { haStyleScrollbar } from "../resources/styles";
+import { isIosApp } from "../util/is_ios";
 import "./ha-dialog-header";
 import "./ha-icon-button";
 
@@ -45,11 +50,6 @@ type DialogHideEvent = CustomEvent<{ source?: Element }>;
  * @slot - Dialog content body.
  * @slot footer - Dialog footer content.
  *
- * @csspart dialog - The dialog surface.
- * @csspart header - The header container.
- * @csspart body - The scrollable body container.
- * @csspart footer - The footer container.
- *
  * @cssprop --dialog-content-padding - Padding for the dialog content sections.
  * @cssprop --ha-dialog-show-duration - Show animation duration.
  * @cssprop --ha-dialog-hide-duration - Hide animation duration.
@@ -61,6 +61,15 @@ type DialogHideEvent = CustomEvent<{ source?: Element }>;
  * @cssprop --dialog-backdrop-filter - Dialog scrim backdrop filter (legacy).
  * @cssprop --mdc-dialog-scrim-color - Dialog scrim color (legacy).
  * @cssprop --dialog-surface-margin-top - Top margin for the dialog surface.
+ * @cssprop --ha-dialog-width-transition - Transition of the dialog surface's width, like when it follows the size of its content. Defaults to none.
+ * @cssprop --ha-dialog-width-sm - Width of the small preset. Defaults to `320px`.
+ * @cssprop --ha-dialog-width-md - Width of the medium preset. Defaults to `580px`.
+ * @cssprop --ha-dialog-width-lg - Width of the large preset. Defaults to `1024px`.
+ * @cssprop --ha-dialog-width-full - Width of the full preset.
+ * @cssprop --ha-dialog-min-height - Minimum height of the dialog surface.
+ * @cssprop --ha-dialog-max-width - Maximum width of the dialog surface.
+ * @cssprop --ha-dialog-max-height - Maximum height of the dialog surface.
+ * @cssprop --dialog-content-position - Position of the dialog body. Defaults to `relative`.
  *
  * @attr {boolean} open - Controls the dialog open state.
  * @attr {("alert"|"standard")} type - Dialog type. Defaults to "standard".
@@ -79,8 +88,6 @@ type DialogHideEvent = CustomEvent<{ source?: Element }>;
  * To automatically focus an element when the dialog opens, add the `autofocus` attribute to it.
  * Components with `delegatesFocus: true` (like `ha-form`) will forward focus to their first focusable child.
  * Example: `<ha-form autofocus .schema=${schema}></ha-form>`
- *
- * @see https://github.com/home-assistant/frontend/issues/27143
  */
 @customElement("ha-dialog")
 export class HaDialog extends ScrollableFadeMixin(LitElement) {
@@ -105,6 +112,10 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
   @property({ attribute: "header-title" })
   public headerTitle?: string;
 
+  /** Accessible name for dialogs that put their title in a slot. */
+  @property({ attribute: false })
+  public accessibleLabel?: string;
+
   @property({ attribute: "header-subtitle" })
   public headerSubtitle?: string;
 
@@ -122,19 +133,18 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
 
   @query(".body") public bodyContainer!: HTMLDivElement;
 
-  @state()
-  @consume({ context: localizeContext, subscribe: true })
-  private localize!: ContextType<typeof localizeContext>;
+  @query("wa-dialog") private _dialog?: WaDialog;
 
-  // disabled till iOS app fix the "focus_element" implementation
-  // @state()
-  // @consume({ context: authContext, subscribe: true })
-  // private auth?: ContextType<typeof authContext>;
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n?: ContextType<typeof internationalizationContext>;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig?: ContextType<typeof configContext>;
 
   @state()
   private _bodyScrolled = false;
-
-  private _escapePressed = false;
 
   public connectedCallback(): void {
     super.connectedCallback();
@@ -148,9 +158,7 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
     return this.bodyContainer;
   }
 
-  protected updated(
-    changedProperties: Map<string | number | symbol, unknown>
-  ): void {
+  protected updated(changedProperties: PropertyValues<this>): void {
     super.updated(changedProperties);
 
     if (changedProperties.has("open")) {
@@ -159,15 +167,16 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
   }
 
   protected render() {
+    // The title lives in a shadow root that an aria-labelledby IDREF on
+    // wa-dialog's inner <dialog> can't reach. Name the dialog with the title
+    // text instead, which wa-dialog uses as aria-label without its own header.
     return html`
       <wa-dialog
         .open=${this._open}
         .lightDismiss=${!this.preventScrimClose}
         without-header
-        aria-labelledby=${ifDefined(
-          this.ariaLabelledBy ||
-            (this.headerTitle !== undefined ? "ha-dialog-title" : undefined)
-        )}
+        .label=${this.accessibleLabel ?? this.headerTitle ?? ""}
+        aria-labelledby=${ifDefined(this.ariaLabelledBy)}
         aria-describedby=${ifDefined(this.ariaDescribedBy)}
         @keydown=${this._handleKeyDown}
         @wa-hide=${this._handleHide}
@@ -175,31 +184,48 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
         @wa-after-show=${this._handleAfterShow}
         @wa-after-hide=${this._handleAfterHide}
       >
-        ${!this.withoutHeader
-          ? html` <slot name="header">
-              <ha-dialog-header
-                .subtitlePosition=${this.headerSubtitlePosition}
-                .showBorder=${this._bodyScrolled}
-              >
-                <slot name="headerNavigationIcon" slot="navigationIcon">
-                  <ha-icon-button
-                    data-dialog="close"
-                    .label=${this.localize?.("ui.common.close") ?? "Close"}
-                    .path=${mdiClose}
-                  ></ha-icon-button>
-                </slot>
-                ${this.headerTitle !== undefined
-                  ? html`<span slot="title" class="title" id="ha-dialog-title">
-                      ${this.headerTitle}
-                    </span>`
-                  : html`<slot name="headerTitle" slot="title"></slot>`}
-                ${this.headerSubtitle !== undefined
-                  ? html`<span slot="subtitle">${this.headerSubtitle}</span>`
-                  : html`<slot name="headerSubtitle" slot="subtitle"></slot>`}
-                <slot name="headerActionItems" slot="actionItems"></slot>
-              </ha-dialog-header>
-            </slot>`
-          : nothing}
+        ${
+          !this.withoutHeader
+            ? html`<slot name="header">
+                <ha-dialog-header
+                  .subtitlePosition=${this.headerSubtitlePosition}
+                  .showBorder=${this._bodyScrolled}
+                >
+                  <slot name="headerNavigationIcon" slot="navigationIcon">
+                    <ha-icon-button
+                      data-dialog="close"
+                      .label=${
+                        this._i18n?.localize?.("ui.common.close") ?? "Close"
+                      }
+                      .path=${mdiClose}
+                    ></ha-icon-button>
+                  </slot>
+                  ${
+                    this.headerTitle !== undefined
+                      ? html`<span
+                          slot="title"
+                          class="title"
+                          id="ha-dialog-title"
+                        >
+                          ${this.headerTitle}
+                        </span>`
+                      : html`<slot name="headerTitle" slot="title"></slot>`
+                  }
+                  ${
+                    this.headerSubtitle !== undefined
+                      ? html`<span slot="subtitle"
+                          >${this.headerSubtitle}</span
+                        >`
+                      : html`<slot
+                          name="headerSubtitle"
+                          slot="subtitle"
+                        ></slot>`
+                  }
+                  <slot name="headerActionItems" slot="actionItems"></slot>
+                </ha-dialog-header>
+              </slot>`
+            : nothing
+        }
         <div class="content-wrapper">
           <div class="body ha-scrollbar" @scroll=${this._handleBodyScroll}>
             <slot></slot>
@@ -216,28 +242,31 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
       return;
     }
     this._open = true;
+    setModalOpen(ev.currentTarget as WaDialog, true);
     fireEvent(this, "opened");
 
     await this.updateComplete;
 
     requestAnimationFrame(() => {
-      // disabled till iOS app fix the "focus_element" implementation
-      // if (this.auth?.external && isIosApp(this.auth.external)) {
-      //   const element = this.querySelector("[autofocus]");
-      //   if (element !== null) {
-      //     if (!element.id) {
-      //       element.id = "ha-dialog-autofocus";
-      //     }
-      //     this.auth.external.fireMessage({
-      //       type: "focus_element",
-      //       payload: {
-      //         element_id: element.id,
-      //       },
-      //     });
-      //   }
-      //   return;
-      // }
-      (this.querySelector("[autofocus]") as HTMLElement | null)?.focus();
+      if (
+        this._hassConfig?.auth.external &&
+        isIosApp(this._hassConfig.auth.external)
+      ) {
+        const element = findAutofocusElement(this);
+        if (element) {
+          if (!element.id) {
+            element.id = "ha-dialog-autofocus";
+          }
+          this._hassConfig.auth.external.fireMessage({
+            type: "focus_element",
+            payload: {
+              element_id: element.id,
+            },
+          });
+        }
+        return;
+      }
+      findAutofocusElement(this)?.focus();
     });
   };
 
@@ -252,6 +281,7 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
     if (ev.eventPhase === Event.AT_TARGET) {
       this._open = false;
       this._setFullscreen(false);
+      setModalOpen(ev.currentTarget as WaDialog, false);
       fireEvent(this, "closed");
     }
   };
@@ -262,6 +292,9 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
       this._handleFullscreenChanged as EventListener
     );
     this._setFullscreen(false);
+    if (this._dialog) {
+      setModalOpen(this._dialog, false);
+    }
     super.disconnectedCallback();
     this._open = false;
   }
@@ -288,7 +321,6 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
 
   private _handleKeyDown(ev: KeyboardEvent) {
     if (ev.key === "Escape") {
-      this._escapePressed = true;
       if (this.preventScrimClose) {
         ev.preventDefault();
       }
@@ -298,13 +330,23 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
   }
 
   private _handleHide(ev: DialogHideEvent) {
-    const sourceIsDialog = ev.detail?.source === (ev.target as WaDialog).dialog;
-
-    if (this.preventScrimClose && this._escapePressed && sourceIsDialog) {
-      ev.preventDefault();
+    // Ignore wa-hide events bubbling up from nested overlays (pickers,
+    // popovers, bottom sheets, nested dialogs); only handle this dialog's own
+    // hide, like the sibling wa-* handlers above.
+    if (ev.eventPhase !== Event.AT_TARGET) {
+      return;
     }
 
-    this._escapePressed = false;
+    const sourceIsDialog = ev.detail?.source === (ev.target as WaDialog).dialog;
+
+    // A dialog-sourced hide (Escape, native cancel, or scrim) while the host
+    // still wants the dialog open is a user dismissal, not a programmatic
+    // close. Block it when closing must be guarded, regardless of where focus
+    // currently is — e.g. after a picker overlay took focus and dropped it
+    // outside the dialog, the Escape keydown never reaches this element.
+    if (this.preventScrimClose && sourceIsDialog && this.open) {
+      ev.preventDefault();
+    }
   }
 
   static get styles() {
@@ -368,15 +410,12 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
         }
 
         wa-dialog::part(dialog) {
-          -webkit-backdrop-filter: var(
-            --ha-dialog-surface-backdrop-filter,
-            none
-          );
           backdrop-filter: var(--ha-dialog-surface-backdrop-filter, none);
           box-shadow: var(--dialog-box-shadow, var(--wa-shadow-l));
           color: var(--primary-text-color);
           min-width: var(--width, var(--full-width));
           max-width: var(--width, var(--full-width));
+          transition: var(--ha-dialog-width-transition, none);
           max-height: var(
             --ha-dialog-max-height,
             calc(var(--safe-height) - var(--ha-space-20))
@@ -404,15 +443,11 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
         }
 
         wa-dialog::part(dialog)::backdrop {
-          -webkit-backdrop-filter: var(
-            --ha-dialog-scrim-backdrop-filter,
-            var(--dialog-backdrop-filter, none)
-          );
           backdrop-filter: var(
             --ha-dialog-scrim-backdrop-filter,
             var(--dialog-backdrop-filter, none)
           );
-          background-color: var(--mdc-dialog-scrim-color, none);
+          background-color: var(--mdc-dialog-scrim-color, transparent);
         }
 
         @media all and (max-width: 450px), all and (max-height: 500px) {
@@ -428,10 +463,14 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
 
           :host([type="standard"]) wa-dialog::part(dialog) {
             /* Make the dialog fill the whole screen height and not the safe height */
-            min-height: var(--ha-dialog-min-height, 100vh);
-            min-height: var(--ha-dialog-min-height, 100dvh);
-            max-height: var(--ha-dialog-max-height, 100vh);
-            max-height: var(--ha-dialog-max-height, 100dvh);
+            min-height: var(
+              --ha-dialog-min-height,
+              var(--ha-dynamic-viewport-height)
+            );
+            max-height: var(
+              --ha-dialog-max-height,
+              var(--ha-dynamic-viewport-height)
+            );
             margin-top: 0;
             margin-bottom: 0;
             /* Use safe area as padding instead of the container size */
@@ -442,33 +481,6 @@ export class HaDialog extends ScrollableFadeMixin(LitElement) {
             /* Reset the transform to center the dialog */
             transform: none;
           }
-        }
-
-        .header-title-container {
-          display: flex;
-          align-items: center;
-        }
-
-        .header-title {
-          margin: 0;
-          margin-bottom: 0;
-          color: var(--ha-dialog-header-title-color, var(--primary-text-color));
-          font-size: var(
-            --ha-dialog-header-title-font-size,
-            var(--ha-font-size-2xl)
-          );
-          line-height: var(
-            --ha-dialog-header-title-line-height,
-            var(--ha-line-height-condensed)
-          );
-          font-weight: var(
-            --ha-dialog-header-title-font-weight,
-            var(--ha-font-weight-normal)
-          );
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
-          margin-right: var(--ha-space-3);
         }
 
         wa-dialog::part(body) {

@@ -1,22 +1,28 @@
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/buttons/ha-call-service-button";
-import "../../../../../components/ha-card";
 import "../../../../../components/ha-form/ha-form";
 import "../../../../../components/ha-select";
 import type { HaSelectSelectEvent } from "../../../../../components/ha-select";
-import "../../../../../components/ha-textfield";
+import "../../../../../components/input/ha-input";
+import { apiContext } from "../../../../../data/context";
 import type { Cluster, Command, ZHADevice } from "../../../../../data/zha";
 import { fetchCommandsForCluster } from "../../../../../data/zha";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
 import { formatAsPaddedHex } from "./functions";
 import type { IssueCommandServiceData } from "./types";
 
 @customElement("zha-cluster-commands")
 export class ZHAClusterCommands extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @property({ attribute: "is-wide", type: Boolean }) public isWide = false;
 
@@ -40,7 +46,7 @@ export class ZHAClusterCommands extends LitElement {
   @state()
   private _commandData: Record<string, any> = {};
 
-  protected updated(changedProperties: PropertyValues): void {
+  protected updated(changedProperties: PropertyValues<this>): void {
     if (changedProperties.has("selectedCluster")) {
       this._commands = undefined;
       this._selectedCommandId = undefined;
@@ -54,10 +60,10 @@ export class ZHAClusterCommands extends LitElement {
       return nothing;
     }
     return html`
-      <ha-card class="content">
+      <div class="content">
         <div class="command-picker">
           <ha-select
-            .label=${this.hass!.localize(
+            .label=${this._localize(
               "ui.panel.config.zha.cluster_commands.commands_of_cluster"
             )}
             class="menu"
@@ -70,55 +76,57 @@ export class ZHAClusterCommands extends LitElement {
           >
           </ha-select>
         </div>
-        ${this._selectedCommandId !== undefined
-          ? html`
-              <div class="input-text">
-                <ha-textfield
-                  .label=${this.hass!.localize(
-                    "ui.panel.config.zha.common.manufacturer_code_override"
-                  )}
-                  type="number"
-                  .value=${this._manufacturerCodeOverride}
-                  @change=${this._onManufacturerCodeOverrideChanged}
-                  .placeholder=${this.hass!.localize(
-                    "ui.panel.config.zha.common.value"
-                  )}
-                ></ha-textfield>
-              </div>
-              <div class="command-form">
-                <ha-form
-                  .hass=${this.hass}
-                  .schema=${this._commands.find(
-                    (command) => command.id === this._selectedCommandId
-                  )!.schema}
-                  @value-changed=${this._commandDataChanged}
-                  .data=${this._commandData}
-                ></ha-form>
-              </div>
-              <div class="card-actions">
-                <ha-call-service-button
-                  .hass=${this.hass}
-                  domain="zha"
-                  service="issue_zigbee_cluster_command"
-                  .data=${this._issueClusterCommandServiceData}
-                  .disabled=${!this._canIssueCommand}
-                  appearance="accent"
-                >
-                  ${this.hass!.localize(
-                    "ui.panel.config.zha.cluster_commands.issue_zigbee_command"
-                  )}
-                </ha-call-service-button>
-              </div>
-            `
-          : ""}
-      </ha-card>
+        ${
+          this._selectedCommandId !== undefined
+            ? html`
+                <div class="input-text">
+                  <ha-input
+                    .label=${this._localize(
+                      "ui.panel.config.zha.common.manufacturer_code_override"
+                    )}
+                    type="number"
+                    .value=${this._manufacturerCodeOverride}
+                    @change=${this._onManufacturerCodeOverrideChanged}
+                    .placeholder=${this._localize(
+                      "ui.panel.config.zha.common.value"
+                    )}
+                  ></ha-input>
+                </div>
+                <div class="command-form">
+                  <ha-form
+                    .schema=${
+                      this._commands.find(
+                        (command) => command.id === this._selectedCommandId
+                      )!.schema
+                    }
+                    @value-changed=${this._commandDataChanged}
+                    .data=${this._commandData}
+                  ></ha-form>
+                </div>
+                <div class="card-actions">
+                  <ha-call-service-button
+                    domain="zha"
+                    service="issue_zigbee_cluster_command"
+                    .data=${this._issueClusterCommandServiceData}
+                    .disabled=${!this._canIssueCommand}
+                    appearance="accent"
+                  >
+                    ${this._localize(
+                      "ui.panel.config.zha.cluster_commands.issue_zigbee_command"
+                    )}
+                  </ha-call-service-button>
+                </div>
+              `
+            : ""
+        }
+      </div>
     `;
   }
 
   private async _fetchCommandsForCluster(): Promise<void> {
-    if (this.device && this.selectedCluster && this.hass) {
+    if (this.device && this.selectedCluster) {
       this._commands = await fetchCommandsForCluster(
-        this.hass,
+        this._api.callWS,
         this.device!.ieee,
         this.selectedCluster!.endpoint_id,
         this.selectedCluster!.id,
@@ -132,8 +140,7 @@ export class ZHAClusterCommands extends LitElement {
   }
 
   private _computeIssueClusterCommandServiceData():
-    | IssueCommandServiceData
-    | undefined {
+    IssueCommandServiceData | undefined {
     if (!this.device || !this.selectedCluster || !this._commands) {
       return undefined;
     }
@@ -166,8 +173,10 @@ export class ZHAClusterCommands extends LitElement {
       this._computeIssueClusterCommandServiceData();
   }
 
-  private _onManufacturerCodeOverrideChanged(event): void {
-    this._manufacturerCodeOverride = Number(event.target.value);
+  private _onManufacturerCodeOverrideChanged(event: InputEvent): void {
+    this._manufacturerCodeOverride = Number(
+      (event.target as HTMLInputElement).value
+    );
     this._issueClusterCommandServiceData =
       this._computeIssueClusterCommandServiceData();
   }
@@ -182,24 +191,23 @@ export class ZHAClusterCommands extends LitElement {
     return [
       haStyle,
       css`
-        ha-card {
-          border: none;
+        :host {
+          display: block;
+        }
+
+        .content {
+          padding-top: var(--ha-space-4);
         }
 
         ha-select {
           margin-top: 16px;
         }
         .menu,
-        ha-textfield {
+        ha-input {
           width: 100%;
         }
 
-        .card-actions.warning ha-call-service-button {
-          color: var(--error-color);
-        }
-
         .command-picker {
-          align-items: center;
           padding-left: 28px;
           padding-right: 28px;
           padding-inline-start: 28px;
@@ -223,24 +231,10 @@ export class ZHAClusterCommands extends LitElement {
           padding-bottom: 10px;
         }
 
-        .header {
-          flex-grow: 1;
-        }
-
-        .toggle-help-icon {
-          float: right;
-          top: -6px;
-          right: 0;
-          inset-inline-end: 0;
-          inset-inline-start: initial;
-          padding-right: 0px;
-          padding-inline-end: 0px;
-          padding-inline-start: initial;
-          color: var(--primary-color);
-        }
-
         .card-actions {
           display: flex;
+          border-top: 1px solid var(--divider-color);
+          padding: var(--ha-space-2);
           justify-content: flex-end;
         }
       `,

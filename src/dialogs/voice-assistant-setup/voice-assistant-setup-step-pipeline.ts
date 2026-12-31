@@ -1,8 +1,10 @@
+import type { ContextType } from "@lit/context";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { isComponentLoaded } from "../../common/config/is_component_loaded";
+import { consume } from "../../common/decorators/consume";
 import { fireEvent } from "../../common/dom/fire_event";
 import { computeDomain } from "../../common/entity/compute_domain";
 import { formatLanguageCode } from "../../common/language/format_language";
@@ -14,15 +16,26 @@ import {
   listAssistPipelines,
 } from "../../data/assist_pipeline";
 import type { AssistSatelliteConfiguration } from "../../data/assist_satellite";
+import type { CloudStatus } from "../../data/cloud";
 import { fetchCloudStatus } from "../../data/cloud";
+import {
+  apiContext,
+  configContext,
+  entitiesContext,
+  internationalizationContext,
+} from "../../data/context";
 import type { LanguageScore, LanguageScores } from "../../data/conversation";
 import { getLanguageScores, listAgents } from "../../data/conversation";
 import { listSTTEngines } from "../../data/stt";
 import { listTTSEngines, listTTSVoices } from "../../data/tts";
-import type { HomeAssistant } from "../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+  ValueChangedEvent,
+} from "../../types";
+import { documentationUrlForVersion } from "../../util/documentation-url";
 import { AssistantSetupStyles } from "./styles";
 import { STEP } from "./voice-assistant-setup-dialog";
-import { documentationUrl } from "../../util/documentation-url";
 
 const OPTIONS = ["cloud", "focused_local", "full_local"] as const;
 
@@ -34,8 +47,6 @@ const EMPTY_SCORE: LanguageScore = {
 
 @customElement("ha-voice-assistant-setup-step-pipeline")
 export class HaVoiceAssistantSetupStepPipeline extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false })
   public assistConfiguration?: AssistSatelliteConfiguration;
 
@@ -52,6 +63,24 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
   @state() private _value?: (typeof OPTIONS)[number];
 
   @state() private _languageScores?: LanguageScores;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _hassConfig?: HomeAssistant["config"];
+
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entities!: ContextType<typeof entitiesContext>;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   protected override willUpdate(changedProperties: PropertyValues): void {
     super.willUpdate(changedProperties);
@@ -73,12 +102,9 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
       if (!this._value) {
         this._value = this._getOptions(
           this._languageScores[lang] || EMPTY_SCORE,
-          this.hass.localize
+          this._i18n.localize
         ).supportedOptions[0]?.value as
-          | "cloud"
-          | "focused_local"
-          | "full_local"
-          | undefined;
+          "cloud" | "focused_local" | "full_local" | undefined;
       }
     }
   }
@@ -118,22 +144,21 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
 
     if (!this.language) {
       const language = formatLanguageCode(
-        this.hass.config.language,
-        this.hass.locale
+        this._hassConfig?.language ?? "",
+        this._i18n.locale
       );
       return html`<div class="content">
         <h1>
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported_language.header"
           )}
         </h1>
-        ${this.hass.localize(
+        ${this._i18n.localize(
           "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported_language.secondary",
           { language }
         )}
         <ha-language-picker
-          .hass=${this.hass}
-          .label=${this.hass.localize(
+          .label=${this._i18n.localize(
             "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported_language.language_picker"
           )}
           .languages=${this.languages}
@@ -141,11 +166,11 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
         ></ha-language-picker>
 
         <a
-          href=${documentationUrl(
-            this.hass,
+          href=${documentationUrlForVersion(
+            this._hassConfig?.version ?? "",
             "/voice_control/contribute-voice/"
           )}
-          >${this.hass.localize(
+          >${this._i18n.localize(
             "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported_language.contribute",
             { language }
           )}</a
@@ -155,7 +180,7 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
 
     const score = this._languageScores[this.language] || EMPTY_SCORE;
 
-    const options = this._getOptions(score, this.hass.localize);
+    const options = this._getOptions(score, this._i18n.localize);
 
     const performance = !this._value
       ? ""
@@ -175,21 +200,23 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
 
     return html`<div class="content">
         <h1>
-          ${this.hass.localize(
+          ${this._i18n.localize(
             "ui.panel.config.voice_assistants.satellite_wizard.pipeline.title"
           )}
         </h1>
         <div class="bar-header">
           <span
-            >${this.hass.localize(
+            >${this._i18n.localize(
               "ui.panel.config.voice_assistants.satellite_wizard.pipeline.performance.header"
             )}</span
           ><span
-            >${!performance
-              ? ""
-              : this.hass.localize(
-                  `ui.panel.config.voice_assistants.satellite_wizard.pipeline.performance.${performance}`
-                )}</span
+            >${
+              !performance
+                ? ""
+                : this._i18n.localize(
+                    `ui.panel.config.voice_assistants.satellite_wizard.pipeline.performance.${performance}`
+                  )
+            }</span
           >
         </div>
         <div class="perf-bar ${performance}">
@@ -199,15 +226,17 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
         </div>
         <div class="bar-header">
           <span
-            >${this.hass.localize(
+            >${this._i18n.localize(
               "ui.panel.config.voice_assistants.satellite_wizard.pipeline.commands.header"
             )}</span
           ><span
-            >${!commands
-              ? ""
-              : this.hass.localize(
-                  `ui.panel.config.voice_assistants.satellite_wizard.pipeline.commands.${commands}`
-                )}</span
+            >${
+              !commands
+                ? ""
+                : this._i18n.localize(
+                    `ui.panel.config.voice_assistants.satellite_wizard.pipeline.commands.${commands}`
+                  )
+            }</span
           >
         </div>
         <div class="perf-bar ${commands}">
@@ -221,22 +250,24 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
           .value=${this._value}
           @value-changed=${this._valueChanged}
         ></ha-select-box>
-        ${options.unsupportedOptions.length
-          ? html`<h3>
-                ${this.hass.localize(
-                  "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported"
-                )}
-              </h3>
-              <ha-select-box
-                max_columns="1"
-                .options=${options.unsupportedOptions}
-                disabled
-              ></ha-select-box>`
-          : nothing}
+        ${
+          options.unsupportedOptions.length
+            ? html`<h3>
+                  ${this._i18n.localize(
+                    "ui.panel.config.voice_assistants.satellite_wizard.pipeline.unsupported"
+                  )}
+                </h3>
+                <ha-select-box
+                  max_columns="1"
+                  .options=${options.unsupportedOptions}
+                  disabled
+                ></ha-select-box>`
+            : nothing
+        }
       </div>
       <div class="footer">
         <ha-button @click=${this._createPipeline} .disabled=${!this._value}
-          >${this.hass.localize("ui.common.next")}</ha-button
+          >${this._i18n.localize("ui.common.next")}</ha-button
         >
       </div>`;
   }
@@ -246,15 +277,24 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
       (await this._hasCloud()) && (await this._createCloudPipeline(false));
     if (!cloud) {
       this._cloudChecked = true;
-      this._languageScores = (await getLanguageScores(this.hass)).languages;
+      this._languageScores = (
+        await getLanguageScores(this._api.callWS)
+      ).languages;
     }
   }
 
   private async _hasCloud(): Promise<boolean> {
-    if (!isComponentLoaded(this.hass, "cloud")) {
+    if (!isComponentLoaded(this._hassConfig!, "cloud")) {
       return false;
     }
-    const cloudStatus = await fetchCloudStatus(this.hass);
+    // Fall back to a local pipeline when the cloud status can't be fetched,
+    // instead of leaving the step blank.
+    let cloudStatus: CloudStatus;
+    try {
+      cloudStatus = await fetchCloudStatus(this._api.callWS);
+    } catch (_err: any) {
+      return false;
+    }
     if (!cloudStatus.logged_in || !cloudStatus.active_subscription) {
       return false;
     }
@@ -262,9 +302,9 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
   }
 
   private async _createCloudPipeline(useLanguage: boolean): Promise<boolean> {
-    let cloudTtsEntityId;
-    let cloudSttEntityId;
-    for (const entity of Object.values(this.hass.entities)) {
+    let cloudTtsEntityId: string | undefined;
+    let cloudSttEntityId: string | undefined;
+    for (const entity of Object.values(this._entities ?? {})) {
       if (entity.platform === "cloud") {
         const domain = computeDomain(entity.entity_id);
         if (domain === "tts") {
@@ -280,7 +320,7 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
       }
     }
     try {
-      const pipelines = await listAssistPipelines(this.hass);
+      const pipelines = await listAssistPipelines(this._api.callWS);
 
       if (pipelines.preferred_pipeline) {
         pipelines.pipelines.sort((a) =>
@@ -300,9 +340,9 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
       if (!cloudPipeline) {
         const agent = (
           await listAgents(
-            this.hass,
-            this.language || this.hass.config.language,
-            this.hass.config.country || undefined
+            this._api.callWS,
+            this.language || this._hassConfig?.language,
+            this._hassConfig?.country || undefined
           )
         ).agents.find((agnt) => agnt.id === "conversation.home_assistant");
 
@@ -312,9 +352,9 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
 
         const ttsEngine = (
           await listTTSEngines(
-            this.hass,
-            this.language || this.hass.config.language,
-            this.hass.config.country || undefined
+            this._api.callWS,
+            this.language || this._hassConfig?.language,
+            this._hassConfig?.country || undefined
           )
         ).providers.find((provider) => provider.engine_id === cloudTtsEntityId);
 
@@ -323,16 +363,16 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
         }
 
         const ttsVoices = await listTTSVoices(
-          this.hass,
-          cloudTtsEntityId,
+          this._api.callWS,
+          cloudTtsEntityId!,
           ttsEngine.supported_languages[0]
         );
 
         const sttEngine = (
           await listSTTEngines(
-            this.hass,
-            this.language || this.hass.config.language,
-            this.hass.config.country || undefined
+            this._api.callWS,
+            this.language || this._hassConfig?.language,
+            this._hassConfig?.country || undefined
           )
         ).providers.find((provider) => provider.engine_id === cloudSttEntityId);
 
@@ -340,26 +380,23 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
           return false;
         }
 
-        let pipelineName = "Home Assistant Cloud";
+        let pipelineName = "Home Assistant Link";
         let i = 1;
         while (
-          pipelines.pipelines.find(
-            // eslint-disable-next-line no-loop-func
-            (pipeline) => pipeline.name === pipelineName
-          )
+          pipelines.pipelines.find((pipeline) => pipeline.name === pipelineName)
         ) {
-          pipelineName = `Home Assistant Cloud ${i}`;
+          pipelineName = `Home Assistant Link ${i}`;
           i++;
         }
 
-        cloudPipeline = await createAssistPipeline(this.hass, {
+        cloudPipeline = await createAssistPipeline(this._api.callWS, {
           name: pipelineName,
-          language: (this.language || this.hass.config.language).split("-")[0],
+          language: (this.language || this._hassConfig!.language).split("-")[0],
           conversation_engine: "conversation.home_assistant",
           conversation_language: agent.supported_languages[0],
-          stt_engine: cloudSttEntityId,
+          stt_engine: cloudSttEntityId!,
           stt_language: sttEngine.supported_languages[0],
-          tts_engine: cloudTtsEntityId,
+          tts_engine: cloudTtsEntityId!,
           tts_language: ttsEngine.supported_languages[0],
           tts_voice: ttsVoices.voices![0].voice_id,
           wake_word_entity: null,
@@ -367,11 +404,11 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
         });
       }
 
-      await this.hass.callService(
+      await this._api.callService(
         "select",
         "select_option",
         { option: cloudPipeline.name },
-        { entity_id: this.assistConfiguration?.pipeline_entity_id }
+        { entity_id: this.assistConfiguration?.pipeline_entity_id ?? undefined }
       );
       fireEvent(this, "next-step", { step: STEP.SUCCESS, noPrevious: true });
       return true;
@@ -380,7 +417,9 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
     }
   }
 
-  private _valueChanged(ev: CustomEvent) {
+  private _valueChanged(
+    ev: ValueChangedEvent<(typeof OPTIONS)[number] | undefined>
+  ) {
     this._value = ev.detail.value;
   }
 
@@ -410,7 +449,7 @@ export class HaVoiceAssistantSetupStepPipeline extends LitElement {
     fireEvent(this, "next-step", { step: STEP.LOCAL, option: this._value });
   }
 
-  private _languageChanged(ev: CustomEvent) {
+  private _languageChanged(ev: ValueChangedEvent<string | undefined>) {
     if (!ev.detail.value) {
       return;
     }

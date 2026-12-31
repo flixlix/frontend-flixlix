@@ -1,6 +1,7 @@
 import type { PropertyValues } from "lit";
-import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { css, html, LitElement } from "lit";
+import { customElement, property, state } from "lit/decorators";
+import memoizeOne from "memoize-one";
 import {
   array,
   assert,
@@ -13,22 +14,32 @@ import {
   string,
   union,
 } from "superstruct";
-import memoizeOne from "memoize-one";
-import type { LocalizeFunc } from "../../../../../common/translations/localize";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { ensureArray } from "../../../../../common/array/ensure-array";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import { hasTemplate } from "../../../../../common/string/has-template";
-import type { StateTrigger } from "../../../../../data/automation";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import { ANY_STATE_VALUE } from "../../../../../components/entity/const";
-import type { HomeAssistant } from "../../../../../types";
-import { baseTriggerStruct, forDictStruct } from "../../structs";
-import type { TriggerElement } from "../ha-automation-trigger-row";
 import "../../../../../components/ha-form/ha-form";
-import { createDurationData } from "../../../../../common/datetime/create_duration_data";
+import { AutomationFieldErrorsController } from "../../automation-field-errors";
 import type {
   HaFormSchema,
   SchemaUnion,
 } from "../../../../../components/ha-form/types";
+import type { StateTrigger } from "../../../../../data/automation";
+import { baseTriggerStruct, forDictStruct } from "../../structs";
+import type { TriggerElement } from "../ha-automation-trigger-row";
+
+type MatchChoice = "is" | "is_not";
+
+interface MatchValue {
+  active_choice: MatchChoice;
+  is?: string[];
+  is_not?: string[];
+}
+
+// Stable reference, so the memoized schema is not rebuilt on every render.
+const NO_STATES: string[] = [];
 
 const stateTriggerStruct = assign(
   baseTriggerStruct,
@@ -39,13 +50,19 @@ const stateTriggerStruct = assign(
     attribute: optional(string()),
     from: optional(union([nullable(string()), array(string())])),
     to: optional(union([nullable(string()), array(string())])),
+    not_from: optional(union([string(), array(string())])),
+    not_to: optional(union([string(), array(string())])),
     for: optional(union([number(), string(), forDictStruct])),
   })
 );
 
 @customElement("ha-automation-trigger-state")
 export class HaStateTrigger extends LitElement implements TriggerElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private readonly _fieldErrors = new AutomationFieldErrorsController(this, {
+    inlineFields: ["entity_id", "attribute", "from", "to", "for"],
+  });
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public trigger!: StateTrigger;
 
@@ -53,6 +70,42 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
 
   public static get defaultConfig(): StateTrigger {
     return { trigger: "state", entity_id: [] };
+  }
+
+  public static checkUiSupport(
+    localize: LocalizeFunc,
+    trigger: StateTrigger
+  ): Error | undefined {
+    // Check for templates in trigger. If found, revert to YAML mode.
+    // Exclude "for" since the UI now supports templates there via choose.
+    const { for: forValue, ...triggerWithoutFor } = trigger;
+    if (hasTemplate(triggerWithoutFor)) {
+      return Error(localize("ui.errors.config.no_template_editor_support"));
+    }
+    try {
+      // The editor drops `milliseconds: 0` before rendering, so accept it here.
+      if (
+        forValue &&
+        typeof forValue === "object" &&
+        forValue.milliseconds === 0
+      ) {
+        const { milliseconds: _milliseconds, ...forWithoutMs } = forValue;
+        assert({ ...trigger, for: forWithoutMs }, stateTriggerStruct);
+      } else {
+        assert(trigger, stateTriggerStruct);
+      }
+    } catch (err: any) {
+      return err;
+    }
+    // "from" and "not_from" (and "to" and "not_to") are mutually exclusive,
+    // the editor can only show one of them and would drop the other.
+    if (
+      (trigger.from !== undefined && trigger.not_from !== undefined) ||
+      (trigger.to !== undefined && trigger.not_to !== undefined)
+    ) {
+      return Error(localize("ui.errors.config.editor_not_supported"));
+    }
+    return undefined;
   }
 
   private _schema = memoizeOne(
@@ -80,7 +133,6 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
                 "available_modes",
                 "code_arm_required",
                 "code_format",
-                "color_modes",
                 "device_class",
                 "editable",
                 "effect_list",
@@ -133,52 +185,74 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
           context: {
             filter_entity: "entity_id",
           },
-          selector: {
-            state: {
-              multiple: true,
-              extra_options: (attribute
-                ? []
-                : [
-                    {
-                      label: localize(
-                        "ui.panel.config.automation.editor.triggers.type.state.any_state_ignore_attributes"
-                      ),
-                      value: ANY_STATE_VALUE,
-                    },
-                  ]) as any,
-              attribute: attribute,
-              hide_states: hideInFrom,
-            },
-          },
+          selector: this._matchSelector(localize, attribute, hideInFrom),
         },
         {
           name: "to",
           context: {
             filter_entity: "entity_id",
           },
+          selector: this._matchSelector(localize, attribute, hideInTo),
+        },
+        {
+          name: "for",
           selector: {
-            state: {
-              multiple: true,
-              extra_options: (attribute
-                ? []
-                : [
-                    {
-                      label: localize(
-                        "ui.panel.config.automation.editor.triggers.type.state.any_state_ignore_attributes"
-                      ),
-                      value: ANY_STATE_VALUE,
-                    },
-                  ]) as any,
-              attribute: attribute,
-              hide_states: hideInTo,
+            choose: {
+              translation_key:
+                "ui.panel.config.automation.editor.triggers.type.state.for_type",
+              choices: {
+                duration: { selector: { duration: {} } },
+                template: { selector: { template: {} } },
+              },
             },
           },
         },
-        { name: "for", selector: { duration: {} } },
       ] as const satisfies HaFormSchema[]
   );
 
-  public shouldUpdate(changedProperties: PropertyValues) {
+  private _matchSelector(
+    localize: LocalizeFunc,
+    attribute: string | undefined,
+    hideStates: string[]
+  ) {
+    return {
+      choose: {
+        translation_key:
+          "ui.panel.config.automation.editor.triggers.type.state.match_type",
+        choices: {
+          is: {
+            selector: {
+              state: {
+                multiple: true,
+                extra_options: (attribute
+                  ? []
+                  : [
+                      {
+                        label: localize(
+                          "ui.panel.config.automation.editor.triggers.type.state.any_state_ignore_attributes"
+                        ),
+                        value: ANY_STATE_VALUE,
+                      },
+                    ]) as any,
+                attribute: attribute,
+                hide_states: hideStates,
+              },
+            },
+          },
+          is_not: {
+            selector: {
+              state: {
+                multiple: true,
+                attribute: attribute,
+              },
+            },
+          },
+        },
+      },
+    } as const;
+  }
+
+  public shouldUpdate(changedProperties: PropertyValues<this>) {
     if (!changedProperties.has("trigger")) {
       return true;
     }
@@ -189,47 +263,64 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
     ) {
       delete this.trigger.for.milliseconds;
     }
-    // Check for templates in trigger. If found, revert to YAML mode.
-    if (this.trigger && hasTemplate(this.trigger)) {
-      fireEvent(
-        this,
-        "ui-mode-not-available",
-        Error(this.hass.localize("ui.errors.config.no_template_editor_support"))
-      );
-      return false;
-    }
-    try {
-      assert(this.trigger, stateTriggerStruct);
-    } catch (e: any) {
-      fireEvent(this, "ui-mode-not-available", e);
+    const err = HaStateTrigger.checkUiSupport(this._localize, this.trigger);
+    if (err) {
+      fireEvent(this, "ui-mode-not-available", err);
       return false;
     }
     return true;
   }
 
+  private _unwrapForValue(
+    forValue: Record<string, unknown> | undefined
+  ): StateTrigger["for"] {
+    if (!forValue || !forValue.active_choice) {
+      return forValue as StateTrigger["for"];
+    }
+    if (forValue.active_choice === "template") {
+      return forValue.template as string;
+    }
+    return forValue.duration as StateTrigger["for"];
+  }
+
   protected render() {
-    const trgFor = createDurationData(this.trigger.for);
+    const { not_from: _notFrom, not_to: _notTo, ...trigger } = this.trigger;
+    const from = this._toMatchValue(
+      this.trigger.from,
+      this.trigger.not_from,
+      this.trigger.attribute
+    );
+    const to = this._toMatchValue(
+      this.trigger.to,
+      this.trigger.not_to,
+      this.trigger.attribute
+    );
 
     const data = {
-      ...this.trigger,
+      ...trigger,
       entity_id: ensureArray(this.trigger.entity_id),
-      for: trgFor,
+      from,
+      to,
     };
 
-    data.to = this._normalizeStates(this.trigger.to, data.attribute);
-    data.from = this._normalizeStates(this.trigger.from, data.attribute);
+    // Only hide states from the other field when both match positively,
+    // "not from A to A" is a valid combination.
+    const bothPositive =
+      from?.active_choice !== "is_not" && to?.active_choice !== "is_not";
     const schema = this._schema(
-      this.hass.localize,
+      this._localize,
       this.trigger.attribute,
-      data.to,
-      data.from
+      bothPositive ? (to?.is ?? NO_STATES) : NO_STATES,
+      bothPositive ? (from?.is ?? NO_STATES) : NO_STATES
     );
 
     return html`
       <ha-form
-        .hass=${this.hass}
+        .error=${this._fieldErrors.fields}
+        .computeError=${this._fieldErrors.formError(this._computeLabelCallback)}
         .data=${data}
         .schema=${schema}
+        .localizeValue=${this._localize}
         @value-changed=${this._valueChanged}
         .computeLabel=${this._computeLabelCallback}
         .disabled=${this.disabled}
@@ -239,22 +330,15 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
 
   private _valueChanged(ev: CustomEvent): void {
     ev.stopPropagation();
-    const newTrigger = ev.detail.value;
+    // Copy, this is ha-form's own data, it can fire again before new data
+    // is passed down and must still hold the match values then.
+    const newTrigger = { ...ev.detail.value };
 
-    newTrigger.to = this._applyAnyStateExclusive(
-      newTrigger.to,
-      newTrigger.attribute
-    );
-    if (Array.isArray(newTrigger.to) && newTrigger.to.length === 0) {
-      delete newTrigger.to;
-    }
-    newTrigger.from = this._applyAnyStateExclusive(
-      newTrigger.from,
-      newTrigger.attribute
-    );
-    if (Array.isArray(newTrigger.from) && newTrigger.from.length === 0) {
-      delete newTrigger.from;
-    }
+    newTrigger.for = this._unwrapForValue(newTrigger.for);
+
+    const { from, to } = newTrigger;
+    this._applyMatchValue(newTrigger, "from", "not_from", to);
+    this._applyMatchValue(newTrigger, "to", "not_to", from);
 
     Object.keys(newTrigger).forEach((key) => {
       const val = newTrigger[key];
@@ -264,6 +348,62 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
     });
 
     fireEvent(this, "value-changed", { value: newTrigger });
+  }
+
+  private _toMatchValue(
+    value: string | string[] | null | undefined,
+    notValue: string | string[] | undefined,
+    attribute?: string
+  ): MatchValue | undefined {
+    // Leave the value empty when nothing is set, so the choose selector keeps
+    // the choice the user made until a state is picked.
+    if (notValue !== undefined) {
+      return { active_choice: "is_not", is_not: ensureArray(notValue) };
+    }
+    if (value !== undefined) {
+      return {
+        active_choice: "is",
+        is: this._normalizeStates(value, attribute),
+      };
+    }
+    return undefined;
+  }
+
+  private _applyMatchValue(
+    trigger: Record<string, any>,
+    key: "from" | "to",
+    notKey: "not_from" | "not_to",
+    other: Partial<MatchValue> | undefined
+  ): void {
+    const match: Partial<MatchValue> | undefined = trigger[key];
+    delete trigger[notKey];
+
+    if (match?.active_choice === "is_not") {
+      delete trigger[key];
+      // Keep the selected states when switching from "is" to "is not".
+      const states = (match.is_not ?? match.is ?? []).filter(
+        (value) => value !== ANY_STATE_VALUE
+      );
+      if (states.length) {
+        trigger[notKey] = states;
+      }
+      return;
+    }
+
+    // When switching back from "is not", drop the states the other field
+    // matches, "from A to A" never triggers.
+    const otherStates = other?.active_choice === "is" ? (other.is ?? []) : [];
+    const states = this._applyAnyStateExclusive(
+      match?.is ??
+        match?.is_not?.filter((value) => !otherStates.includes(value)),
+      trigger.attribute
+    );
+    if (match?.active_choice && (!Array.isArray(states) || states.length)) {
+      // Assign in place, so editing doesn't move the key in the saved config.
+      trigger[key] = states;
+    } else {
+      delete trigger[key];
+    }
   }
 
   private _applyAnyStateExclusive(
@@ -298,11 +438,18 @@ export class HaStateTrigger extends LitElement implements TriggerElement {
   private _computeLabelCallback = (
     schema: SchemaUnion<ReturnType<typeof this._schema>>
   ): string =>
-    this.hass.localize(
+    this._localize(
       schema.name === "entity_id"
         ? "ui.components.entity.entity-picker.entity"
         : `ui.panel.config.automation.editor.triggers.type.state.${schema.name}`
     );
+
+  static styles = css`
+    :host {
+      display: block;
+      margin-bottom: var(--ha-space-3);
+    }
+  `;
 }
 
 declare global {

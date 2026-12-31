@@ -11,16 +11,18 @@ import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { isComponentLoaded } from "../../../../common/config/is_component_loaded";
+import { consume } from "../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../common/dom/fire_event";
 import { capitalizeFirstLetter } from "../../../../common/string/capitalize-first-letter";
 import type { LocalizeFunc } from "../../../../common/translations/localize";
 import "../../../../components/ha-checkbox";
 import type { HaCheckbox } from "../../../../components/ha-checkbox";
-import "../../../../components/ha-formfield";
 import type { BackupData } from "../../../../data/backup";
+import { apiContext, configContext } from "../../../../data/context";
 import { fetchHassioAddonsInfo } from "../../../../data/hassio/addon";
 import { mdiHomeAssistant } from "../../../../resources/home-assistant-logo-svg";
-import type { HomeAssistant } from "../../../../types";
+import type { HomeAssistantApi } from "../../../../types";
 import "./ha-backup-addons-picker";
 import type { BackupAddonItem } from "./ha-backup-addons-picker";
 import "./ha-backup-formfield-label";
@@ -28,7 +30,7 @@ import "./ha-backup-formfield-label";
 interface CheckBoxItem {
   label: string;
   id: string;
-  version?: string;
+  version?: string | null;
 }
 
 const ITEM_ICONS = {
@@ -46,34 +48,45 @@ interface SelectedItems {
 
 @customElement("ha-backup-data-picker")
 export class HaBackupDataPicker extends LitElement {
-  @property({ attribute: false }) public hass?: HomeAssistant;
-
   @property({ attribute: false }) public data!: BackupData;
 
   @property({ attribute: false }) public value?: BackupData;
-
-  @property({ attribute: false }) public localize?: LocalizeFunc;
 
   @property({ type: Array, attribute: "required-items" })
   public requiredItems: string[] = [];
 
   @property({ attribute: "translation-key-panel" }) public translationKeyPanel:
-    | "page-onboarding.restore"
-    | "config.backup" = "config.backup";
+    "page-onboarding.restore" | "config.backup" = "config.backup";
 
   @property({ attribute: false }) public addonsDisabled = false;
 
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  // Not provided during onboarding
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) =>
+      !!value?.config && isComponentLoaded(value.config, "hassio"),
+  })
+  private _isHassio?: boolean;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api?: HomeAssistantApi;
+
   @state() public _addonIcons: Record<string, boolean> = {};
 
-  protected firstUpdated(changedProps: PropertyValues): void {
+  protected firstUpdated(changedProps: PropertyValues<this>): void {
     super.firstUpdated(changedProps);
-    if (this.hass && isComponentLoaded(this.hass, "hassio")) {
-      this._fetchAddonInfo();
+    if (this._isHassio && this._api) {
+      this._fetchAddonInfo(this._api.callWS);
     }
   }
 
-  private async _fetchAddonInfo() {
-    const { addons } = await fetchHassioAddonsInfo(this.hass!);
+  private async _fetchAddonInfo(callWS: HomeAssistantApi["callWS"]) {
+    const { addons } = await fetchHassioAddonsInfo(callWS);
     this._addonIcons = addons.reduce<Record<string, boolean>>(
       (acc, addon) => ({
         ...acc,
@@ -107,21 +120,21 @@ export class HaBackupDataPicker extends LitElement {
   );
 
   private _localizeFolder(folder: string): string {
-    const localize = this.localize || this.hass!.localize;
-
     switch (folder) {
       case "media":
-        return localize(
+        return this._localize(
           `ui.panel.${this.translationKeyPanel}.data_picker.media`
         );
       case "share":
-        return localize(
+        return this._localize(
           `ui.panel.${this.translationKeyPanel}.data_picker.share_folder`
         );
       case "ssl":
-        return localize(`ui.panel.${this.translationKeyPanel}.data_picker.ssl`);
+        return this._localize(
+          `ui.panel.${this.translationKeyPanel}.data_picker.ssl`
+        );
       case "addons/local":
-        return localize(
+        return this._localize(
           `ui.panel.${this.translationKeyPanel}.data_picker.local_apps`
         );
     }
@@ -227,98 +240,100 @@ export class HaBackupDataPicker extends LitElement {
   }
 
   protected render() {
-    const localize = this.localize || this.hass!.localize;
-
-    const homeAssistantItems = this._homeAssistantItems(this.data, localize);
+    const homeAssistantItems = this._homeAssistantItems(
+      this.data,
+      this._localize
+    );
 
     const addonsItems = this._addonsItems(
       this.data,
-      localize,
+      this._localize,
       this._addonIcons
     );
 
     const selectedItems = this._parseValue(this.value);
 
     return html`
-      ${homeAssistantItems.length
-        ? html`
-            <div class="section">
-              <ha-formfield>
-                <ha-backup-formfield-label
-                  slot="label"
-                  label="Home Assistant"
-                  .iconPath=${mdiHomeAssistant}
-                >
-                </ha-backup-formfield-label>
+      ${
+        homeAssistantItems.length
+          ? html`
+              <div class="section">
                 <ha-checkbox
                   .id=${"homeassistant"}
-                  .checked=${selectedItems.homeassistant.length ===
-                  homeAssistantItems.length}
-                  .indeterminate=${selectedItems.homeassistant.length > 0 &&
-                  selectedItems.homeassistant.length <
-                    homeAssistantItems.length}
+                  .checked=${
+                    selectedItems.homeassistant.length ===
+                    homeAssistantItems.length
+                  }
+                  .indeterminate=${
+                    selectedItems.homeassistant.length > 0 &&
+                    selectedItems.homeassistant.length <
+                      homeAssistantItems.length
+                  }
                   @change=${this._sectionChanged}
                   ?disabled=${this.requiredItems.length > 0}
-                ></ha-checkbox>
-              </ha-formfield>
-              <div class="items">
-                ${homeAssistantItems.map(
-                  (item) => html`
-                    <ha-formfield>
-                      <ha-backup-formfield-label
-                        slot="label"
-                        .label=${item.label}
-                        .version=${item.version}
-                        .iconPath=${ITEM_ICONS[item.id] || mdiFolder}
-                      >
-                      </ha-backup-formfield-label>
+                >
+                  <ha-backup-formfield-label
+                    label="Home Assistant"
+                    .iconPath=${mdiHomeAssistant}
+                  >
+                  </ha-backup-formfield-label>
+                </ha-checkbox>
+                <div class="items">
+                  ${homeAssistantItems.map(
+                    (item) => html`
                       <ha-checkbox
                         .id=${item.id}
-                        .checked=${selectedItems.homeassistant.includes(
-                          item.id
-                        )}
+                        .checked=${selectedItems.homeassistant.includes(item.id)}
                         @change=${this._homeassistantChanged}
                         .disabled=${this.requiredItems.includes(item.id)}
-                      ></ha-checkbox>
-                    </ha-formfield>
-                  `
-                )}
-              </div>
-            </div>
-          `
-        : nothing}
-      ${addonsItems.length
-        ? html`
-            <div class="section">
-              <ha-formfield>
-                <ha-backup-formfield-label
-                  slot="label"
-                  .label=${localize(
-                    `ui.panel.${this.translationKeyPanel}.data_picker.apps`
+                      >
+                        <ha-backup-formfield-label
+                          .label=${item.label}
+                          .version=${item.version}
+                          .iconPath=${ITEM_ICONS[item.id] || mdiFolder}
+                        >
+                        </ha-backup-formfield-label>
+                      </ha-checkbox>
+                    `
                   )}
-                  .iconPath=${mdiPuzzle}
-                >
-                </ha-backup-formfield-label>
+                </div>
+              </div>
+            `
+          : nothing
+      }
+      ${
+        addonsItems.length
+          ? html`
+              <div class="section">
                 <ha-checkbox
                   .id=${"addons"}
                   .checked=${selectedItems.addons.length === addonsItems.length}
-                  .indeterminate=${selectedItems.addons.length > 0 &&
-                  selectedItems.addons.length < addonsItems.length}
+                  .indeterminate=${
+                    selectedItems.addons.length > 0 &&
+                    selectedItems.addons.length < addonsItems.length
+                  }
                   @change=${this._sectionChanged}
                   .disabled=${this.addonsDisabled}
-                ></ha-checkbox>
-              </ha-formfield>
-              <ha-backup-addons-picker
-                .hass=${this.hass}
-                .value=${selectedItems.addons}
-                @value-changed=${this._addonsChanged}
-                .addons=${addonsItems}
-                .disabled=${this.addonsDisabled}
-              >
-              </ha-backup-addons-picker>
-            </div>
-          `
-        : nothing}
+                >
+                  <ha-backup-formfield-label
+                    .label=${this._localize(
+                      `ui.panel.${this.translationKeyPanel}.data_picker.apps`
+                    )}
+                    .iconPath=${mdiPuzzle}
+                  >
+                  </ha-backup-formfield-label>
+                </ha-checkbox>
+                <ha-backup-addons-picker
+                  .value=${selectedItems.addons}
+                  @value-changed=${this._addonsChanged}
+                  .addons=${addonsItems}
+                  .disabled=${this.addonsDisabled}
+                >
+                </ha-backup-addons-picker>
+              </div>
+            `
+          : nothing
+      }
     `;
   }
 
@@ -329,17 +344,24 @@ export class HaBackupDataPicker extends LitElement {
       margin-inline-end: initial;
     }
     .items {
-      padding-left: 40px;
-      padding-inline-start: 40px;
+      padding-inline-start: 52px;
       padding-inline-end: initial;
       display: flex;
       flex-direction: column;
+      gap: var(--ha-space-2);
+      margin-bottom: var(--ha-space-3);
     }
     ha-backup-addons-picker {
       display: block;
-      padding-left: 40px;
-      padding-inline-start: 40px;
+      padding-inline-start: 42px;
       padding-inline-end: initial;
+    }
+    ha-checkbox {
+      justify-content: center;
+    }
+    .section > ha-checkbox {
+      min-height: 40px;
+      padding-inline-start: var(--ha-space-5);
     }
   `;
 }

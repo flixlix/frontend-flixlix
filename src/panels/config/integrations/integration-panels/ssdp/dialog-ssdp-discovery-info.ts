@@ -1,8 +1,9 @@
 import type { TemplateResult } from "lit";
 import { html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
-import type { HomeAssistant } from "../../../../../types";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import type { SSDPDiscoveryInfoDialogParams } from "./show-dialog-ssdp-discovery-info";
 import "../../../../../components/ha-button";
 import "../../../../../components/ha-dialog-footer";
@@ -13,7 +14,7 @@ import { showSSDPRawDataDialog } from "./show-dialog-ssdp-raw-data";
 
 @customElement("dialog-ssdp-device-info")
 class DialogSSDPDiscoveryInfo extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @state() private _params?: SSDPDiscoveryInfoDialogParams;
 
@@ -42,7 +43,7 @@ class DialogSSDPDiscoveryInfo extends LitElement {
 
     await copyToClipboard(JSON.stringify(this._params!.entry));
     showToast(this, {
-      message: this.hass.localize("ui.common.copied_clipboard"),
+      message: this._localize("ui.common.copied_clipboard"),
     });
   }
 
@@ -63,23 +64,22 @@ class DialogSSDPDiscoveryInfo extends LitElement {
 
     return html`
       <ha-dialog
-        .hass=${this.hass}
         .open=${this._open}
-        header-title=${this.hass.localize(
+        header-title=${this._localize(
           "ui.panel.config.ssdp.discovery_information"
         )}
         @closed=${this._dialogClosed}
       >
         <p>
-          <b>${this.hass.localize("ui.panel.config.ssdp.name")}</b>:
+          <b>${this._localize("ui.panel.config.ssdp.name")}</b>:
           ${this._params.entry.name} <br />
-          <b>${this.hass.localize("ui.panel.config.ssdp.ssdp_st")}</b>:
+          <b>${this._localize("ui.panel.config.ssdp.ssdp_st")}</b>:
           ${this._params.entry.ssdp_st} <br />
-          <b>${this.hass.localize("ui.panel.config.ssdp.ssdp_location")}</b>:
+          <b>${this._localize("ui.panel.config.ssdp.ssdp_location")}</b>:
           ${this._params.entry.ssdp_location}
         </p>
 
-        <h4>${this.hass.localize("ui.panel.config.ssdp.ssdp_headers")}</h4>
+        <h4>${this._localize("ui.panel.config.ssdp.ssdp_headers")}</h4>
         <table width="100%">
           <tbody>
             ${Object.entries(this._params.entry.ssdp_headers).map(
@@ -93,7 +93,7 @@ class DialogSSDPDiscoveryInfo extends LitElement {
           </tbody>
         </table>
 
-        <h4>${this.hass.localize("ui.panel.config.ssdp.upnp")}</h4>
+        <h4>${this._localize("ui.panel.config.ssdp.upnp")}</h4>
         <table width="100%">
           <tbody>
             ${Object.entries(this._params.entry.upnp).map(
@@ -101,18 +101,20 @@ class DialogSSDPDiscoveryInfo extends LitElement {
                 <tr>
                   <td><b>${key}</b></td>
                   <td>
-                    ${typeof value === "object" && value !== null
-                      ? html`<a
-                          href="#"
-                          @click=${this._showRawData(
-                            key,
-                            value as Record<string, unknown>
-                          )}
-                          >${this.hass.localize(
-                            "ui.panel.config.ssdp.show_raw_data"
-                          )}</a
-                        >`
-                      : value}
+                    ${
+                      typeof value === "object" && value !== null
+                        ? html`<a
+                            href="#"
+                            @click=${this._showRawData(
+                              key,
+                              value as Record<string, unknown>
+                            )}
+                            >${this._localize(
+                              "ui.panel.config.ssdp.show_raw_data"
+                            )}</a
+                          >`
+                        : value
+                    }
                   </td>
                 </tr>
               `
@@ -125,7 +127,7 @@ class DialogSSDPDiscoveryInfo extends LitElement {
             appearance="plain"
             @click=${this._copyToClipboard}
           >
-            ${this.hass.localize("ui.panel.config.ssdp.copy_to_clipboard")}
+            ${this._localize("ui.panel.config.ssdp.copy_to_clipboard")}
           </ha-button>
         </ha-dialog-footer>
       </ha-dialog>

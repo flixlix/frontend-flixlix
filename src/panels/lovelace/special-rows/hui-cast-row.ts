@@ -1,26 +1,48 @@
+import type { Auth } from "home-assistant-js-websocket";
 import type { PropertyValues } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import type { CastManager } from "../../../cast/cast_manager";
 import {
   castSendShowLovelaceView,
   ensureConnectedCastSession,
 } from "../../../cast/receiver_messages";
+import { consume } from "../../../common/decorators/consume";
 import "../../../components/ha-button";
 import "../../../components/ha-icon";
-import type { HomeAssistant } from "../../../types";
+import { configContext } from "../../../data/context";
 import type { CastConfig, LovelaceRow } from "../entity-rows/types";
 
 @customElement("hui-cast-row")
 class HuiCastRow extends LitElement implements LovelaceRow {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: ({ auth }) => auth,
+  })
+  private _auth!: Auth;
 
   @state() private _config?: CastConfig;
 
   @state() private _castManager?: CastManager | null;
 
   @state() private _noHTTPS = false;
+
+  private _removeCastListeners?: (() => void)[];
+
+  public connectedCallback() {
+    super.connectedCallback();
+    if (this._castManager) {
+      this._attachCastListeners(this._castManager);
+      this.requestUpdate();
+    }
+  }
+
+  public disconnectedCallback() {
+    super.disconnectedCallback();
+    this._detachCastListeners();
+  }
 
   public setConfig(config: CastConfig): void {
     this._config = {
@@ -29,10 +51,6 @@ class HuiCastRow extends LitElement implements LovelaceRow {
       view: 0,
       ...config,
     };
-  }
-
-  protected shouldUpdate(changedProperties: PropertyValues) {
-    return !(changedProperties.size === 1 && changedProperties.has("hass"));
   }
 
   protected render() {
@@ -50,47 +68,46 @@ class HuiCastRow extends LitElement implements LovelaceRow {
       <ha-icon .icon=${this._config.icon}></ha-icon>
       <div class="flex">
         <div class="name">${this._config.name}</div>
-        ${this._noHTTPS
-          ? html` Cast requires HTTPS `
-          : this._castManager === undefined
-            ? nothing
-            : this._castManager === null
-              ? html` Cast API unavailable `
-              : this._castManager.castState === "NO_DEVICES_AVAILABLE"
-                ? html` No devices found `
-                : html`
-                    <div class="controls">
-                      <google-cast-launcher></google-cast-launcher>
-                      <ha-button
-                        @click=${this._sendLovelace}
-                        class=${classMap({ inactive: !active })}
-                        appearance="plain"
-                        size="small"
-                        .disabled=${!this._castManager.status}
-                      >
-                        SHOW
-                      </ha-button>
-                    </div>
-                  `}
+        ${
+          this._noHTTPS
+            ? html` Cast requires HTTPS `
+            : this._castManager === undefined
+              ? nothing
+              : this._castManager === null
+                ? html` Cast API unavailable `
+                : this._castManager.castState === "NO_DEVICES_AVAILABLE"
+                  ? html` No devices found `
+                  : html`
+                      <div class="controls">
+                        <google-cast-launcher></google-cast-launcher>
+                        <ha-button
+                          @click=${this._sendLovelace}
+                          class=${classMap({ inactive: !active })}
+                          appearance="plain"
+                          size="s"
+                          .disabled=${!this._castManager.status}
+                        >
+                          SHOW
+                        </ha-button>
+                      </div>
+                    `
+        }
       </div>
     `;
   }
 
-  protected firstUpdated(changedProps) {
+  protected firstUpdated(changedProps: PropertyValues<this>) {
     super.firstUpdated(changedProps);
     if (location.protocol === "http:" && location.hostname !== "localhost") {
       this._noHTTPS = true;
     }
     import("../../../cast/cast_manager").then(({ getCastManager }) =>
-      getCastManager(this.hass.auth).then(
+      getCastManager(this._auth).then(
         (mgr) => {
           this._castManager = mgr;
-          mgr.addEventListener("connection-changed", () => {
-            this.requestUpdate();
-          });
-          mgr.addEventListener("state-changed", () => {
-            this.requestUpdate();
-          });
+          if (this.isConnected) {
+            this._attachCastListeners(mgr);
+          }
         },
         () => {
           this._castManager = null;
@@ -99,7 +116,7 @@ class HuiCastRow extends LitElement implements LovelaceRow {
     );
   }
 
-  protected updated(changedProps) {
+  protected updated(changedProps: PropertyValues<this>) {
     super.updated(changedProps);
     if (this._config && this._config.hide_if_unavailable) {
       this.style.display =
@@ -110,11 +127,27 @@ class HuiCastRow extends LitElement implements LovelaceRow {
     }
   }
 
+  private _attachCastListeners(mgr: CastManager) {
+    this._detachCastListeners();
+    const update = () => {
+      this.requestUpdate();
+    };
+    this._removeCastListeners = [
+      mgr.addEventListener("connection-changed", update),
+      mgr.addEventListener("state-changed", update),
+    ];
+  }
+
+  private _detachCastListeners() {
+    this._removeCastListeners?.forEach((remove) => remove());
+    this._removeCastListeners = undefined;
+  }
+
   private async _sendLovelace() {
-    await ensureConnectedCastSession(this._castManager!, this.hass.auth);
+    await ensureConnectedCastSession(this._castManager!, this._auth);
     castSendShowLovelaceView(
       this._castManager!,
-      this.hass.auth.data.hassUrl,
+      this._auth.data.hassUrl,
       this._config!.view!,
       this._config!.dashboard
     );

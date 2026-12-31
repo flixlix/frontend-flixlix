@@ -1,21 +1,30 @@
-import type { PropertyValues } from "lit";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import { assert, literal, object, optional, string } from "superstruct";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-form/ha-form";
-import type {
-  SchemaUnion,
-  HaFormSchema,
-} from "../../../../../components/ha-form/types";
-import type { HomeAssistant } from "../../../../../types";
+import type { HaFormSchema } from "../../../../../components/ha-form/types";
+import { formattersContext, statesContext } from "../../../../../data/context";
+import { STATE_CONDITION_HIDDEN_ATTRIBUTES } from "../../../../../data/entity/entity_attributes";
+import type { HomeAssistantFormatters } from "../../../../../types";
 import type { StateCondition } from "../../../common/validate-condition";
+import type { ConditionsEntityContext } from "../context";
+import { conditionsEntityContext } from "../context";
+import {
+  CURRENT_ENTITY_ID,
+  currentEntityOption,
+} from "../current-entity-option";
+import { editorTranslations } from "../../editor-translations";
 
 const stateConditionStruct = object({
   condition: literal("state"),
   entity: optional(string()),
+  attribute: optional(string()),
   state: optional(string()),
   state_not: optional(string()),
 });
@@ -23,17 +32,43 @@ const stateConditionStruct = object({
 interface StateConditionData {
   condition: "state";
   entity?: string;
+  attribute?: string;
   invert: "true" | "false";
   state?: string | string[];
 }
 
-@customElement("ha-card-condition-state")
+// Base for the entity-filter (no-entity) state editor. Not registered itself;
+// dashboard editing uses the automation condition editor.
 export class HaCardConditionState extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public condition!: StateCondition;
 
   @property({ type: Boolean }) public disabled = false;
+
+  @state()
+  @consume({ context: conditionsEntityContext, subscribe: true })
+  private _entityContext?: ConditionsEntityContext;
+
+  @state()
+  @consume({
+    context: statesContext,
+    subscribe: true,
+    transform: function (this: HaCardConditionState, states) {
+      const ctx = this._entityContext;
+      return ctx?.mode === "current" ? states?.[ctx.entityId] : undefined;
+    },
+    watch: ["_entityContext"],
+  })
+  private _currentStateObj?: HassEntityState;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName?: HomeAssistantFormatters["formatEntityName"];
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   public static get defaultConfig(): StateCondition {
     return { condition: "state", entity: "", state: "" };
@@ -43,21 +78,47 @@ export class HaCardConditionState extends LitElement {
     return assert(condition, stateConditionStruct);
   }
 
-  protected willUpdate(changedProperties: PropertyValues): void {
-    if (!changedProperties.has("condition")) {
-      return;
-    }
-    try {
-      assert(this.condition, stateConditionStruct);
-    } catch (err: any) {
-      fireEvent(this, "ui-mode-not-available", err);
-    }
-  }
-
   private _schema = memoizeOne(
-    (localize: LocalizeFunc) =>
-      [
-        { name: "entity", selector: { entity: {} } },
+    (
+      localize: LocalizeFunc,
+      currentEntityId: string | undefined,
+      currentEntityName: string | undefined,
+      useCurrentEntity: boolean,
+      filterEntityIds: string[] | undefined
+    ) => {
+      const currentEntityOpt = currentEntityId
+        ? currentEntityOption(localize, currentEntityId, currentEntityName)
+        : undefined;
+      const showEntityPicker = filterEntityIds === undefined;
+      const fixedEntityIds =
+        filterEntityIds ??
+        (useCurrentEntity && currentEntityId ? [currentEntityId] : undefined);
+
+      return [
+        ...(showEntityPicker
+          ? [
+              {
+                name: "entity",
+                selector: {
+                  entity: {
+                    extra_options: currentEntityOpt
+                      ? [currentEntityOpt]
+                      : undefined,
+                  },
+                },
+              },
+            ]
+          : []),
+        {
+          name: "attribute",
+          selector: {
+            attribute: {
+              hide_attributes: STATE_CONDITION_HIDDEN_ATTRIBUTES,
+              entity_id: fixedEntityIds,
+            },
+          },
+          context: { filter_entity: "entity" },
+        },
         {
           name: "",
           type: "grid",
@@ -68,55 +129,69 @@ export class HaCardConditionState extends LitElement {
               selector: {
                 select: {
                   mode: "dropdown",
-                  options: [
-                    {
-                      label: localize(
-                        "ui.panel.lovelace.editor.condition-editor.condition.state.state_equal"
-                      ),
-                      value: "false",
-                    },
-                    {
-                      label: localize(
-                        "ui.panel.lovelace.editor.condition-editor.condition.state.state_not_equal"
-                      ),
-                      value: "true",
-                    },
-                  ],
+                  translation_key: "invert",
+                  options: ["false", "true"],
                 },
               },
             },
             {
               name: "state",
-              selector: {
-                state: {},
-              },
+              selector: { state: { entity_id: fixedEntityIds } },
               context: {
                 filter_entity: "entity",
+                filter_attribute: "attribute",
               },
             },
           ],
         },
-      ] as const satisfies readonly HaFormSchema[]
+      ] as const satisfies readonly HaFormSchema[];
+    }
+  );
+
+  private _translations = memoizeOne((localize: LocalizeFunc) =>
+    editorTranslations(
+      localize,
+      "ui.panel.lovelace.editor.condition-editor.condition.state"
+    )
   );
 
   protected render() {
-    const { state, state_not, ...content } = this.condition;
+    const { state: _state, state_not: _stateNot, ...content } = this.condition;
+
+    const ctx = this._entityContext;
+    const currentEntityId = ctx?.mode === "current" ? ctx.entityId : undefined;
+    const filterEntityIds = ctx?.mode === "filter" ? ctx.entityIds : undefined;
+    const useCurrentEntity =
+      currentEntityId !== undefined && !this.condition.entity;
+
+    const currentEntityName = this._currentStateObj
+      ? this._formatEntityName?.(this._currentStateObj)
+      : undefined;
 
     const data: StateConditionData = {
       ...content,
-      entity: this.condition.entity,
+      entity: useCurrentEntity ? CURRENT_ENTITY_ID : this.condition.entity,
       invert: this.condition.state_not !== undefined ? "true" : "false",
       state: this.condition.state_not ?? this.condition.state,
     };
 
+    const translations = this._translations(this._localize);
+
     return html`
       <ha-form
-        .hass=${this.hass}
         .data=${data}
-        .schema=${this._schema(this.hass.localize)}
+        .schema=${this._schema(
+          this._localize,
+          currentEntityId,
+          currentEntityName,
+          useCurrentEntity,
+          filterEntityIds
+        )}
         .disabled=${this.disabled}
         @value-changed=${this._valueChanged}
-        .computeLabel=${this._computeLabelCallback}
+        .computeLabel=${translations.computeLabel}
+        .computeHelper=${translations.computeHelper}
+        .localizeValue=${translations.localizeValue}
       ></ha-form>
     `;
   }
@@ -125,36 +200,28 @@ export class HaCardConditionState extends LitElement {
     ev.stopPropagation();
     const data = ev.detail.value as StateConditionData;
 
-    const { invert, state, condition: _, ...content } = data;
+    const {
+      invert,
+      state: stateValue,
+      entity,
+      condition: _,
+      ...content
+    } = data;
+
+    const isCurrentEntity = entity === CURRENT_ENTITY_ID;
 
     const condition: StateCondition = {
       condition: "state",
       ...content,
-      state: invert === "false" ? (state ?? "") : undefined,
-      state_not: invert === "true" ? (state ?? "") : undefined,
+      ...(!isCurrentEntity && entity ? { entity } : {}),
+      state: invert === "false" ? (stateValue ?? "") : undefined,
+      state_not: invert === "true" ? (stateValue ?? "") : undefined,
     };
 
-    fireEvent(this, "value-changed", { value: condition });
-  }
-
-  private _computeLabelCallback = (
-    schema: SchemaUnion<ReturnType<typeof this._schema>>
-  ): string => {
-    switch (schema.name) {
-      case "entity":
-        return this.hass.localize("ui.components.entity.entity-picker.entity");
-      case "state":
-        return this.hass.localize(
-          "ui.components.entity.entity-state-picker.state"
-        );
-      default:
-        return "";
+    if (!condition.attribute) {
+      delete condition.attribute;
     }
-  };
-}
 
-declare global {
-  interface HTMLElementTagNameMap {
-    "ha-card-condition-state": HaCardConditionState;
+    fireEvent(this, "value-changed", { value: condition });
   }
 }

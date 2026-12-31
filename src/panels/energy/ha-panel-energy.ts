@@ -1,29 +1,67 @@
+import type { Connection } from "home-assistant-js-websocket";
 import type { CSSResultGroup, PropertyValues } from "lit";
 import { LitElement, css, html } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, property, query, state } from "lit/decorators";
+import { consume } from "../../common/decorators/consume";
 import { navigate } from "../../common/navigate";
+import { sanitizeNavigationPath } from "../../common/url/sanitize-navigation-path";
 import "../../components/ha-alert";
 import "../../components/ha-icon-button-arrow-prev";
 import "../../components/ha-menu-button";
-import "../../components/ha-top-app-bar-fixed";
+import {
+  connectionContext,
+  internationalizationContext,
+} from "../../data/context";
+import type { EnergyFrontendSystemData } from "../../data/frontend";
+import { fetchFrontendSystemData } from "../../data/frontend";
 import type { LovelaceConfig } from "../../data/lovelace/config/types";
 import { haStyle } from "../../resources/styles";
-import type { HomeAssistant, PanelInfo } from "../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantInternationalization,
+  PanelInfo,
+} from "../../types";
 import { generateLovelaceDashboardStrategy } from "../lovelace/strategies/get-strategy";
 import "../lovelace/hui-root";
 import type { Lovelace } from "../lovelace/types";
-import "../lovelace/views/hui-view";
-import "../lovelace/views/hui-view-container";
+import { DEFAULT_POWER_COLLECTION_KEY } from "../../data/energy";
 
 @customElement("ha-panel-energy")
 class PanelEnergy extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private _hass!: HomeAssistant;
+
+  @query("hui-root") private _huiRoot?: HTMLElement & { hass?: HomeAssistant };
+
+  @property({ attribute: false, noAccessor: true })
+  public get hass(): HomeAssistant {
+    return this._hass;
+  }
+
+  public set hass(hass: HomeAssistant) {
+    this._hass = hass;
+    if (this._huiRoot) {
+      this._huiRoot.hass = hass;
+    }
+  }
 
   @property({ type: Boolean, reflect: true }) public narrow = false;
 
   @property({ attribute: false }) public panel?: PanelInfo;
 
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ connection }) => connection,
+  })
+  private _connection!: Connection;
+
   @state() private _lovelace?: Lovelace;
+
+  @state() private _config: EnergyFrontendSystemData = {};
 
   @property({ attribute: false }) public route?: {
     path: string;
@@ -39,18 +77,36 @@ class PanelEnergy extends LitElement {
     super.willUpdate(changedProps);
     // Initial setup
     if (!this.hasUpdated) {
-      this.hass.loadFragmentTranslation("lovelace");
-      this._loadConfig();
+      this._setup();
       return;
     }
 
-    if (!changedProps.has("hass")) {
+    if (!changedProps.has("_i18n")) {
       return;
     }
 
-    const oldHass = changedProps.get("hass") as this["hass"];
-    if (this._lovelace && oldHass && oldHass.localize !== this.hass.localize) {
+    const oldI18n = changedProps.get("_i18n") as
+      HomeAssistantInternationalization | undefined;
+    if (this._lovelace && oldI18n && oldI18n.localize !== this._i18n.localize) {
       this._setLovelace();
+    }
+  }
+
+  private async _setup() {
+    await Promise.all([
+      this._i18n.loadFragmentTranslation("lovelace"),
+      this._i18n.loadFragmentTranslation("energy"),
+      this._loadSystemData(),
+    ]);
+    this._loadConfig();
+  }
+
+  private async _loadSystemData() {
+    try {
+      const data = await fetchFrontendSystemData(this._connection, "energy");
+      this._config = data || {};
+    } catch (_err) {
+      this._config = {};
     }
   }
 
@@ -70,7 +126,10 @@ class PanelEnergy extends LitElement {
     const validPaths = views.map((view) => view.path);
     const viewPath: string | undefined = this.route!.path.split("/")[1];
     if (!viewPath || !validPaths.includes(viewPath)) {
-      navigate(`${this.route!.prefix}/${validPaths[0]}`, { replace: true });
+      navigate(`${this.route!.prefix}/${validPaths[0]}${location.search}`, {
+        replace: true,
+        keepDialogs: true,
+      });
     } else {
       // Force hui-root to re-process the route by creating a new route object
       this.route = { ...this.route! };
@@ -79,7 +138,16 @@ class PanelEnergy extends LitElement {
 
   private async _setLovelace() {
     const config: LovelaceConfig = await generateLovelaceDashboardStrategy(
-      { strategy: { type: "energy" } },
+      {
+        strategy: {
+          type: "energy",
+          default_collection:
+            this.route?.path === "/now"
+              ? DEFAULT_POWER_COLLECTION_KEY
+              : undefined,
+          hidden_cards: this._config.hidden_cards,
+        },
+      },
       this.hass
     );
 
@@ -89,7 +157,7 @@ class PanelEnergy extends LitElement {
       editMode: false,
       urlPath: "energy",
       mode: "generated",
-      locale: this.hass.locale,
+      locale: this._i18n.locale,
       enableFullEditMode: () => undefined,
       saveConfig: async () => undefined,
       deleteConfig: async () => undefined,
@@ -103,7 +171,7 @@ class PanelEnergy extends LitElement {
       return html`
         <div class="centered">
           <ha-alert alert-type="error">
-            ${this.hass.localize("ui.panel.energy.error_loading_preferences", {
+            ${this._i18n.localize("ui.panel.energy.error_loading_preferences", {
               error: this._error,
             })}
           </ha-alert>
@@ -127,7 +195,9 @@ class PanelEnergy extends LitElement {
         .route=${this.route}
         .panel=${this.panel}
         .backButton=${this._searchParms.has("historyBack")}
-        .backPath=${this._searchParms.get("backPath") || "/"}
+        .backPath=${
+          sanitizeNavigationPath(this._searchParms.get("backPath")) || "/"
+        }
         @reload-energy-panel=${this._reloadConfig}
       >
       </hui-root>
@@ -141,6 +211,7 @@ class PanelEnergy extends LitElement {
       overview: "electricity",
       electricity: "electricity",
       gas: "gas",
+      heat: "heat",
       water: "water",
       now: "electricity",
     };
@@ -148,7 +219,8 @@ class PanelEnergy extends LitElement {
     navigate(`/config/energy/${tab}?historyBack=1`);
   }
 
-  private _reloadConfig() {
+  private async _reloadConfig() {
+    await this._loadSystemData();
     this._loadConfig();
   }
 
@@ -158,9 +230,7 @@ class PanelEnergy extends LitElement {
       css`
         :host {
           --ha-view-sections-column-max-width: 100%;
-          -ms-user-select: none;
-          -webkit-user-select: none;
-          -moz-user-select: none;
+          user-select: none;
         }
         .centered {
           width: 100%;

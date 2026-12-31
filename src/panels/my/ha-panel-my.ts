@@ -1,7 +1,9 @@
 import { sanitizeUrl } from "@braintree/sanitize-url";
+import type { ContextType } from "@lit/context";
 import { html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import { isComponentLoaded } from "../../common/config/is_component_loaded";
+import { consume } from "../../common/decorators/consume";
 import {
   protocolIntegrationPicked,
   PROTOCOL_INTEGRATIONS,
@@ -11,9 +13,18 @@ import {
   createSearchParam,
   extractSearchParamsObject,
 } from "../../common/url/search-params";
+import {
+  apiContext,
+  configContext,
+  internationalizationContext,
+} from "../../data/context";
 import { domainToName } from "../../data/integration";
 import "../../layouts/hass-error-screen";
-import type { HomeAssistant, Route } from "../../types";
+import type {
+  HomeAssistantConfig,
+  HomeAssistantInternationalization,
+  Route,
+} from "../../types";
 import { documentationUrl } from "../../util/documentation-url";
 
 // When a user presses "m", the user is redirected to the first redirect
@@ -21,43 +32,313 @@ import { documentationUrl } from "../../util/documentation-url";
 // That's why redirects should be sorted with more specific ones first
 // Or else pressing "M" will link to the higher level page.
 
+// The users table reads these from the link
+const usersTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The Bluetooth monitor tables read these from the link
+const bluetoothTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The DHCP, SSDP and Zeroconf discovery tables read these from the link
+const discoveryTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The Marketplace tabs with a table read these from the link
+const marketplaceTableParams = {
+  search: "string?",
+  type: "string?",
+  status: "string?",
+  source: "string?",
+  integration_category: "string?",
+  connectivity: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The labels table reads these from the link
+const labelsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+} satisfies Redirect["params"];
+
+// The helpers table reads these from the link
+const helpersTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  floor: "string?",
+  area: "string?",
+  device: "string?",
+  label: "string?",
+  category: "string?",
+  assistants: "string?",
+} satisfies Redirect["params"];
+
+// The LoRaWAN devices table reads these from the link
+const lorawanDevicesParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  connection: "string?",
+} satisfies Redirect["params"];
+
+// The scenes table reads these from the link
+const scenesTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  floor: "string?",
+  area: "string?",
+  device: "string?",
+  entity: "string?",
+  label: "string?",
+  category: "string?",
+  assistants: "string?",
+} satisfies Redirect["params"];
+
+// The scripts table reads these from the link
+const scriptsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  floor: "string?",
+  area: "string?",
+  device: "string?",
+  entity: "string?",
+  label: "string?",
+  category: "string?",
+  assistants: "string?",
+  blueprint: "string?",
+} satisfies Redirect["params"];
+
+// The blueprints table reads these from the link
+const blueprintsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The tags table reads these from the link
+const tagsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+} satisfies Redirect["params"];
+
+// The statistics table reads these from the link
+const statisticsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The States tool reads these from the link
+const toolsStateParams = {
+  search: "string?",
+  floor: "string?",
+  area: "string?",
+  area_match: "string?",
+  device: "string?",
+  device_match: "string?",
+  entity: "string?",
+  entity_match: "string?",
+  device_class: "string?",
+  device_class_match: "string?",
+  domain: "string?",
+  domain_match: "string?",
+  entity_domain: "string?",
+  entity_domain_match: "string?",
+  label: "string?",
+  label_match: "string?",
+  state: "string?",
+  state_match: "string?",
+  attribute: "string?",
+  open: "string?",
+  view: "string?",
+  sort: "string?",
+  direction: "string?",
+  sidebar: "string?",
+  filters: "string?",
+  no_area: "string?",
+  no_device: "string?",
+  no_device_class: "string?",
+  no_label: "string?",
+} satisfies Redirect["params"];
+
+// The application credentials table reads these from the link
+const applicationCredentialsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+} satisfies Redirect["params"];
+
+// The devices table reads these from the link
+const devicesTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  status: "string?",
+  floor: "string?",
+  area: "string?",
+  domain: "string?",
+  label: "string?",
+  config_entry: "string?",
+  sub_entry: "string?",
+} satisfies Redirect["params"];
+
+// The entities table reads these from the link
+const entitiesTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  status: "string?",
+  floor: "string?",
+  area: "string?",
+  device: "string?",
+  device_class: "string?",
+  domain: "string?",
+  entity_domain: "string?",
+  label: "string?",
+  assistants: "string?",
+  config_entry: "string?",
+  sub_entry: "string?",
+} satisfies Redirect["params"];
+
+// The automations table reads these from the link
+const automationsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  floor: "string?",
+  area: "string?",
+  device: "string?",
+  entity: "string?",
+  label: "string?",
+  category: "string?",
+  assistants: "string?",
+  blueprint: "string?",
+} satisfies Redirect["params"];
+
 export const getMyRedirects = (): Redirects => ({
   application_credentials: {
     redirect: "/config/application_credentials",
+    params: applicationCredentialsTableParams,
+  },
+  tools_assist: {
+    redirect: "/config/tools/assist",
+  },
+  tools_debug: {
+    redirect: "/config/tools/debug",
+  },
+  tools_states: {
+    redirect: "/config/tools/state",
+    params: toolsStateParams,
+  },
+  tools_action_history: {
+    component: "logbook",
+    redirect: "/config/tools/action-history",
+  },
+  tools_actions: {
+    redirect: "/config/tools/action",
+  },
+  tools_perform_action: {
+    redirect: "/config/tools/action",
+    params: {
+      service: "string",
+    },
+  },
+  tools_template: {
+    redirect: "/config/tools/template",
+  },
+  tools_events: {
+    redirect: "/config/tools/event",
+  },
+  tools_statistics: {
+    redirect: "/config/tools/statistics",
+    params: statisticsTableParams,
+  },
+  tools_yaml: {
+    redirect: "/config/tools/yaml",
   },
   developer_assist: {
-    redirect: "/config/developer-tools/assist",
+    redirect: "/config/tools/assist",
   },
   developer_debug: {
-    redirect: "/config/developer-tools/debug",
+    redirect: "/config/tools/debug",
   },
   developer_states: {
-    redirect: "/config/developer-tools/state",
+    redirect: "/config/tools/state",
+    params: toolsStateParams,
   },
   developer_services: {
-    redirect: "/config/developer-tools/action",
+    redirect: "/config/tools/action",
   },
   developer_call_service: {
-    redirect: "/config/developer-tools/action",
+    redirect: "/config/tools/action",
     params: {
       service: "string",
     },
   },
   developer_template: {
-    redirect: "/config/developer-tools/template",
+    redirect: "/config/tools/template",
   },
   developer_events: {
-    redirect: "/config/developer-tools/event",
+    redirect: "/config/tools/event",
   },
   developer_statistics: {
-    redirect: "/config/developer-tools/statistics",
+    redirect: "/config/tools/statistics",
   },
   server_controls: {
-    redirect: "/config/developer-tools/yaml",
+    redirect: "/config/tools/yaml",
   },
   calendar: {
     component: "calendar",
     redirect: "/calendar",
+    params: {
+      add_event: "string?",
+      entity_id: "string?",
+      summary: "string?",
+      start: "string?",
+      end: "string?",
+      description: "string?",
+      location: "string?",
+      rrule: "string?",
+    },
+  },
+  todo: {
+    component: "todo",
+    redirect: "/todo",
+    params: {
+      add_item: "string?",
+      entity_id: "string?",
+      summary: "string?",
+      description: "string?",
+      due: "string?",
+    },
   },
   companion_app: {
     redirect: "#external-app-configuration",
@@ -65,7 +346,12 @@ export const getMyRedirects = (): Redirects => ({
   config: {
     redirect: "/config/dashboard",
   },
+  link: {
+    component: "cloud",
+    redirect: "/config/cloud",
+  },
   cloud: {
+    // Old key of link, still used by existing links and my.home-assistant.io
     component: "cloud",
     redirect: "/config/cloud",
   },
@@ -85,10 +371,15 @@ export const getMyRedirects = (): Redirects => ({
     redirect: "/config/integrations/integration",
     params: {
       domain: "string",
+      search: "string?",
     },
   },
   integrations: {
-    redirect: "/config/integrations",
+    redirect: "/config/integrations/dashboard",
+    params: {
+      search: "string?",
+      status: "string?",
+    },
   },
   config_mqtt: {
     component: "mqtt",
@@ -110,6 +401,15 @@ export const getMyRedirects = (): Redirects => ({
     component: "thread",
     redirect: "/config/thread",
   },
+  config_lorawan: {
+    component: "lorawan",
+    redirect: "/config/lorawan/overview",
+  },
+  lorawan_devices: {
+    component: "lorawan",
+    redirect: "/config/lorawan/devices",
+    params: lorawanDevicesParams,
+  },
   add_zigbee_device: {
     component: "zha",
     redirect: "/config/zha/add",
@@ -125,46 +425,75 @@ export const getMyRedirects = (): Redirects => ({
   bluetooth_advertisement_monitor: {
     component: "bluetooth",
     redirect: "/config/bluetooth/advertisement-monitor",
+    params: bluetoothTableParams,
   },
   bluetooth_connection_monitor: {
     component: "bluetooth",
     redirect: "/config/bluetooth/connection-monitor",
+    params: bluetoothTableParams,
   },
   bluetooth_visualization: {
     component: "bluetooth",
     redirect: "/config/bluetooth/visualization",
   },
+  config_ai: {
+    redirect: "/config/ai",
+  },
   config_ai_task: {
-    redirect: "/config/general/#ai-task",
+    redirect: "/config/ai",
   },
   config_bluetooth: {
     component: "bluetooth",
     redirect: "/config/bluetooth",
   },
+  config_connectivity: {
+    redirect: "/config/connectivity",
+  },
   config_dhcp: {
     component: "dhcp",
     redirect: "/config/dhcp",
+    params: discoveryTableParams,
   },
   config_energy: {
     component: "energy",
     redirect: "/config/energy",
   },
+  config_infrared: {
+    redirect: "/config/infrared",
+  },
+  config_modbus: {
+    component: "modbus",
+    redirect: "/config/modbus",
+  },
+  config_radiofrequency: {
+    component: "radio_frequency",
+    redirect: "/config/radio-frequency",
+  },
+  config_serial: {
+    component: "usb",
+    redirect: "/config/serial",
+  },
   config_ssdp: {
     component: "ssdp",
     redirect: "/config/ssdp",
+    params: discoveryTableParams,
   },
   config_zeroconf: {
     component: "zeroconf",
     redirect: "/config/zeroconf",
+    params: discoveryTableParams,
   },
   devices: {
     redirect: "/config/devices/dashboard",
+    params: devicesTableParams,
   },
   entities: {
     redirect: "/config/entities",
+    params: entitiesTableParams,
   },
   labels: {
     redirect: "/config/labels",
+    params: labelsTableParams,
   },
   energy: {
     component: "energy",
@@ -183,21 +512,26 @@ export const getMyRedirects = (): Redirects => ({
   blueprints: {
     component: "blueprint",
     redirect: "/config/blueprint/dashboard",
+    params: blueprintsTableParams,
   },
   automations: {
     component: "automation",
     redirect: "/config/automation/dashboard",
+    params: automationsTableParams,
   },
   scenes: {
     component: "scene",
     redirect: "/config/scene/dashboard",
+    params: scenesTableParams,
   },
   scripts: {
     component: "script",
     redirect: "/config/script/dashboard",
+    params: scriptsTableParams,
   },
   helpers: {
     redirect: "/config/helpers",
+    params: helpersTableParams,
   },
   labs: {
     redirect: "/config/labs",
@@ -209,6 +543,7 @@ export const getMyRedirects = (): Redirects => ({
   tags: {
     component: "tag",
     redirect: "/config/tags",
+    params: tagsTableParams,
   },
   voice_assistants: {
     redirect: "/config/voice-assistants",
@@ -216,10 +551,12 @@ export const getMyRedirects = (): Redirects => ({
   lovelace_dashboards: {
     component: "lovelace",
     redirect: "/config/lovelace/dashboards",
+    params: dashboardsTableParams,
   },
   lovelace_resources: {
     component: "lovelace",
     redirect: "/config/lovelace/resources",
+    params: dashboardResourcesTableParams,
   },
   oauth: {
     redirect: "/auth/external/callback",
@@ -240,6 +577,7 @@ export const getMyRedirects = (): Redirects => ({
   },
   users: {
     redirect: "/config/users",
+    params: usersTableParams,
   },
   general: {
     redirect: "/config/general",
@@ -248,6 +586,10 @@ export const getMyRedirects = (): Redirects => ({
     redirect: "/config/logs",
     params: {
       provider: "string?",
+      search: "string?",
+      integration: "string?",
+      level: "string?",
+      raw: "string?",
     },
   },
   repairs: {
@@ -285,6 +627,15 @@ export const getMyRedirects = (): Redirects => ({
   profile_security: {
     redirect: "/profile/security",
   },
+  profile_preferences: {
+    redirect: "/profile/preferences",
+  },
+  profile_localization: {
+    redirect: "/profile/localization",
+  },
+  profile_browser: {
+    redirect: "/profile/browser",
+  },
   profile: {
     redirect: "/profile",
   },
@@ -296,8 +647,20 @@ export const getMyRedirects = (): Redirects => ({
     component: "history",
     redirect: "/history",
   },
+  maintenance: {
+    redirect: "/maintenance",
+  },
   overview: {
     redirect: "/home/overview",
+  },
+  climate: {
+    redirect: "/climate",
+  },
+  lights: {
+    redirect: "/light",
+  },
+  security: {
+    redirect: "/security",
   },
   media_browser: {
     component: "media_source",
@@ -306,6 +669,7 @@ export const getMyRedirects = (): Redirects => ({
   backup_list: {
     component: "backup",
     redirect: "/config/backup/backups",
+    params: backupsTableParams,
   },
   backup_config: {
     component: "backup",
@@ -336,12 +700,24 @@ export const getMyRedirects = (): Redirects => ({
     redirect: "/config/info",
   },
   supervisor_store: {
+    component: "hassio",
     redirect: "/config/apps/available",
   },
+  supervisor_apps: {
+    component: "hassio",
+    redirect: "/config/apps",
+  },
   supervisor_addons: {
+    component: "hassio",
+    redirect: "/config/apps",
+  },
+  supervisor: {
+    // Supervisor panel was removed in 2026.2, fallback to apps
+    component: "hassio",
     redirect: "/config/apps",
   },
   supervisor_app: {
+    component: "hassio",
     redirect: "/config/app",
     params: {
       app: "string",
@@ -351,6 +727,7 @@ export const getMyRedirects = (): Redirects => ({
     },
   },
   supervisor_addon: {
+    component: "hassio",
     redirect: "/config/app",
     params: {
       addon: "string",
@@ -360,27 +737,62 @@ export const getMyRedirects = (): Redirects => ({
     },
   },
   supervisor_add_addon_repository: {
+    component: "hassio",
     redirect: "/config/apps/available",
     params: {
       repository_url: "url",
     },
   },
   hacs_repository: {
-    component: "hacs",
-    redirect: "/hacs/_my_redirect/hacs_repository",
+    component: "marketplace",
+    redirect: "/marketplace/_my_redirect/hacs_repository",
     params: {
       owner: "string",
       repository: "string",
       category: "string?",
     },
   },
-  lights: {
-    redirect: "/lights",
+  marketplace_repository: {
+    component: "marketplace",
+    redirect: "/marketplace/_my_redirect/marketplace_repository",
+    params: {
+      owner: "string",
+      repository: "string",
+      category: "string?",
+    },
+  },
+  marketplace_discover: {
+    component: "marketplace",
+    redirect: "/marketplace/discover",
+  },
+  marketplace_browse: {
+    component: "marketplace",
+    redirect: "/marketplace/browse",
+    params: marketplaceTableParams,
+  },
+  marketplace_installed: {
+    component: "marketplace",
+    redirect: "/marketplace/installed",
+    params: marketplaceTableParams,
+  },
+  marketplace_repositories: {
+    component: "marketplace",
+    redirect: "/marketplace/repositories",
   },
 });
 
 const getRedirect = (path: string): Redirect | undefined =>
   getMyRedirects()?.[path];
+
+// The backups table reads these from the link
+const backupsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+  type: "string?",
+  location: "string?",
+} satisfies Redirect["params"];
 
 export type ParamType = "url" | "string" | "string?";
 
@@ -394,11 +806,35 @@ export interface Redirect {
   optional_params?: Record<string, ParamType>;
 }
 
+// The dashboards table reads these from the link
+const dashboardsTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+  group: "string?",
+} satisfies Redirect["params"];
+
+// The dashboard resources table reads these from the link
+const dashboardResourcesTableParams = {
+  search: "string?",
+  sort: "string?",
+  direction: "string?",
+} satisfies Redirect["params"];
+
 @customElement("ha-panel-my")
 class HaPanelMy extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public route!: Route;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: HomeAssistantInternationalization;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: HomeAssistantConfig;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   @state() public _error?: string;
 
@@ -410,20 +846,8 @@ class HaPanelMy extends LitElement {
       1,
       this.route.path.endsWith("/") ? this.route.path.length - 1 : undefined
     );
-    const hasSupervisor = isComponentLoaded(this.hass, "hassio");
 
     this._redirect = getRedirect(path);
-
-    if (path.startsWith("supervisor") && this._redirect === undefined) {
-      if (!hasSupervisor) {
-        this._error = "no_supervisor";
-        return;
-      }
-      navigate(`/hassio/_my_redirect/${path}${window.location.search}`, {
-        replace: true,
-      });
-      return;
-    }
 
     if (!this._redirect) {
       this._error = "not_supported";
@@ -431,8 +855,10 @@ class HaPanelMy extends LitElement {
     }
 
     if (this._redirect.redirect === "#external-app-configuration") {
-      if (this.hass.auth.external?.config.hasSettingsScreen) {
-        this.hass.auth.external!.fireMessage({ type: "config_screen/show" });
+      if (this._hassConfig.auth.external?.config.hasSettingsScreen) {
+        this._hassConfig.auth.external!.fireMessage({
+          type: "config_screen/show",
+        });
         return;
       }
       this._error = "not_app";
@@ -441,21 +867,32 @@ class HaPanelMy extends LitElement {
 
     if (
       this._redirect.component &&
-      !isComponentLoaded(this.hass, this._redirect.component)
+      !isComponentLoaded(this._hassConfig.config, this._redirect.component)
     ) {
-      this.hass.loadBackendTranslation("title", this._redirect.component);
-      this._error = "no_component";
+      this._i18n.loadBackendTranslation("title", this._redirect.component);
+      this._error =
+        this._redirect.component === "hassio"
+          ? "no_supervisor"
+          : "no_component";
       const component = this._redirect.component;
       if ((PROTOCOL_INTEGRATIONS as readonly string[]).includes(component)) {
         const params = extractSearchParamsObject();
-        this.hass
+        this._i18n
           .loadFragmentTranslation("config")
           .then()
           .then(() => {
-            protocolIntegrationPicked(this, this.hass, component, {
-              domain: params.domain,
-              brand: params.brand,
-            });
+            protocolIntegrationPicked(
+              this,
+              this._api.callWS,
+              this._i18n.localize,
+              this._i18n.loadBackendTranslation,
+              this._hassConfig.config,
+              component,
+              {
+                domain: params.domain,
+                brand: params.brand,
+              }
+            );
           });
       }
       return;
@@ -482,68 +919,79 @@ class HaPanelMy extends LitElement {
       switch (this._error) {
         case "not_supported":
           error =
-            this.hass.localize("ui.panel.my.not_supported", {
+            this._i18n.localize("ui.panel.my.not_supported", {
               link: html`<a
                 target="_blank"
                 rel="noreferrer noopener"
                 href="https://my.home-assistant.io/faq.html#supported-pages"
-                >${this.hass.localize("ui.panel.my.faq_link")}</a
+                >${this._i18n.localize("ui.panel.my.faq_link")}</a
               >`,
             }) || "This redirect is not supported.";
           break;
         case "no_component":
           error =
-            this.hass.localize("ui.panel.my.component_not_loaded", {
+            this._i18n.localize("ui.panel.my.component_not_loaded", {
               integration: html`<a
                 target="_blank"
                 rel="noreferrer noopener"
                 href=${documentationUrl(
-                  this.hass,
+                  this._hassConfig,
                   `/integrations/${this._redirect!.component!}`
                 )}
                 >${domainToName(
-                  this.hass.localize,
+                  this._i18n.localize,
                   this._redirect!.component!
                 )}</a
               >`,
             }) || "This redirect is not supported.";
           break;
         case "no_supervisor":
-          error = this.hass.localize("ui.panel.my.no_supervisor", {
+          error = this._i18n.localize("ui.panel.my.no_supervisor", {
             docs_link: html`<a
               target="_blank"
               rel="noreferrer noopener"
-              href=${documentationUrl(this.hass, "/installation")}
-              >${this.hass.localize("ui.panel.my.documentation")}</a
+              href=${documentationUrl(this._hassConfig, "/installation")}
+              >${this._i18n.localize("ui.panel.my.documentation")}</a
             >`,
           });
           break;
         case "not_app":
-          error = this.hass.localize("ui.panel.my.not_app", {
+          error = this._i18n.localize("ui.panel.my.not_app", {
             link: html`<a
               target="_blank"
               rel="noreferrer noopener"
               href="https://companion.home-assistant.io/download"
-              >${this.hass.localize("ui.panel.my.download_app")}</a
+              >${this._i18n.localize("ui.panel.my.download_app")}</a
             >`,
           });
           break;
         case "url_error":
-          error = this.hass.localize("ui.panel.my.url_error");
+          error = this._i18n.localize("ui.panel.my.url_error");
           break;
         default:
-          error = this.hass.localize("ui.panel.my.error") || "Unknown error";
+          error = this._i18n.localize("ui.panel.my.error") || "Unknown error";
       }
-      return html`<hass-error-screen
-        .error=${error}
-        .hass=${this.hass}
-      ></hass-error-screen>`;
+      return html`<hass-error-screen .error=${error}></hass-error-screen>`;
     }
     return nothing;
   }
 
   private _createRedirectUrl(): string {
     const params = extractSearchParamsObject();
+
+    // The Marketplace took over HACS, links to its integration page still say hacs
+    if (
+      this._redirect!.redirect === "/config/integrations/integration" &&
+      params.domain === "hacs"
+    ) {
+      const marketplaceParams = new URLSearchParams(
+        this._createRedirectParams()
+      );
+
+      marketplaceParams.set("domain", "marketplace");
+
+      return `${this._redirect!.redirect}?${marketplaceParams}`;
+    }
 
     // Special case for supervisor_app/supervisor_addon: use path-based URL
     // Support both "app" (new) and "addon" (legacy) parameters
@@ -572,22 +1020,24 @@ class HaPanelMy extends LitElement {
     }
     const resultParams = {};
     for (const [key, type] of Object.entries(this._redirect!.params || {})) {
-      if (!params[key] && type.endsWith("?")) {
+      const value = params[key];
+      if (!value && type.endsWith("?")) {
         continue;
       }
-      if (!params[key] || !this._checkParamType(type, params[key])) {
+      if (!value || !this._checkParamType(type, value)) {
         throw Error();
       }
-      resultParams[key] = params[key];
+      resultParams[key] = value;
     }
     for (const [key, type] of Object.entries(
       this._redirect!.optional_params || {}
     )) {
-      if (params[key]) {
-        if (!this._checkParamType(type, params[key])) {
+      const value = params[key];
+      if (value) {
+        if (!this._checkParamType(type, value)) {
           throw Error();
         }
-        resultParams[key] = params[key];
+        resultParams[key] = value;
       }
     }
     return Object.keys(resultParams).length
@@ -601,11 +1051,12 @@ class HaPanelMy extends LitElement {
     }
     const resultParams = {};
     for (const [key, type] of Object.entries(this._redirect!.optional_params)) {
-      if (params[key]) {
-        if (!this._checkParamType(type, params[key])) {
+      const value = params[key];
+      if (value) {
+        if (!this._checkParamType(type, value)) {
           throw Error();
         }
-        resultParams[key] = params[key];
+        resultParams[key] = value;
       }
     }
     return Object.keys(resultParams).length

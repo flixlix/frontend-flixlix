@@ -1,13 +1,28 @@
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
 import { css, html, LitElement, nothing } from "lit";
 
-import "../../../../../../components/ha-fade-in";
+import { consume } from "../../../../../../common/decorators/consume";
+import { blankBeforePercent } from "../../../../../../common/translations/blank_before_percent";
+import "../../../../../../components/animation/ha-fade-in";
 import "../../../../../../components/ha-spinner";
+import "../../../../../../components/progress/ha-progress-ring";
+import { internationalizationContext } from "../../../../../../data/context";
+import type { FrontendLocaleData } from "../../../../../../data/translation";
 import { WakeLockMixin } from "../../../../../../mixins/wakelock-mixin";
 
 @customElement("zwave-js-add-node-loading")
 export class ZWaveJsAddNodeLoading extends WakeLockMixin(LitElement) {
+  @state()
+  @consume({
+    context: internationalizationContext,
+    subscribe: true,
+    transform: ({ locale }) => locale,
+  })
+  private _locale!: FrontendLocaleData;
+
   @property() public description?: string;
+
+  @property({ type: Number }) public progress?: number;
 
   @property({ type: Number }) public delay = 0;
 
@@ -15,7 +30,17 @@ export class ZWaveJsAddNodeLoading extends WakeLockMixin(LitElement) {
     return html`
       <ha-fade-in .delay=${this.delay}>
         <div class="loading">
-          <ha-spinner size="large"></ha-spinner>
+          ${
+            this.progress !== undefined
+              ? html`
+                  <ha-progress-ring size="large" .value=${this.progress}>
+                    ${Math.round(this.progress)}${blankBeforePercent(
+                      this._locale
+                    )}%
+                  </ha-progress-ring>
+                `
+              : html`<ha-spinner size="large"></ha-spinner>`
+          }
         </div>
         ${this.description ? html`<p>${this.description}</p>` : nothing}
       </ha-fade-in>

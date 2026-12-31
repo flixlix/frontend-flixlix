@@ -1,54 +1,58 @@
-import { css, html, LitElement } from "lit";
+import type { HassConfig, HassEntityState } from "home-assistant-js-websocket";
+import { css, html, LitElement, nothing } from "lit";
 import { customElement, property, state } from "lit/decorators";
-import type { HomeAssistant } from "../../types";
+import { consume } from "../../common/decorators/consume";
+import { consumeEntityState } from "../../common/decorators/consume-context-entry";
+import { configContext } from "../../data/context";
 import {
   computeShowHistoryComponent,
   computeShowLogBookComponent,
 } from "./const";
 import "./ha-more-info-history";
 import "./ha-more-info-logbook";
-import { getSensorNumericDeviceClasses } from "../../data/sensor";
 
 @customElement("ha-more-info-history-and-logbook")
 export class MoreInfoHistoryAndLogbook extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public entityId!: string;
 
-  @state() private _sensorNumericDeviceClasses?: string[] = [];
+  @state()
+  @consume({
+    context: configContext,
+    subscribe: true,
+    transform: (value) => value?.config,
+  })
+  private _hassConfig?: HassConfig;
 
-  private async _loadNumericDeviceClasses() {
-    const deviceClasses = await getSensorNumericDeviceClasses(this.hass);
-    this._sensorNumericDeviceClasses = deviceClasses.numeric_device_classes;
-  }
-
-  protected firstUpdated(changedProps) {
-    super.firstUpdated(changedProps);
-    this._loadNumericDeviceClasses();
-  }
+  @state()
+  @consumeEntityState({ entityIdPath: ["entityId"] })
+  private _stateObj?: HassEntityState | null;
 
   protected render() {
+    if (!this._hassConfig) {
+      return nothing;
+    }
     return html`
-      ${computeShowHistoryComponent(this.hass, this.entityId)
-        ? html`
-            <ha-more-info-history
-              .hass=${this.hass}
-              .entityId=${this.entityId}
-            ></ha-more-info-history>
-          `
-        : ""}
-      ${computeShowLogBookComponent(
-        this.hass,
-        this.entityId,
-        this._sensorNumericDeviceClasses
-      )
-        ? html`
-            <ha-more-info-logbook
-              .hass=${this.hass}
-              .entityId=${this.entityId}
-            ></ha-more-info-logbook>
-          `
-        : ""}
+      ${
+        computeShowHistoryComponent(this._hassConfig, this.entityId)
+          ? html`
+              <ha-more-info-history
+                .entityId=${this.entityId}
+              ></ha-more-info-history>
+            `
+          : ""
+      }
+      ${
+        computeShowLogBookComponent(
+          this._hassConfig,
+          this._stateObj ?? undefined
+        )
+          ? html`
+              <ha-more-info-logbook
+                .entityId=${this.entityId}
+              ></ha-more-info-logbook>
+            `
+          : ""
+      }
     `;
   }
 

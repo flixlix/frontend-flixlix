@@ -4,7 +4,6 @@ import { ensureArray } from "../../../../../common/array/ensure-array";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import type { Action, ChooseAction, Option } from "../../../../../data/script";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
 import "../../option/ha-automation-option";
 import type HaAutomationOption from "../../option/ha-automation-option";
 import "../../option/ha-automation-option-row";
@@ -15,8 +14,6 @@ import type { ActionElement } from "../ha-automation-action-row";
 
 @customElement("ha-automation-action-choose")
 export class HaChooseAction extends LitElement implements ActionElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ type: Boolean }) public disabled = false;
 
   @property({ attribute: false }) public action!: ChooseAction;
@@ -43,28 +40,29 @@ export class HaChooseAction extends LitElement implements ActionElement {
 
     return html`
       <ha-automation-option
+        path-key="choose"
         .options=${options}
         .disabled=${this.disabled}
         @value-changed=${this._optionsChanged}
-        .hass=${this.hass}
         .narrow=${this.narrow}
         .optionsInSidebar=${this.indent}
         .showDefaultActions=${this._showDefault || !!action.default}
         @show-default-actions=${this._addDefault}
       ></ha-automation-option>
 
-      ${this._showDefault || action.default
-        ? html`
-            <ha-automation-option-row
-              .defaultActions=${(ensureArray(action.default) || []) as Action[]}
-              .narrow=${this.narrow}
-              .disabled=${this.disabled}
-              .hass=${this.hass}
-              .optionsInSidebar=${this.indent}
-              @value-changed=${this._defaultChanged}
-            ></ha-automation-option-row>
-          `
-        : nothing}
+      ${
+        this._showDefault || action.default
+          ? html`
+              <ha-automation-option-row
+                .defaultActions=${(ensureArray(action.default) || []) as Action[]}
+                .narrow=${this.narrow}
+                .disabled=${this.disabled}
+                .optionsInSidebar=${this.indent}
+                @value-changed=${this._defaultChanged}
+              ></ha-automation-option-row>
+            `
+          : nothing
+      }
     `;
   }
 

@@ -1,5 +1,6 @@
+import { HasSlotController } from "@home-assistant/webawesome/dist/internal/slot";
 import type { TemplateResult } from "lit";
-import { css, html, LitElement } from "lit";
+import { css, html, LitElement, nothing } from "lit";
 import { customElement, property } from "lit/decorators";
 
 @customElement("ha-settings-row")
@@ -11,22 +12,33 @@ export class HaSettingsRow extends LitElement {
   @property({ type: Boolean, attribute: "three-line" })
   public threeLine = false;
 
-  @property({ type: Boolean, attribute: "wrap-heading", reflect: true })
-  public wrapHeading = false;
-
   @property({ type: Boolean, reflect: true }) public empty = false;
 
+  private readonly _hasSlotController = new HasSlotController(
+    this,
+    "description"
+  );
+
   protected render(): TemplateResult {
+    const hasDescription = this._hasSlotController.test("description");
+
     return html`
       <div class="prefix-wrap">
         <slot name="prefix"></slot>
         <div
           class="body"
-          ?two-line=${!this.threeLine}
+          part="heading"
+          ?two-line=${!this.threeLine && hasDescription}
           ?three-line=${this.threeLine}
         >
           <slot name="heading"></slot>
-          <div class="secondary"><slot name="description"></slot></div>
+          ${
+            hasDescription
+              ? html`<span class="secondary"
+                  ><slot name="description"></slot
+                ></span>`
+              : nothing
+          }
         </div>
       </div>
       <div class="content">
@@ -63,25 +75,14 @@ export class HaSettingsRow extends LitElement {
     .body[three-line] {
       min-height: 88px;
     }
-    :host(:not([wrap-heading])) body > * {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
     .body > .secondary {
       display: block;
       padding-top: var(--ha-space-1);
-      font-family: var(
-        --mdc-typography-body2-font-family,
-        var(--mdc-typography-font-family, var(--ha-font-family-body))
-      );
-      font-size: var(--mdc-typography-body2-font-size, var(--ha-font-size-s));
+      font-family: var(--ha-font-family-body);
+      font-size: var(--ha-font-size-s);
       -webkit-font-smoothing: var(--ha-font-smoothing);
       -moz-osx-font-smoothing: var(--ha-moz-osx-font-smoothing);
-      font-weight: var(
-        --mdc-typography-body2-font-weight,
-        var(--ha-font-weight-normal)
-      );
+      font-weight: var(--ha-font-weight-normal);
       line-height: normal;
       color: var(--secondary-text-color);
     }

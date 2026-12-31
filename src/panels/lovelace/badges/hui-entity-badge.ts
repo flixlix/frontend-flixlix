@@ -1,29 +1,47 @@
 import { mdiAlertCircle } from "@mdi/js";
-import type { HassEntity } from "home-assistant-js-websocket";
+import type { HassEntityState } from "home-assistant-js-websocket";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators";
+import { customElement, state } from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
 import { styleMap } from "lit/directives/style-map";
 import memoizeOne from "memoize-one";
 import { computeCssColor } from "../../../common/color/compute-color";
 import { hsv2rgb, rgb2hex, rgb2hsv } from "../../../common/color/convert-color";
+import { consume } from "../../../common/decorators/consume";
+import {
+  consumeEntityState,
+  consumeLocalize,
+} from "../../../common/decorators/consume-context-entry";
+import { fireEvent } from "../../../common/dom/fire_event";
 import { computeDomain } from "../../../common/entity/compute_domain";
-import { computeStateDomain } from "../../../common/entity/compute_state_domain";
+import { isEmptyEntityContent } from "../../../common/entity/entity_content";
 import { stateActive } from "../../../common/entity/state_active";
 import { stateColorCss } from "../../../common/entity/state_color";
+import type { LocalizeFunc } from "../../../common/translations/localize";
+import "../../../components/entity/ha-entity-content";
 import "../../../components/ha-badge";
-import "../../../components/ha-ripple";
 import "../../../components/ha-state-icon";
 import "../../../components/ha-svg-icon";
-import { cameraUrlWithWidthHeight } from "../../../data/camera";
+import {
+  brandsAccessTokenContext,
+  connectionContext,
+  formattersContext,
+} from "../../../data/context";
 import type { ActionHandlerEvent } from "../../../data/lovelace/action_handler";
-import type { HomeAssistant } from "../../../types";
+import type {
+  HomeAssistant,
+  HomeAssistantConnection,
+  HomeAssistantFormatters,
+} from "../../../types";
+import {
+  getTileImageUrl,
+  hasTileCardAction,
+} from "../cards/tile/tile-card-helpers";
 import { actionHandler } from "../common/directives/action-handler-directive";
-import { computeLovelaceEntityName } from "../common/entity/compute-lovelace-entity-name";
 import { findEntities } from "../common/find-entities";
-import { handleAction } from "../common/handle-action";
 import { hasAction } from "../common/has-action";
-import type { LovelaceBadge, LovelaceBadgeEditor } from "../types";
+import type { LovelaceBadge, LovelaceConfigEditor } from "../types";
+import { migrateEntityBadgeConfig } from "./entity-badge-helpers";
 import type { EntityBadgeConfig } from "./types";
 
 export const DISPLAY_TYPES = ["minimal", "standard", "complete"] as const;
@@ -32,36 +50,15 @@ export const DEFAULT_DISPLAY_TYPE: DisplayType = "standard";
 
 export const DEFAULT_CONFIG: EntityBadgeConfig = {
   type: "entity",
-  show_name: false,
-  show_state: true,
   show_icon: true,
-};
-
-export const migrateLegacyEntityBadgeConfig = (
-  config: EntityBadgeConfig
-): EntityBadgeConfig => {
-  const newConfig = { ...config };
-  if (config.display_type) {
-    if (config.show_name === undefined) {
-      if (config.display_type === "complete") {
-        newConfig.show_name = true;
-      }
-    }
-    if (config.show_state === undefined) {
-      if (config.display_type === "minimal") {
-        newConfig.show_state = false;
-      }
-    }
-    delete newConfig.display_type;
-  }
-  return newConfig;
 };
 
 @customElement("hui-entity-badge")
 export class HuiEntityBadge extends LitElement implements LovelaceBadge {
-  public static async getConfigElement(): Promise<LovelaceBadgeEditor> {
-    await import("../editor/config-elements/hui-entity-badge-editor");
-    return document.createElement("hui-entity-badge-editor");
+  public static async getConfigEditor(): Promise<LovelaceConfigEditor> {
+    const editor =
+      await import("../editor/config-elements/hui-entity-badge-editor");
+    return new editor.EntityBadgeEditor();
   }
 
   public static getStubConfig(
@@ -85,28 +82,54 @@ export class HuiEntityBadge extends LitElement implements LovelaceBadge {
     };
   }
 
-  @property({ attribute: false }) public hass?: HomeAssistant;
+  public static getDefaultConfig(): Partial<EntityBadgeConfig> {
+    return DEFAULT_CONFIG;
+  }
 
   @state() protected _config?: EntityBadgeConfig;
+
+  @state()
+  @consumeEntityState({ entityIdPath: ["_config", "entity"] })
+  private _stateObj?: HassEntityState | null;
+
+  @state()
+  @consumeLocalize()
+  private _localize!: LocalizeFunc;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: ({ formatEntityName }) => formatEntityName,
+  })
+  private _formatEntityName!: HomeAssistantFormatters["formatEntityName"];
+
+  @state()
+  @consume({
+    context: connectionContext,
+    subscribe: true,
+    transform: ({ hassUrl }) => hassUrl,
+  })
+  private _hassUrl!: HomeAssistantConnection["hassUrl"];
+
+  @state()
+  @consume({ context: brandsAccessTokenContext, subscribe: true })
+  // @ts-ignore re-render trigger only, its value is never read
+  private _brandsAccessToken?: string;
 
   public setConfig(config: EntityBadgeConfig): void {
     this._config = {
       ...DEFAULT_CONFIG,
-      ...migrateLegacyEntityBadgeConfig(config),
+      ...migrateEntityBadgeConfig(config),
     };
   }
 
   get hasAction() {
-    return (
-      !this._config?.tap_action ||
-      hasAction(this._config?.tap_action) ||
-      hasAction(this._config?.hold_action) ||
-      hasAction(this._config?.double_tap_action)
-    );
+    return hasTileCardAction(this._config);
   }
 
   private _computeStateColor = memoizeOne(
-    (stateObj: HassEntity, color?: string) => {
+    (stateObj: HassEntityState, color?: string) => {
       // Use custom color if active
       if (color) {
         return stateActive(stateObj) ? computeCssColor(color) : undefined;
@@ -136,34 +159,19 @@ export class HuiEntityBadge extends LitElement implements LovelaceBadge {
     }
   );
 
-  private _getImageUrl(stateObj: HassEntity): string | undefined {
-    const entityPicture =
-      stateObj.attributes.entity_picture_local ||
-      stateObj.attributes.entity_picture;
-
-    if (!entityPicture) return undefined;
-
-    let imageUrl = this.hass!.hassUrl(entityPicture);
-    if (computeStateDomain(stateObj) === "camera") {
-      imageUrl = cameraUrlWithWidthHeight(imageUrl, 32, 32);
-    }
-
-    return imageUrl;
-  }
-
   protected render() {
-    if (!this._config || !this.hass) {
+    if (!this._config) {
       return nothing;
     }
 
     const entityId = this._config.entity;
-    const stateObj = entityId ? this.hass.states[entityId] : undefined;
+    const stateObj = this._stateObj;
 
     if (!stateObj) {
       return html`
         <ha-badge .label=${entityId} class="error">
           <ha-svg-icon slot="icon" .path=${mdiAlertCircle}></ha-svg-icon>
-          ${this.hass.localize("ui.badge.entity.not_found")}
+          ${this._localize("ui.badge.entity.not_found")}
         </ha-badge>
       `;
     }
@@ -175,33 +183,18 @@ export class HuiEntityBadge extends LitElement implements LovelaceBadge {
       "--badge-color": color,
     };
 
-    const name = computeLovelaceEntityName(
-      this.hass,
-      stateObj,
-      this._config.name
-    );
-
-    const stateDisplay = html`
-      <state-display
-        .stateObj=${stateObj}
-        .hass=${this.hass}
-        .content=${this._config.state_content}
-        .name=${name}
-      >
-      </state-display>
-    `;
-
-    const showState = this._config.show_state;
-    const showName = this._config.show_name;
+    const { label, content } = this._config;
+    const showContent = !isEmptyEntityContent(content);
+    const showLabel =
+      showContent && label !== undefined && !isEmptyEntityContent(label);
     const showIcon = this._config.show_icon;
     const showEntityPicture = this._config.show_entity_picture;
 
     const imageUrl = showEntityPicture
-      ? this._getImageUrl(stateObj)
+      ? getTileImageUrl(this._hassUrl, stateObj, 32)
       : undefined;
 
-    const label = showState && showName ? name : undefined;
-    const content = showState ? stateDisplay : showName ? name : undefined;
+    const name = this._formatEntityName(stateObj, undefined);
 
     return html`
       <ha-badge
@@ -211,30 +204,57 @@ export class HuiEntityBadge extends LitElement implements LovelaceBadge {
           hasHold: hasAction(this._config!.hold_action),
           hasDoubleClick: hasAction(this._config!.double_tap_action),
         })}
-        .label=${label}
-        .iconOnly=${!content}
+        .accessibleLabel=${name}
+        .iconOnly=${!showContent}
         style=${styleMap(style)}
         class=${classMap({ active })}
       >
-        ${showIcon
-          ? imageUrl
-            ? html`<img slot="icon" src=${imageUrl} aria-hidden />`
-            : html`
-                <ha-state-icon
-                  slot="icon"
-                  .hass=${this.hass}
+        ${
+          showIcon
+            ? imageUrl
+              ? html`<img slot="icon" src=${imageUrl} aria-hidden />`
+              : html`
+                  <ha-state-icon
+                    slot="icon"
+                    .stateObj=${stateObj}
+                    .icon=${this._config.icon}
+                  ></ha-state-icon>
+                `
+            : nothing
+        }
+        ${
+          showLabel
+            ? html`
+                <ha-entity-content
+                  slot="label"
                   .stateObj=${stateObj}
-                  .icon=${this._config.icon}
-                ></ha-state-icon>
+                  .content=${label}
+                  .timeFormat=${this._config.time_format}
+                ></ha-entity-content>
               `
-          : nothing}
-        ${content}
+            : nothing
+        }
+        ${
+          showContent
+            ? html`
+                <ha-entity-content
+                  default-content="state"
+                  .stateObj=${stateObj}
+                  .content=${content}
+                  .timeFormat=${this._config.time_format}
+                ></ha-entity-content>
+              `
+            : nothing
+        }
       </ha-badge>
     `;
   }
 
   private _handleAction(ev: ActionHandlerEvent) {
-    handleAction(this, this.hass!, this._config!, ev.detail.action!);
+    fireEvent(this, "hass-action", {
+      config: this._config!,
+      action: ev.detail.action,
+    });
   }
 
   static styles = css`

@@ -5,19 +5,26 @@ import "../../../../../components/ha-alert";
 import "../../../../../components/ha-spinner";
 import "../../../../../components/ha-markdown";
 import { customElement, property, state } from "lit/decorators";
+import { consume } from "../../../../../common/decorators/consume";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
+import type { LocalizeFunc } from "../../../../../common/translations/localize";
+import { apiContext } from "../../../../../data/context";
 import type { HassioAddonDetails } from "../../../../../data/hassio/addon";
 import { fetchHassioAddonDocumentation } from "../../../../../data/hassio/addon";
 import { extractApiErrorMessage } from "../../../../../data/hassio/common";
 import "../../../../../layouts/hass-loading-screen";
 import { haStyle } from "../../../../../resources/styles";
-import type { HomeAssistant } from "../../../../../types";
+import type { HomeAssistantApi } from "../../../../../types";
 import { supervisorAppsStyle } from "../../resources/supervisor-apps-style";
 
 @customElement("supervisor-app-documentation-tab")
 class SupervisorAppDocumentationDashboard extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public addon?: HassioAddonDetails;
+
+  @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: HomeAssistantApi;
 
   @state() private _error?: string;
 
@@ -35,16 +42,20 @@ class SupervisorAppDocumentationDashboard extends LitElement {
     return html`
       <div class="content">
         <ha-card outlined>
-          ${this._error
-            ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
-            : ""}
+          ${
+            this._error
+              ? html`<ha-alert alert-type="error">${this._error}</ha-alert>`
+              : ""
+          }
           <div class="card-content">
-            ${this._content
-              ? html`<ha-markdown
-                  .content=${this._content}
-                  lazy-images
-                ></ha-markdown>`
-              : html`<hass-loading-screen no-toolbar></hass-loading-screen>`}
+            ${
+              this._content
+                ? html`<ha-markdown
+                    .content=${this._content}
+                    lazy-images
+                  ></ha-markdown>`
+                : html`<hass-loading-screen no-toolbar></hass-loading-screen>`
+            }
           </div>
         </ha-card>
       </div>
@@ -61,8 +72,8 @@ class SupervisorAppDocumentationDashboard extends LitElement {
         }
         .content {
           margin: auto;
-          padding: var(--ha-space-2);
-          max-width: 1024px;
+          padding: var(--ha-space-2) var(--ha-content-gutter);
+          max-width: var(--ha-content-width-narrow);
           direction: ltr;
         }
         ha-markdown {
@@ -76,13 +87,13 @@ class SupervisorAppDocumentationDashboard extends LitElement {
     this._error = undefined;
     try {
       this._content = await fetchHassioAddonDocumentation(
-        this.hass,
+        this._api.callApi,
         this.addon!.slug
       );
     } catch (err: any) {
-      this._error = this.hass.localize(
+      this._error = this._localize(
         "ui.panel.config.apps.documentation.get_documentation",
-        { error: extractApiErrorMessage(err) }
+        { error: extractApiErrorMessage(err, this._localize) }
       );
     }
   }

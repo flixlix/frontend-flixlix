@@ -1,26 +1,43 @@
+import type { ContextType } from "@lit/context";
 import type { TemplateResult } from "lit";
 import { css, html, LitElement } from "lit";
-import { customElement, property } from "lit/decorators";
+import { customElement, property, state } from "lit/decorators";
+import { consume } from "../common/decorators/consume";
+import { consumeLocalize } from "../common/decorators/consume-context-entry";
 import { stopPropagation } from "../common/dom/stop_propagation";
-import { computeStateName } from "../common/entity/compute_state_name";
+import type { HASSDomTargetEvent } from "../common/dom/fire_event";
 import "../components/entity/state-badge";
-import "../components/ha-textfield";
-import { isUnavailableState, UNAVAILABLE } from "../data/entity/entity";
+import "../components/input/ha-input";
+import type { LocalizeFunc } from "../common/translations/localize";
+import type { HaInput } from "../components/input/ha-input";
+import { apiContext, formattersContext } from "../data/context";
+import { UNAVAILABLE, UNKNOWN } from "../data/entity/entity";
 import type { TextEntity } from "../data/text";
 import { setValue } from "../data/text";
-import type { HomeAssistant } from "../types";
+import type { HomeAssistantFormatters } from "../types";
 
 @customElement("state-card-text")
 class StateCardText extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
   @property({ attribute: false }) public stateObj!: TextEntity;
+
+  @state()
+  @consume({
+    context: formattersContext,
+    subscribe: true,
+    transform: (formatters) => formatters?.formatEntityName,
+  })
+  private _formatEntityName?: HomeAssistantFormatters["formatEntityName"];
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
+
+  @consume({ context: apiContext, subscribe: true })
+  private _api!: ContextType<typeof apiContext>;
 
   protected render(): TemplateResult {
     return html`
-      <state-badge .hass=${this.hass} .stateObj=${this.stateObj}></state-badge>
-      <ha-textfield
-        .label=${computeStateName(this.stateObj)}
+      <state-badge .stateObj=${this.stateObj}></state-badge>
+      <ha-input
+        .label=${this._formatEntityName?.(this.stateObj, { type: "entity" })}
         .disabled=${this.stateObj.state === UNAVAILABLE}
         .value=${this.stateObj.state}
         .minlength=${this.stateObj.attributes.min}
@@ -30,24 +47,24 @@ class StateCardText extends LitElement {
         .type=${this.stateObj.attributes.mode}
         @change=${this._valueChanged}
         @click=${stopPropagation}
-        placeholder=${this.hass.localize("ui.card.text.emtpy_value")}
-      ></ha-textfield>
+        .placeholder=${this._localize("ui.card.text.empty_value")}
+      ></ha-input>
     `;
   }
 
-  private _valueChanged(ev): void {
-    const value = ev.target.value;
+  private _valueChanged(ev: InputEvent & HASSDomTargetEvent<HaInput>): void {
+    const value = (ev.target as HaInput).value ?? "";
 
     // Filter out invalid text states
-    if (value && isUnavailableState(value)) {
-      ev.target.value = this.stateObj.state;
+    if (value && (value === UNAVAILABLE || value === UNKNOWN)) {
+      (ev.target as HaInput).value = this.stateObj.state;
       return;
     }
 
     if (value === this.stateObj.state) {
       return;
     }
-    setValue(this.hass!, this.stateObj.entity_id, value);
+    setValue(this._api.callService, this.stateObj.entity_id, value);
   }
 
   static styles = css`
@@ -60,7 +77,7 @@ class StateCardText extends LitElement {
       margin-top: 10px;
     }
 
-    ha-textfield {
+    ha-input {
       width: 100%;
     }
   `;

@@ -1,5 +1,5 @@
 import type { PropertyValues } from "lit";
-import { html, LitElement } from "lit";
+import { css, html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators";
 import memoizeOne from "memoize-one";
 import {
@@ -12,16 +12,18 @@ import {
   string,
   union,
 } from "superstruct";
+import { consumeLocalize } from "../../../../../common/decorators/consume-context-entry";
 import { fireEvent } from "../../../../../common/dom/fire_event";
 import type { LocalizeFunc } from "../../../../../common/translations/localize";
 import "../../../../../components/ha-form/ha-form";
 import type { SchemaUnion } from "../../../../../components/ha-form/types";
 import type { NumericStateCondition } from "../../../../../data/automation";
 import { NON_NUMERIC_ATTRIBUTES } from "../../../../../data/entity/entity_attributes";
-import type { HomeAssistant } from "../../../../../types";
+import { AutomationFieldErrorsController } from "../../automation-field-errors";
 
 const numericStateConditionStruct = object({
   alias: optional(string()),
+  note: optional(string()),
   condition: literal("numeric_state"),
   entity_id: optional(string()),
   attribute: optional(string()),
@@ -33,7 +35,17 @@ const numericStateConditionStruct = object({
 
 @customElement("ha-automation-condition-numeric_state")
 export default class HaNumericStateCondition extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
+  private readonly _fieldErrors = new AutomationFieldErrorsController(this, {
+    inlineFields: [
+      "entity_id",
+      "attribute",
+      "above",
+      "below",
+      "value_template",
+    ],
+  });
+
+  @state() @consumeLocalize() private _localize!: LocalizeFunc;
 
   @property({ attribute: false }) public condition!: NumericStateCondition;
 
@@ -50,12 +62,26 @@ export default class HaNumericStateCondition extends LitElement {
     };
   }
 
-  public shouldUpdate(changedProperties: PropertyValues) {
+  public static checkUiSupport(
+    _localize: LocalizeFunc,
+    condition: NumericStateCondition
+  ): Error | undefined {
+    try {
+      assert(condition, numericStateConditionStruct);
+    } catch (err: any) {
+      return err;
+    }
+    return undefined;
+  }
+
+  public shouldUpdate(changedProperties: PropertyValues<this>) {
     if (changedProperties.has("condition")) {
-      try {
-        assert(this.condition, numericStateConditionStruct);
-      } catch (e: any) {
-        fireEvent(this, "ui-mode-not-available", e);
+      const err = HaNumericStateCondition.checkUiSupport(
+        this._localize,
+        this.condition
+      );
+      if (err) {
+        fireEvent(this, "ui-mode-not-available", err);
         return false;
       }
     }
@@ -199,7 +225,7 @@ export default class HaNumericStateCondition extends LitElement {
 
   public render() {
     const schema = this._schema(
-      this.hass.localize,
+      this._localize,
       this._inputAboveIsEntity,
       this._inputBelowIsEntity
     );
@@ -212,7 +238,8 @@ export default class HaNumericStateCondition extends LitElement {
 
     return html`
       <ha-form
-        .hass=${this.hass}
+        .error=${this._fieldErrors.fields}
+        .computeError=${this._fieldErrors.formError(this._computeLabelCallback)}
         .data=${data}
         .schema=${schema}
         .disabled=${this.disabled}
@@ -244,17 +271,24 @@ export default class HaNumericStateCondition extends LitElement {
   ): string => {
     switch (schema.name) {
       case "entity_id":
-        return this.hass.localize("ui.components.entity.entity-picker.entity");
+        return this._localize("ui.components.entity.entity-picker.entity");
       case "attribute":
-        return this.hass.localize(
+        return this._localize(
           "ui.components.entity.entity-attribute-picker.attribute"
         );
       default:
-        return this.hass.localize(
+        return this._localize(
           `ui.panel.config.automation.editor.triggers.type.numeric_state.${schema.name}`
         );
     }
   };
+
+  static styles = css`
+    :host {
+      display: block;
+      margin-bottom: var(--ha-space-3);
+    }
+  `;
 }
 
 declare global {

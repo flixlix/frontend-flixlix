@@ -1,49 +1,56 @@
 import { ReactiveElement } from "lit";
 import { customElement } from "lit/decorators";
-import { getEnergyDataCollection } from "../../../data/energy";
-import type { LovelaceStrategyConfig } from "../../../data/lovelace/config/strategy";
+import {
+  DEFAULT_ENERGY_COLLECTION_KEY,
+  getEnergyDataCollection,
+  isBatterySource,
+} from "../../../data/energy";
+import type { BatterySourceTypeEnergyPreference } from "../../../data/energy";
 import type { LovelaceViewConfig } from "../../../data/lovelace/config/view";
 import type { HomeAssistant } from "../../../types";
-import { DEFAULT_ENERGY_COLLECTION_KEY } from "../constants";
+import type { EnergyViewStrategyConfig } from "./energy-cards";
+import {
+  hasNowViewContent,
+  hasPowerSources,
+  hasResourceRateSource,
+  isEnergyCardVisible,
+  RATE_RESOURCES,
+  RESOURCE_CARD_IDS,
+} from "./energy-cards";
+import type { LocalizeKeys } from "../../../common/translations/localize";
 import { shouldShowFloorsAndAreas } from "./show-floors-and-areas";
 import type { LovelaceSectionConfig } from "../../../data/lovelace/config/section";
 import type { LovelaceBadgeConfig } from "../../../data/lovelace/config/badge";
+import type { LovelaceStrategyDependency } from "../../lovelace/strategies/types";
+import { getResourceDevices } from "../../../data/energy-resources";
 
 @customElement("power-view-strategy")
 export class PowerViewStrategy extends ReactiveElement {
+  static registryDependencies: readonly LovelaceStrategyDependency[] = [];
+
   static async generate(
-    _config: LovelaceStrategyConfig,
+    _config: EnergyViewStrategyConfig,
     hass: HomeAssistant
   ): Promise<LovelaceViewConfig> {
     const collectionKey =
       _config.collection_key || DEFAULT_ENERGY_COLLECTION_KEY;
+    const hidden = _config.hidden_cards;
 
-    const energyCollection = getEnergyDataCollection(hass, {
+    const energyCollection = getEnergyDataCollection(hass.connection, {
+      callWS: hass.callWS,
+      entities: hass.entities,
+      states: hass.states,
+      locale: hass.locale,
+      config: hass.config,
+      panelUrl: hass.panelUrl,
       key: collectionKey,
+      // The "Now" view is real-time; roll its day period over at midnight.
+      midnightRollover: true,
     });
-    await energyCollection.refresh();
+    if (!energyCollection.prefs) {
+      await energyCollection.refresh();
+    }
     const prefs = energyCollection.prefs;
-
-    const hasPowerSources = prefs?.energy_sources.some((source) => {
-      if (source.type === "solar" && source.stat_rate) return true;
-      if (source.type === "battery" && source.stat_rate) return true;
-      if (source.type === "grid") {
-        return !!source.stat_rate || !!source.power_config;
-      }
-      return false;
-    });
-    const hasPowerDevices = prefs?.device_consumption.some(
-      (device) => device.stat_rate
-    );
-    const hasWaterDevices = prefs?.device_consumption_water.some(
-      (device) => device.stat_rate
-    );
-    const hasWaterSources = prefs?.energy_sources.some(
-      (source) => source.type === "water" && source.stat_rate
-    );
-    const hasGasSources = prefs?.energy_sources.some(
-      (source) => source.type === "gas" && source.stat_rate
-    );
 
     const chartsSection: LovelaceSectionConfig = {
       type: "grid",
@@ -56,24 +63,21 @@ export class PowerViewStrategy extends ReactiveElement {
       sections: [chartsSection],
     };
 
-    // No sources configured
-    if (
-      !prefs ||
-      (!hasPowerSources &&
-        !hasPowerDevices &&
-        !hasWaterDevices &&
-        !hasWaterSources &&
-        !hasGasSources)
-    ) {
+    const hasPowerSrc = !!prefs && hasPowerSources(prefs);
+
+    // No live power or flow-rate sources configured
+    if (!prefs || !hasNowViewContent(prefs)) {
       return view;
     }
 
-    if (hasPowerSources) {
+    if (hasPowerSrc) {
       badges.push({
         type: "power-total",
         collection_key: collectionKey,
       });
+    }
 
+    if (isEnergyCardVisible("now", "power-sources-graph", prefs, hidden)) {
       chartsSection.cards!.push({
         title: hass.localize("ui.panel.energy.cards.power_sources_graph_title"),
         type: "power-sources-graph",
@@ -84,23 +88,34 @@ export class PowerViewStrategy extends ReactiveElement {
       });
     }
 
-    if (hasGasSources) {
-      badges.push({
-        type: "gas-total",
-        collection_key: collectionKey,
-      });
+    for (const { key: resource } of RATE_RESOURCES) {
+      if (hasResourceRateSource(prefs, resource)) {
+        badges.push({
+          type: "energy-rate-total",
+          resource,
+          collection_key: collectionKey,
+        });
+      }
     }
 
-    if (hasWaterSources) {
+    const batterySources = prefs.sources.filter(
+      (s): s is BatterySourceTypeEnergyPreference =>
+        isBatterySource(s) && !!s.stat_soc
+    );
+    batterySources.forEach((source) => {
       badges.push({
-        type: "water-total",
-        collection_key: collectionKey,
+        type: "entity",
+        entity: source.stat_soc!,
+        ...(batterySources.length > 1 && {
+          name: source.name,
+          show_name: true,
+        }),
       });
-    }
+    });
 
-    if (hasPowerDevices) {
+    if (isEnergyCardVisible("now", "power-sankey", prefs, hidden)) {
       const showFloorsAndAreas = shouldShowFloorsAndAreas(
-        prefs.device_consumption,
+        getResourceDevices(prefs, "electricity"),
         hass,
         (d) => d.stat_rate
       );
@@ -116,15 +131,28 @@ export class PowerViewStrategy extends ReactiveElement {
       });
     }
 
-    if (hasWaterDevices) {
+    for (const { key: resource } of RATE_RESOURCES) {
+      if (
+        !isEnergyCardVisible(
+          "now",
+          RESOURCE_CARD_IDS.flowSankey(resource),
+          prefs,
+          hidden
+        )
+      ) {
+        continue;
+      }
       const showFloorsAndAreas = shouldShowFloorsAndAreas(
-        prefs.device_consumption_water,
+        getResourceDevices(prefs, resource),
         hass,
         (d) => d.stat_rate
       );
       chartsSection.cards!.push({
-        title: hass.localize("ui.panel.energy.cards.water_flow_sankey_title"),
-        type: "water-flow-sankey",
+        title: hass.localize(
+          `ui.panel.energy.cards.${resource}_flow_sankey_title` as LocalizeKeys
+        ),
+        type: "energy-resource-flow-sankey",
+        resource,
         collection_key: collectionKey,
         group_by_floor: showFloorsAndAreas,
         group_by_area: showFloorsAndAreas,

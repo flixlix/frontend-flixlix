@@ -1,3 +1,4 @@
+import type { LocalizeFunc } from "../common/translations/localize";
 import type { HomeAssistant } from "../types";
 
 interface Image {
@@ -10,10 +11,6 @@ interface Image {
 
 export const URL_PREFIX = "/api/image/serve/";
 export const MEDIA_PREFIX = "media-source://image_upload";
-
-export interface ImageMutableParams {
-  name: string;
-}
 
 export const getIdFromUrl = (url: string): string | undefined => {
   let id;
@@ -43,46 +40,40 @@ export const generateImageThumbnailUrl = (
     : `/api/image/serve/${mediaId}/${size}x${size}`;
 };
 
-export const fetchImages = (hass: HomeAssistant) =>
-  hass.callWS<Image[]>({ type: "image/list" });
-
 export const createImage = async (
-  hass: HomeAssistant,
+  fetchWithAuth: HomeAssistant["fetchWithAuth"],
+  localize: LocalizeFunc,
   file: File
 ): Promise<Image> => {
   const fd = new FormData();
   fd.append("file", file);
-  const resp = await hass.fetchWithAuth("/api/image/upload", {
+  const resp = await fetchWithAuth("/api/image/upload", {
     method: "POST",
     body: fd,
   });
   if (resp.status === 413) {
-    throw new Error(`Uploaded image is too large (${file.name})`);
+    throw new Error(
+      localize("ui.common.upload_image_too_large", {
+        name: file.name,
+      })
+    );
   } else if (resp.status !== 200) {
-    throw new Error("Unknown error");
+    throw new Error(localize("ui.common.unknown_error"));
   }
   return resp.json();
 };
 
-export const updateImage = (
-  hass: HomeAssistant,
-  id: string,
-  updates: Partial<ImageMutableParams>
-) =>
-  hass.callWS<Image>({
-    type: "image/update",
-    media_id: id,
-    ...updates,
-  });
-
-export const deleteImage = (hass: HomeAssistant, id: string) =>
-  hass.callWS({
+export const deleteImage = (callWS: HomeAssistant["callWS"], id: string) =>
+  callWS({
     type: "image/delete",
     image_id: id,
   });
 
-export const getImageData = async (hass: HomeAssistant, url: string) => {
-  const response = await fetch(hass.hassUrl(url));
+export const getImageData = async (
+  hassUrl: HomeAssistant["hassUrl"],
+  url: string
+) => {
+  const response = await fetch(hassUrl(url));
 
   if (!response.ok) {
     throw new Error(

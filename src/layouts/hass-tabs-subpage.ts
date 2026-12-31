@@ -1,19 +1,41 @@
+import type { ContextType } from "@lit/context";
 import type { CSSResultGroup, PropertyValues, TemplateResult } from "lit";
 import { css, html, LitElement, nothing } from "lit";
-import { customElement, eventOptions, property, state } from "lit/decorators";
+import {
+  customElement,
+  eventOptions,
+  property,
+  query,
+  state,
+} from "lit/decorators";
 import { classMap } from "lit/directives/class-map";
+import { ifDefined } from "lit/directives/if-defined";
 import memoizeOne from "memoize-one";
 import { canShowPage } from "../common/config/can_show_page";
+import { consume } from "../common/decorators/consume";
 import { restoreScroll } from "../common/decorators/restore-scroll";
+import type { HASSDomTargetEvent } from "../common/dom/fire_event";
 import { isNavigationClick } from "../common/dom/is-navigation-click";
-import { goBack, navigate } from "../common/navigate";
-import type { LocalizeFunc } from "../common/translations/localize";
+import { getHistoryState, navigate } from "../common/navigate";
+import type {
+  LocalizeFunc,
+  LocalizeKeys,
+} from "../common/translations/localize";
+import { sanitizeNavigationPath } from "../common/url/sanitize-navigation-path";
 import "../components/ha-icon-button-arrow-prev";
 import "../components/ha-menu-button";
 import "../components/ha-svg-icon";
 import "../components/ha-tab";
+import {
+  configContext,
+  entitiesContext,
+  internationalizationContext,
+  narrowViewportContext,
+} from "../data/context";
+import type { CoreFrontendUserData } from "../data/frontend";
 import { haStyleScrollbar } from "../resources/styles";
 import type { HomeAssistant, Route } from "../types";
+import { handleBackClick } from "./back-navigation";
 
 const normalizePathname = (pathname: string): string =>
   pathname.endsWith("/") && pathname.length > 1
@@ -25,23 +47,22 @@ export interface PageNavigation {
   translationKey?: string;
   component?: string | string[];
   name?: string;
-  not_component?: string | string[];
   core?: boolean;
-  advancedOnly?: boolean;
+  /** Hide from non-admin users in filtered navigation and quick bar. */
+  adminOnly?: boolean;
   iconPath?: string;
   iconSecondaryPath?: string;
   iconViewBox?: string;
   description?: string;
   iconColor?: string;
+  // Shown next to the name of the tab
+  badge?: string;
   info?: any;
+  filter?: (entities: HomeAssistant["entities"]) => boolean;
 }
 
 @customElement("hass-tabs-subpage")
 export class HassTabsSubpage extends LitElement {
-  @property({ attribute: false }) public hass!: HomeAssistant;
-
-  @property({ attribute: false }) public localizeFunc?: LocalizeFunc;
-
   @property({ type: String, attribute: "back-path" }) public backPath?: string;
 
   @property({ attribute: false }) public backCallback?: () => void;
@@ -52,7 +73,21 @@ export class HassTabsSubpage extends LitElement {
 
   @property({ attribute: false }) public tabs!: PageNavigation[];
 
-  @property({ type: Boolean, reflect: true }) public narrow = false;
+  @state()
+  @consume({ context: narrowViewportContext, subscribe: true })
+  private _narrow = false;
+
+  @state()
+  @consume({ context: configContext, subscribe: true })
+  private _hassConfig!: ContextType<typeof configContext>;
+
+  @state()
+  @consume({ context: entitiesContext, subscribe: true })
+  private _entities!: ContextType<typeof entitiesContext>;
+
+  @state()
+  @consume({ context: internationalizationContext, subscribe: true })
+  private _i18n!: ContextType<typeof internationalizationContext>;
 
   @property({ type: Boolean, reflect: true, attribute: "is-wide" })
   public isWide = false;
@@ -75,6 +110,12 @@ export class HassTabsSubpage extends LitElement {
 
   @state() private _activeTab?: PageNavigation;
 
+  @state() private _hasCustomHeader = false;
+
+  @state() private _hasCustomToolbar = false;
+
+  @query(".content") private _content?: HTMLDivElement;
+
   // @ts-ignore
   @restoreScroll(".content") private _savedScrollPos?: number;
 
@@ -82,21 +123,22 @@ export class HassTabsSubpage extends LitElement {
     (
       tabs: PageNavigation[],
       activeTab: PageNavigation | undefined,
-      _components,
-      _language,
-      _userData,
-      _narrow,
-      localizeFunc
+      _components: string[],
+      _language: string,
+      _userData: CoreFrontendUserData | undefined,
+      _narrow: boolean,
+      localize: LocalizeFunc,
+      entities: ContextType<typeof entitiesContext>
     ) => {
-      const shownTabs = tabs.filter((page) => canShowPage(this.hass, page));
+      const shownTabs = tabs.filter((page) =>
+        canShowPage(this._hassConfig.config, entities, page)
+      );
 
       if (shownTabs.length < 2) {
         this.showTabs = false;
         if (shownTabs.length === 1) {
           const page = shownTabs[0];
-          return [
-            page.translationKey ? localizeFunc(page.translationKey) : page.name,
-          ];
+          return [this._tabName(page, localize)];
         }
         return [""];
       }
@@ -104,20 +146,27 @@ export class HassTabsSubpage extends LitElement {
       this.showTabs = true;
       return shownTabs.map(
         (page) => html`
-          <a href=${page.path} @click=${this._tabClicked}>
+          <a
+            href=${page.path}
+            aria-current=${ifDefined(
+              page.path === activeTab?.path ? "page" : undefined
+            )}
+            @click=${this._tabClicked}
+          >
             <ha-tab
               .active=${page.path === activeTab?.path}
-              .narrow=${this.narrow}
-              .name=${page.translationKey
-                ? localizeFunc(page.translationKey)
-                : page.name}
+              .narrow=${this._narrow}
+              .badge=${page.badge}
+              .name=${this._tabName(page, localize)}
             >
-              ${page.iconPath
-                ? html`<ha-svg-icon
-                    slot="icon"
-                    .path=${page.iconPath}
-                  ></ha-svg-icon>`
-                : ""}
+              ${
+                page.iconPath
+                  ? html`<ha-svg-icon
+                      slot="icon"
+                      .path=${page.iconPath}
+                    ></ha-svg-icon>`
+                  : ""
+              }
             </ha-tab>
           </a>
         `
@@ -125,7 +174,9 @@ export class HassTabsSubpage extends LitElement {
     }
   );
 
-  public willUpdate(changedProperties: PropertyValues) {
+  public willUpdate(changedProperties: PropertyValues<this>) {
+    this.toggleAttribute("narrow", this._narrow);
+
     if (changedProperties.has("route")) {
       const currentPath = `${this.route.prefix}${this.route.path}`;
       this._activeTab = this.tabs.find((tab) =>
@@ -136,66 +187,80 @@ export class HassTabsSubpage extends LitElement {
   }
 
   protected render(): TemplateResult {
+    const localize = this._i18n.localize;
     const tabs = this._getTabs(
       this.tabs,
       this._activeTab,
-      this.hass.config.components,
-      this.hass.language,
-      this.hass.userData,
-      this.narrow,
-      this.localizeFunc || this.hass.localize
+      this._hassConfig.config.components,
+      this._i18n.language,
+      this._hassConfig.userData,
+      this._narrow,
+      localize,
+      this._entities
     );
+    const backPath = sanitizeNavigationPath(this.backPath);
+    const hiddenHeading = this.showTabs
+      ? this._activeTab && this._tabName(this._activeTab, localize)
+      : this._hasCustomHeader || this._hasCustomToolbar
+        ? (tabs[0] as string)
+        : undefined;
+
     return html`
-      <div class="toolbar ${classMap({ narrow: this.narrow })}">
-        <slot name="toolbar">
+      <div class="toolbar ${classMap({ narrow: this._narrow })}">
+        <slot name="toolbar" @slotchange=${this._toolbarSlotChanged}>
           <div class="toolbar-content">
-            ${this.mainPage || (!this.backPath && history.state?.root)
-              ? html`
-                  <ha-menu-button
-                    .hass=${this.hass}
-                    .narrow=${this.narrow}
-                  ></ha-menu-button>
-                `
-              : this.backPath
-                ? html`
-                    <ha-icon-button-arrow-prev
-                      .href=${this.backPath}
-                      .hass=${this.hass}
-                    ></ha-icon-button-arrow-prev>
-                  `
+            ${
+              this.mainPage || (!backPath && getHistoryState()?.root)
+                ? html`<ha-menu-button></ha-menu-button>`
                 : html`
                     <ha-icon-button-arrow-prev
-                      .hass=${this.hass}
+                      .href=${backPath}
                       @click=${this._backTapped}
                     ></ha-icon-button-arrow-prev>
-                  `}
-            ${this.narrow || !this.showTabs
-              ? html`<div class="main-title">
-                  <slot name="header">${!this.showTabs ? tabs[0] : ""}</slot>
-                </div>`
-              : ""}
-            ${this.showTabs && !this.narrow
-              ? html`<div id="tabbar">${tabs}</div>`
-              : ""}
+                  `
+            }
+            ${
+              this._narrow || !this.showTabs
+                ? html`<div class="main-title">
+                    <slot name="header" @slotchange=${this._headerSlotChanged}
+                      >${!this.showTabs ? html`<h1>${tabs[0]}</h1>` : ""}</slot
+                    >
+                  </div>`
+                : ""
+            }
+            ${
+              this.showTabs && !this._narrow
+                ? html`<nav
+                    id="tabbar"
+                    aria-label=${localize("ui.common.subpage_tabs")}
+                  >
+                    ${tabs}
+                  </nav>`
+                : ""
+            }
             <div id="toolbar-icon">
               <slot name="toolbar-icon"></slot>
             </div>
           </div>
         </slot>
-        ${this.showTabs && this.narrow
-          ? html`<div id="tabbar" class="bottom-bar">${tabs}</div>`
-          : ""}
       </div>
       <div class="container">
-        ${this.pane
-          ? html`<div class="pane">
-              <div class="shadow-container"></div>
-              <div class="ha-scrollbar">
-                <slot name="pane"></slot>
-              </div>
-            </div>`
-          : nothing}
+        ${
+          this.pane
+            ? html`<div class="pane">
+                <div class="shadow-container"></div>
+                <div class="ha-scrollbar">
+                  <slot name="pane"></slot>
+                </div>
+              </div>`
+            : nothing
+        }
         <div class="content ha-scrollbar" @scroll=${this._saveScrollPos}>
+          ${
+            hiddenHeading
+              ? html`<h1 class="visually-hidden">${hiddenHeading}</h1>`
+              : nothing
+          }
           <slot></slot>
           ${this.hasFab ? html`<div class="fab-bottom-space"></div>` : nothing}
         </div>
@@ -203,20 +268,63 @@ export class HassTabsSubpage extends LitElement {
       <div id="fab">
         <slot name="fab"></slot>
       </div>
+      ${
+        this.showTabs && this._narrow
+          ? html`<nav
+              id="tabbar"
+              class="bottom-bar"
+              aria-label=${localize("ui.common.subpage_tabs")}
+            >
+              ${tabs}
+            </nav>`
+          : nothing
+      }
     `;
   }
 
   @eventOptions({ passive: true })
-  private _saveScrollPos(e: Event) {
+  private _saveScrollPos(e: HASSDomTargetEvent<HTMLDivElement>) {
     this._savedScrollPos = (e.target as HTMLDivElement).scrollTop;
   }
 
-  private _backTapped(): void {
-    if (this.backCallback) {
-      this.backCallback();
+  public focusContentScroller() {
+    if (!this._content) {
       return;
     }
-    goBack();
+
+    this._content.style.outline = "none";
+    this._content.focus({ preventScroll: true });
+  }
+
+  private _headerSlotChanged(ev: Event): void {
+    if (ev.target !== ev.currentTarget) {
+      return;
+    }
+    this._hasCustomHeader =
+      (ev.target as HTMLSlotElement).assignedNodes().length > 0;
+  }
+
+  // slotchange bubbles, so nested slots also land here
+  private _toolbarSlotChanged(ev: Event): void {
+    if (ev.target !== ev.currentTarget) {
+      return;
+    }
+    this._hasCustomToolbar =
+      (ev.target as HTMLSlotElement).assignedNodes().length > 0;
+  }
+
+  private _tabName(
+    page: PageNavigation,
+    localize: LocalizeFunc
+  ): string | undefined {
+    return (
+      (page.translationKey && localize(page.translationKey as LocalizeKeys)) ||
+      page.name
+    );
+  }
+
+  private _backTapped(ev: MouseEvent): void {
+    handleBackClick(ev, this.backPath, this.backCallback);
   }
 
   private _isActiveTabPath(tabPath: string, currentPath: string): boolean {
@@ -256,7 +364,6 @@ export class HassTabsSubpage extends LitElement {
         :host {
           display: block;
           height: 100%;
-          background-color: var(--primary-background-color);
         }
 
         :host([narrow]) {
@@ -302,7 +409,7 @@ export class HassTabsSubpage extends LitElement {
         :host([narrow]) .toolbar-content {
           padding: 4px;
         }
-        .toolbar a {
+        #tabbar a {
           color: var(--sidebar-text-color);
           text-decoration: none;
         }
@@ -321,11 +428,39 @@ export class HassTabsSubpage extends LitElement {
           max-width: 45%;
         }
 
+        #tabbar > a:focus-visible {
+          outline: var(--wa-focus-ring);
+          outline-offset: calc(-1 * var(--wa-focus-ring-width));
+          background-color: rgba(var(--rgb-secondary-text-color), 0.08);
+        }
+
+        @supports (color: color-mix(in srgb, black, transparent)) {
+          #tabbar > a:focus-visible {
+            background-color: color-mix(
+              in srgb,
+              var(--secondary-text-color) 8%,
+              transparent
+            );
+          }
+        }
+
+        .visually-hidden {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          margin: -1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+          white-space: nowrap;
+        }
+
         #tabbar.bottom-bar {
           position: absolute;
           bottom: 0;
           left: 0;
-          padding: 0 16px;
+          padding: 0 calc(16px + var(--safe-area-inset-right))
+            var(--safe-area-inset-bottom)
+            calc(16px + var(--safe-area-inset-left));
           box-sizing: border-box;
           background-color: var(--sidebar-background-color);
           border-top: 1px solid var(--divider-color);
@@ -333,7 +468,6 @@ export class HassTabsSubpage extends LitElement {
           z-index: 2;
           font-size: var(--ha-font-size-s);
           width: 100%;
-          padding-bottom: var(--safe-area-inset-bottom);
         }
 
         #tabbar:not(.bottom-bar) {
@@ -342,7 +476,7 @@ export class HassTabsSubpage extends LitElement {
         }
 
         :host(:not([narrow])) #toolbar-icon {
-          min-width: 40px;
+          min-width: 48px;
         }
 
         ha-menu-button,
@@ -355,6 +489,7 @@ export class HassTabsSubpage extends LitElement {
         }
 
         .main-title {
+          min-width: 0;
           flex: 1;
           max-height: var(--header-height);
           line-height: var(--ha-line-height-normal);
@@ -364,18 +499,20 @@ export class HassTabsSubpage extends LitElement {
         .narrow .main-title {
           margin-inline-start: var(--main-title-margin, var(--ha-space-2));
         }
+        .main-title h1 {
+          margin: 0;
+          font: inherit;
+        }
 
         .content {
           position: relative;
           width: 100%;
-          margin-right: var(--safe-area-inset-right);
-          margin-inline-end: var(--safe-area-inset-right);
+          box-sizing: border-box;
+          padding-right: var(--safe-area-inset-right);
           overflow: auto;
-          -webkit-overflow-scrolling: touch;
         }
         :host([narrow]) .content {
-          margin-left: var(--safe-area-inset-left);
-          margin-inline-start: var(--safe-area-inset-left);
+          padding-left: var(--safe-area-inset-left);
         }
         :host([narrow][show-tabs]) .content {
           /* Bottom bar reuses header height */
@@ -403,6 +540,7 @@ export class HassTabsSubpage extends LitElement {
           flex-wrap: wrap;
           justify-content: flex-end;
           gap: var(--ha-space-2);
+          --ha-button-box-shadow: var(--ha-box-shadow-l);
         }
         :host([narrow][show-tabs]) #fab {
           bottom: calc(84px + var(--safe-area-inset-bottom, 0px));
